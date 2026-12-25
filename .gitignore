@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+
+# Browser session, cookies & local user state (CRITICAL: contains auth data)
+browser_profile/
+last_chat_url.txt
+settings.json
+
+# Heavy ML weights & voice models
+models/
+assets/rvc/
+*.pth
+*.pt
+*.index
+*.onnx
+*.bin
+*.safetensors
+
+# Temporary audio & screenshots
+*.wav
+*.mp3
+*.ogg
+tyan_screen*.jpg
+tyan_screen*.png
+
+# Secrets & environment
+.env
+.env.*
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+*.log
+.DS_Store
