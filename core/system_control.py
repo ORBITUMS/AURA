@@ -27,6 +27,38 @@ def _popen_kwargs(hide_window: bool = True, detached: bool = False) -> dict:
     return kwargs
 
 
+def _find_binary(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    if not IS_WINDOWS:
+        return None
+
+    exe = f"{name}.exe" if not name.lower().endswith(".exe") else name
+    local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+    prog_files = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+    user_home = Path.home()
+
+    candidates = [
+        local_app / "Microsoft" / "WinGet" / "Links" / exe,
+        user_home / "scoop" / "shims" / exe,
+        Path(r"C:\ffmpeg\bin") / exe,
+        prog_files / "ffmpeg" / "bin" / exe,
+        prog_files / "mpv" / exe,
+        local_app / "Programs" / "mpv" / exe,
+    ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+
+    winget_pkgs = local_app / "Microsoft" / "WinGet" / "Packages"
+    if winget_pkgs.exists():
+        for match in winget_pkgs.rglob(exe):
+            if match.is_file():
+                return str(match)
+    return None
+
+
 def _set_process_suspended(proc: subprocess.Popen, suspend: bool) -> None:
     if IS_WINDOWS:
         try:
@@ -85,21 +117,20 @@ class SystemController:
         self._paused: bool = False
         self._manual_stop: bool = False
 
-        self._ffplay = shutil.which("ffplay")
-        self._mpv = shutil.which("mpv")
+        self._ffplay = _find_binary("ffplay")
+        self._mpv = _find_binary("mpv")
         self._playerctl = None if IS_WINDOWS else shutil.which("playerctl")
         self._deno = shutil.which("deno")
         self._node = shutil.which("node")
         self._xdg_open = None if IS_WINDOWS else shutil.which("xdg-open")
 
         settings = load_settings()
+        default_cookies = "" if IS_WINDOWS else getattr(config, "YT_COOKIES_BROWSER", "firefox")
         self.volume = self._clamp_volume(settings.get("music_volume", getattr(config, "MUSIC_VOLUME", 40)))
         self.yt_player = str(settings.get("yt_player", getattr(config, "YT_PLAYER", "ffplay"))).strip().lower()
         self.yt_audio_only = bool(settings.get("yt_audio_only", getattr(config, "YT_AUDIO_ONLY", False)))
         self.yt_window_size = str(settings.get("yt_window_size", getattr(config, "YT_WINDOW_SIZE", "640x360"))).strip()
-        self.yt_cookies_browser = str(
-            settings.get("yt_cookies_browser", getattr(config, "YT_COOKIES_BROWSER", "firefox")) or ""
-        ).strip()
+        self.yt_cookies_browser = str(settings.get("yt_cookies_browser", default_cookies) or "").strip()
 
     @staticmethod
     def _clamp_volume(value: int | str) -> int:
@@ -178,6 +209,8 @@ class SystemController:
                 _set_process_suspended(p, suspend=suspend)
 
     def _start_track_locked(self) -> tuple[bool, str]:
+        if not self._ffplay:
+            self._ffplay = _find_binary("ffplay")
         if not self._ffplay:
             return False, "Не найден ffplay (установи ffmpeg и добавь в PATH)."
         if not self._tracks:
@@ -277,14 +310,67 @@ class SystemController:
             ]
             if len(lines) >= 2:
                 return lines[0], lines[1]
+            if res.stderr.strip():
+                print(f"[YouTube search] {res.stderr.strip()}")
         except Exception as e:
             print(f"[YouTube] Ошибка поиска: {e}")
         return None, None
+
+    def _resolve_stream_url(self, watch_url: str, fmt: str) -> str | None:
+        """Получает прямую ссылку на поток; если куки браузера не сработали, повторяет без них."""
+        attempts: list[str] = []
+        if self.yt_cookies_browser:
+            attempts.append(self.yt_cookies_browser)
+        attempts.append("")
+
+        for cookies_browser in attempts:
+            cmd = [
+                sys.executable,
+                "-m",
+                "yt_dlp",
+                "--no-playlist",
+                "--no-warnings",
+                "-f",
+                fmt,
+                "-g",
+            ]
+            if self._deno:
+                cmd.extend(["--js-runtimes", "deno"])
+            elif self._node:
+                cmd.extend(["--js-runtimes", "node"])
+            if cookies_browser:
+                cmd.extend(["--cookies-from-browser", cookies_browser])
+            cmd.append(watch_url)
+
+            try:
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                    check=False,
+                    **_popen_kwargs(hide_window=True),
+                )
+                urls = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("http")]
+                if res.returncode == 0 and urls:
+                    return urls[0]
+                if res.stderr.strip():
+                    tag = f"cookies={cookies_browser}" if cookies_browser else "no-cookies"
+                    print(f"[YouTube yt-dlp ({tag})] {res.stderr.strip()}")
+            except Exception as e:
+                print(f"[YouTube yt-dlp] Ошибка получения потока: {e}")
+
+        return None
 
     def _play_youtube(self, query: str) -> tuple[bool, str]:
         q = query.strip()
         if not q:
             return False, "Не указан запрос для YouTube."
+
+        if not self._ffplay:
+            self._ffplay = _find_binary("ffplay")
+        if not self._mpv:
+            self._mpv = _find_binary("mpv")
 
         if not (self._mpv or self._ffplay):
             encoded = urllib.parse.quote_plus(q)
@@ -300,25 +386,16 @@ class SystemController:
         watch_url = f"https://www.youtube.com/watch?v={video_id}"
         title = title or q
         w, h = self._parse_win_size()
-        fmt = "bestaudio[ext=webm]/bestaudio/best" if self.yt_audio_only else "18/best[ext=mp4]/bestaudio/best"
+        fmt = (
+            "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
+            if self.yt_audio_only
+            else "18/best[ext=mp4][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]/best"
+        )
 
-        yt_cmd = [
-            sys.executable,
-            "-m",
-            "yt_dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "--remote-components",
-            "ejs:github",
-            "-q",
-        ]
-        if self._deno:
-            yt_cmd.extend(["--js-runtimes", "deno"])
-        elif self._node:
-            yt_cmd.extend(["--js-runtimes", "node"])
-        if self.yt_cookies_browser:
-            yt_cmd.extend(["--cookies-from-browser", self.yt_cookies_browser])
-        yt_cmd.extend(["-f", fmt, "-o", "-", watch_url])
+        stream_url = self._resolve_stream_url(watch_url, fmt)
+        if not stream_url:
+            self._open_url(watch_url)
+            return True, f"Не удалось получить поток — открыла в браузере: {title}"
 
         use_mpv = (self.yt_player == "mpv" and self._mpv) or (not self._ffplay and self._mpv)
         if use_mpv:
@@ -326,17 +403,24 @@ class SystemController:
                 self._mpv,
                 f"--volume={self.volume}",
                 f"--autofit={w}x{h}",
-                f"--title=AURA — {title}",
+                f"--force-media-title=AURA — {title}",
+                "--no-terminal",
             ]
             if self.yt_audio_only:
                 player_cmd.append("--no-video")
-            player_cmd.append("-")
+            player_cmd.append(stream_url)
         else:
             player_cmd = [
                 self._ffplay,
                 "-autoexit",
                 "-loglevel",
                 "error",
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "5",
                 "-volume",
                 str(self.volume),
             ]
@@ -344,42 +428,29 @@ class SystemController:
                 player_cmd.append("-nodisp")
             else:
                 player_cmd.extend(["-x", str(w), "-y", str(h), "-window_title", f"AURA — {title}"])
-            player_cmd.append("-")
+            player_cmd.append(stream_url)
 
         with self._lock:
             self._manual_stop = True
             self._kill_proc_locked()
             self._manual_stop = False
 
-            yt_proc = subprocess.Popen(
-                yt_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                **_popen_kwargs(hide_window=True),
-            )
             player_proc = subprocess.Popen(
                 player_cmd,
-                stdin=yt_proc.stdout,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 **_popen_kwargs(hide_window=True),
             )
-            if yt_proc.stdout:
-                yt_proc.stdout.close()
-
-            self._yt_proc = yt_proc
             self._proc = player_proc
 
-        def _log_stderr(proc: subprocess.Popen, tag: str) -> None:
+        def _log_stderr(proc: subprocess.Popen) -> None:
             if not proc.stderr:
                 return
             err = proc.stderr.read().decode("utf-8", errors="ignore").strip()
             if err:
-                print(f"[{tag}] {err}")
+                print(f"[YouTube player] {err}")
 
-        threading.Thread(target=_log_stderr, args=(yt_proc, "YouTube yt-dlp"), daemon=True).start()
-        threading.Thread(target=_log_stderr, args=(player_proc, "YouTube player"), daemon=True).start()
-
+        threading.Thread(target=_log_stderr, args=(player_proc,), daemon=True).start()
         return True, f"Включила: {title}"
 
     def execute(self, cmd: str) -> tuple[bool, str]:

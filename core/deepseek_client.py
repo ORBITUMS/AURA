@@ -6,6 +6,13 @@ import time
 from typing import Callable
 import sys
 
+_VISION_TRIGGERS = (
+    "видишь", "видеть", "экран", "монитор", "скрин", "посмотри", "глянь",
+    "оцени", "что открыто", "что на экране", "что я делаю", "покажи", "зацени",
+)
+_TG_TRIGGERS = ("телеграм", "тг", "напиши ", "прочитай ", "чат", "сообщени", "перешли")
+_MEDIA_TRIGGERS = ("музык", "трек", "песн", "ютуб", "youtube", "видео", "пауз", "выключи звук", "vscode", "вскод")
+
 try:
     from patchright.sync_api import sync_playwright
     _USING_PATCHRIGHT = True
@@ -488,6 +495,31 @@ class DeepSeekClient:
         self._save_chat_url()
         return emotion, reply
 
+    def _build_context_hints(self, text: str, include_full_card: bool) -> str:
+        low = text.lower()
+        hints: list[str] = []
+
+        if any(k in low for k in _VISION_TRIGGERS):
+            hints.append(
+                "Ты УМЕЕШЬ видеть экран! Если спрашивают, можешь ли видеть — отвечай «да» "
+                "и сразу ставь [SYS_CMD: look_screen]."
+            )
+        if self.tg_enabled and any(k in low for k in _TG_TRIGGERS):
+            tg_hint = "ТГ: [TG_READ: Чат | кол-во], [TG_CHAT_START: Чат | мин]"
+            if self.tg_auto:
+                tg_hint += ", [TG_SEND: Чат | текст]"
+            hints.append(tg_hint)
+        if any(k in low for k in _MEDIA_TRIGGERS):
+            hints.append("Медиа/ПК: [SYS_CMD: music_play/pause/next/prev/stop | yt_play | запрос | open_vscode]")
+
+        if include_full_card and not hints:
+            hints.append(
+                "Твои навыки: зрение [SYS_CMD: look_screen], повторный шаг [SYS_CMD: next], "
+                "музыка/YouTube [SYS_CMD: music_* / yt_play | запрос], ТГ [TG_READ/TG_SEND/TG_CHAT_START]."
+            )
+
+        return f"[Навыки: {' | '.join(hints)}]" if hints else ""
+
     def reset_memory(self) -> tuple[str, str]:
         if CHAT_URL_FILE.exists():
             CHAT_URL_FILE.unlink()
@@ -910,6 +942,26 @@ class DeepSeekClient:
                 return "sad", f"Не смогла отправить в «{chat_name}»: {err}"
         return emotion, f"[{chat_name}] {final_reply}"
 
+    def comment_screen(self, image_path: str) -> tuple[str, str]:
+        """Режим наблюдения: смотрит скриншот экрана и коротко комментирует или [SKIP]."""
+        prompt = (
+            "[Режим наблюдения: ты сама заглянула на экран пользователя. "
+            "Коротко (1–2 предложения), живо и естественно прокомментируй, чем он сейчас занят. "
+            "Если экран пустой или с прошлого раза ничего не изменилось — ответь строго: [SKIP].]"
+        )
+        emotion, reply = self.send_message(
+            prompt,
+            include_time=True,
+            image_path=image_path,
+            raw_mode=True,
+            include_memory=False,
+        )
+        if not reply or self._aborted or self._cancel_current or _RE_SKIP.match(reply):
+            return "neutral", ""
+        clean = self._apply_memory_ops(reply)
+        clean = _RE_CLEAN_TAGS.sub("", clean).strip()
+        return emotion, clean
+
     def send_message(
         self,
         text: str,
@@ -941,6 +993,11 @@ class DeepSeekClient:
                 prefix_parts.append(mem_note)
             mark_memory_synced()
 
+        if not raw_mode and include_time:
+            hints_note = self._build_context_hints(text, include_full_card=remind_now)
+            if hints_note:
+                prefix_parts.append(hints_note)
+                
         payload = f"{' '.join(prefix_parts)}\n{text}" if prefix_parts else text
 
         textarea = self._page.locator("textarea").first

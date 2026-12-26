@@ -88,9 +88,8 @@ def _safe_unlink(path: Path) -> None:
 
 def discover_rvc_models() -> dict[str, tuple[str, Path]]:
     models: dict[str, tuple[str, Path]] = {}
-    if not RVC_DIR.exists():
-        return models
-    for pth in sorted(RVC_DIR.rglob("*.pth")):
+    RVC_DIR.mkdir(parents=True, exist_ok=True)
+    for pth in sorted(p for p in RVC_DIR.rglob("*") if p.is_file() and p.suffix.lower() == ".pth"):
         rel = pth.relative_to(RVC_DIR)
         key = f"rvc:{rel.as_posix()}"
         parts = list(rel.parent.parts) + [pth.stem]
