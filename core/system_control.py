@@ -1,10 +1,12 @@
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import threading
 import urllib.parse
+import urllib.request
 import webbrowser
 from pathlib import Path
 
@@ -148,7 +150,7 @@ class SystemController:
 
     def set_yt_player(self, player: str) -> None:
         clean = player.strip().lower()
-        if clean in ("ffplay", "mpv"):
+        if clean in ("browser", "ffplay", "mpv"):
             self.yt_player = clean
             update_settings(yt_player=self.yt_player)
             print(f"[YouTube] Плеер: {self.yt_player}")
@@ -261,15 +263,21 @@ class SystemController:
         return True, f"Выполнено в системном плеере ({action})."
 
     def _open_url(self, url: str) -> None:
-        if self._xdg_open:
+        if IS_WINDOWS:
+            try:
+                os.startfile(url)
+                return
+            except Exception:
+                pass
+        elif self._xdg_open:
             subprocess.Popen(
                 [self._xdg_open, url],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 **_popen_kwargs(hide_window=True, detached=True),
             )
-        else:
-            webbrowser.open(url)
+            return
+        webbrowser.open(url)
 
     def _find_vscode(self) -> str | None:
         if IS_WINDOWS:
@@ -281,8 +289,41 @@ class SystemController:
             return str(candidate) if candidate.exists() else None
         return shutil.which("code")
 
+    def _search_youtube_http(self, query: str) -> tuple[str | None, str | None]:
+        """Быстрый поиск первого видео без yt-dlp напрямую через HTML YouTube."""
+        try:
+            encoded = urllib.parse.quote_plus(query)
+            req = urllib.request.Request(
+                f"https://www.youtube.com/results?search_query={encoded}",
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+                    ),
+                    "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+                    "Cookie": "SOCS=CAI",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+
+            m = re.search(r'"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})"', html)
+            if m:
+                vid = m.group(1)
+                chunk = html[m.start():m.start() + 2000]
+                tm = re.search(r'"title":\{"runs":\[\{"text":"([^"]+)"', chunk)
+                title = tm.group(1).replace('\\"', '"') if tm else query
+                return vid, title
+        except Exception as e:
+            print(f"[YouTube HTTP] Ошибка поиска: {e}")
+        return None, None
+
     def _search_youtube_fast(self, query: str) -> tuple[str | None, str | None]:
-        """Быстро (за 1-2 сек) находит ID и название первого видео."""
+        """Находит ID и название первого видео (HTTP за ~0.5 сек, при неудаче — через yt-dlp)."""
+        vid, title = self._search_youtube_http(query)
+        if vid:
+            return vid, title
+
         try:
             res = subprocess.run(
                 [
@@ -367,16 +408,7 @@ class SystemController:
         if not q:
             return False, "Не указан запрос для YouTube."
 
-        if not self._ffplay:
-            self._ffplay = _find_binary("ffplay")
-        if not self._mpv:
-            self._mpv = _find_binary("mpv")
-
-        if not (self._mpv or self._ffplay):
-            encoded = urllib.parse.quote_plus(q)
-            self._open_url(f"https://www.youtube.com/results?search_query={encoded}")
-            return False, "Не найден ни ffplay, ни mpv — открыла поиск в браузере."
-
+        # Сначала всегда ищем конкретный ролик, чтобы сразу запускать видео, а не поиск
         video_id, title = self._search_youtube_fast(q)
         if not video_id:
             encoded = urllib.parse.quote_plus(q)
@@ -385,6 +417,20 @@ class SystemController:
 
         watch_url = f"https://www.youtube.com/watch?v={video_id}"
         title = title or q
+
+        if self.yt_player == "browser":
+            self._open_url(watch_url)
+            return True, f"Включила в браузере: {title}"
+
+        if not self._ffplay:
+            self._ffplay = _find_binary("ffplay")
+        if not self._mpv:
+            self._mpv = _find_binary("mpv")
+
+        if not (self._mpv or self._ffplay):
+            self._open_url(watch_url)
+            return True, f"Включила в браузере: {title}"
+
         w, h = self._parse_win_size()
         fmt = (
             "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
@@ -395,7 +441,7 @@ class SystemController:
         stream_url = self._resolve_stream_url(watch_url, fmt)
         if not stream_url:
             self._open_url(watch_url)
-            return True, f"Не удалось получить поток — открыла в браузере: {title}"
+            return True, f"Включила в браузере: {title}"
 
         use_mpv = (self.yt_player == "mpv" and self._mpv) or (not self._ffplay and self._mpv)
         if use_mpv:

@@ -36,7 +36,7 @@ TG_PREFIX_STYLES = [
 
 # --- Музыка и YouTube ---
 MUSIC_VOLUME = 40              # громкость музыки и YouTube (0..100)
-YT_PLAYER = "ffplay"           # "ffplay" или "mpv" (пайп через yt-dlp)
+YT_PLAYER = "browser" if sys.platform == "win32" else "ffplay"
 YT_AUDIO_ONLY = False          # False = окно с видео, True = только звук в фоне
 YT_WINDOW_SIZE = "640x360"
 YT_COOKIES_BROWSER = "" if sys.platform == "win32" else "firefox"

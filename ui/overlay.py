@@ -795,7 +795,7 @@ class WaifuOverlay(QWidget):
         is_first_run = not CHAT_URL_FILE.exists() and "show_browser" not in settings
 
         saved_yt = str(settings.get("yt_player", YT_PLAYER)).strip().lower()
-        self._yt_player = saved_yt if saved_yt in ("ffplay", "mpv") else "ffplay"
+        self._yt_player = saved_yt if saved_yt in ("browser", "ffplay", "mpv") else YT_PLAYER
         self._music_volume = int(settings.get("music_volume", MUSIC_VOLUME))
         self._yt_audio_only = bool(settings.get("yt_audio_only", YT_AUDIO_ONLY))
         self._yt_window_size = str(settings.get("yt_window_size", YT_WINDOW_SIZE))
@@ -1377,7 +1377,11 @@ class WaifuOverlay(QWidget):
         self._add_radio_submenu(
             media_menu,
             f"YouTube плеер ({self._yt_player})",
-            [("ffplay", "ffplay (по умолчанию)"), ("mpv", "mpv (лёгкое окно)")],
+            [
+                ("browser", "Браузер (сразу видео, рекомендуется для Windows)"),
+                ("ffplay", "ffplay (мини-окно)"),
+                ("mpv", "mpv (лёгкое окно)"),
+            ],
             self._yt_player,
             self._select_yt_player,
         )
