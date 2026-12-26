@@ -1,498 +1,1389 @@
-import json
+import os
+from pathlib import Path
 import queue
-import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-import urllib.request
-import wave
-from pathlib import Path
-from typing import Callable
+import traceback
 
-import numpy as np
-import pygame
-import soundfile as sf
-import torch
-from num2words import num2words
+from PyQt6.QtCore import (
+    Qt,
+    QThread,
+    pyqtSignal,
+    QPoint,
+    QPropertyAnimation,
+    QEasingCurve,
+    QTimer,
+    QSize,
+    QRectF,
+)
+from PyQt6.QtGui import (
+    QPixmap,
+    QImage,
+    QAction,
+    QActionGroup,
+    QIcon,
+    QPainter,
+    QPen,
+    QColor,
+    QPainterPath,
+)
+from PyQt6.QtWidgets import (
+    QApplication,
+    QWidget,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QVBoxLayout,
+    QHBoxLayout,
+    QMenu,
+    QGraphicsOpacityEffect,
+    QSizePolicy,
+    QInputDialog,
+)
 
 from config import (
-    ELEVENLABS_API_KEY,
-    ELEVENLABS_MODEL_ID,
-    ELEVENLABS_VOICE_ID,
-    FISH_API_KEY,
-    FISH_VOICE_ID,
-    MODELS_DIR,
-    RVC_DIR,
-    RVC_INDEX_RATE,
+    BUBBLE_AUTOHIDE_MS,
+    CHAT_URL_FILE,
+    HEADLESS,
+    MEMORY_FILE,
+    MUSIC_VOLUME,
     RVC_PITCH_SHIFT,
-    SILERO_MODEL_URL,
-    SILERO_SAMPLE_RATE,
-    TTS_BACKEND,
+    SPRITES_DIR,
+    TG_CHAT_DEBOUNCE_MS,
+    TG_CHAT_DEFAULT_MINUTES,
+    TG_CHAT_HISTORY_LIMIT,
+    TG_CHAT_MAX_REPLIES,
+    TG_CHAT_POLL_MS,
+    TG_PREFIX_STYLES,
+    TG_PREFIX_TEXT,
+    WINDOW_HEIGHT,
+    WINDOW_WIDTH,
+    YT_AUDIO_ONLY,
+    YT_COOKIES_BROWSER,
+    YT_PLAYER,
+    YT_WINDOW_SIZE,
 )
+from core.deepseek_client import DeepSeekClient
+from core.memory import ensure_memory_file
 from core.settings import load_settings, update_settings
+from core.tts import VoiceEngine
 
-SILERO_PRESETS: dict[str, tuple[str, str, str | None]] = {
-    "raw": ("Обычный (Xenia, без фильтров)", "xenia", None),
-    "soft": (
-        "Нежный (Xenia, мягкий)",
-        "xenia",
-        "equalizer=f=3200:t=q:w=1.4:g=-3.5,equalizer=f=220:t=q:w=1.2:g=2.0,lowpass=f=8800",
-    ),
-    "anime": (
-        "Аниме-фильтр (Xenia, выше)",
-        "xenia",
-        "asetrate=50880,aresample=48000,atempo=0.9434,equalizer=f=3000:t=q:w=1.5:g=-3.0,lowpass=f=9000",
-    ),
-    "baya": (
-        "Спокойный (Baya, тёплый)",
-        "baya",
-        "equalizer=f=3000:t=q:w=1.4:g=-2.5,equalizer=f=240:t=q:w=1.2:g=1.5,lowpass=f=9200",
-    ),
-}
+_FONT_STACK = "'Segoe UI', -apple-system, 'SF Pro Text', 'Inter', 'Ubuntu', sans-serif"
 
-_SHY_FX = "equalizer=f=3200:t=q:w=1.4:g=-4.0,equalizer=f=220:t=q:w=1.2:g=2.5,lowpass=f=8000,volume=-1.8dB"
-_LOVE_FX = "equalizer=f=3000:t=q:w=1.5:g=-2.0,equalizer=f=4800:t=q:w=1.2:g=2.0,equalizer=f=240:t=q:w=1.2:g=1.5,lowpass=f=9800,volume=0.6dB"
-
-EMOTION_FX: dict[str, str | None] = {
-    "neutral": None,
-    "happy": "volume=0.5dB",
-    "angry": "equalizer=f=2800:t=q:w=1.4:g=1.5,volume=0.8dB",
-    "shy": _SHY_FX,
-    "sad": _SHY_FX,
-    "love": _LOVE_FX,
-    "surprised": _LOVE_FX,
-    "wink": _LOVE_FX,
-}
-
-_RE_SENTENCE = re.compile(r"(?<=[.!?…])\s+")
-_RE_BRACKETS = re.compile(r"\[[A-Za-z_]+(?::[^\]]*)?\]")
-_RE_ASTERISKS = re.compile(r"\*[^*]+\*")
-_RE_SPACES = re.compile(r"\s+")
-_RE_DIGITS = re.compile(r"\d+")
-_RE_NON_RU = re.compile(r"[^а-яА-ЯёЁ\s.,!?;:\-—…]")
-_RE_TAG_SAFE = re.compile(r"[^a-zA-Z0-9_]+")
+_MENU_STYLE = """
+    QMenu {
+        background-color: rgba(38, 38, 42, 242);
+        color: #FFFFFF;
+        border: 1px solid rgba(255, 255, 255, 35);
+        border-radius: 10px;
+        padding: 4px;
+    }
+    QMenu::item {
+        padding: 6px 18px;
+        border-radius: 6px;
+    }
+    QMenu::item:selected {
+        background-color: rgba(255, 255, 255, 40);
+    }
+    QMenu::item:disabled {
+        color: rgba(255, 255, 255, 90);
+    }
+    QMenu::separator {
+        height: 1px;
+        background: rgba(255, 255, 255, 25);
+        margin: 4px 10px;
+    }
+"""
 
 
-def discover_rvc_models() -> dict[str, tuple[str, Path]]:
-    models: dict[str, tuple[str, Path]] = {}
-    if not RVC_DIR.exists():
-        return models
-    for pth in sorted(RVC_DIR.rglob("*.pth")):
-        rel = pth.relative_to(RVC_DIR)
-        key = f"rvc:{rel.as_posix()}"
-        parts = list(rel.parent.parts) + [pth.stem]
-        label = "RVC: " + " / ".join(p for p in parts if p and p != ".")
-        models[key] = (label, pth)
-    return models
+def _trim_bottom_alpha(pixmap: QPixmap) -> QPixmap:
+    img = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+    w, h = img.width(), img.height()
+    bottom = h - 1
+    while bottom > 0:
+        has_pixel = False
+        for x in range(0, w, 2):
+            if img.pixelColor(x, bottom).alpha() > 12:
+                has_pixel = True
+                break
+        if has_pixel:
+            break
+        bottom -= 1
+    if bottom < h - 1:
+        return pixmap.copy(0, 0, w, bottom + 1)
+    return pixmap
 
 
-def split_into_sentences(text: str) -> list[str]:
-    """Режет текст на предложения, склеивая слишком короткие обрывки (<18 символов)."""
-    raw_parts = [p.strip() for p in _RE_SENTENCE.split(text) if p.strip()]
-    if len(raw_parts) <= 1:
-        return raw_parts
+def _make_eye_icon() -> QIcon:
+    pix = QPixmap(24, 24)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-    merged: list[str] = []
-    for part in raw_parts:
-        if merged and len(merged[-1]) < 18:
-            merged[-1] = f"{merged[-1]} {part}"
-        else:
-            merged.append(part)
-    if len(merged) > 1 and len(merged[-1]) < 12:
-        merged[-2] = f"{merged[-2]} {merged[-1]}"
-        merged.pop()
-    return merged
+    pen = QPen(QColor("#E5E5EA"), 1.7)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+
+    path = QPainterPath()
+    path.moveTo(2.5, 12.0)
+    path.quadTo(12.0, 4.2, 21.5, 12.0)
+    path.quadTo(12.0, 19.8, 2.5, 12.0)
+    p.drawPath(path)
+
+    p.drawEllipse(QRectF(9.0, 9.0, 6.0, 6.0))
+    p.end()
+    return QIcon(pix)
 
 
-class VoiceEngine:
-    def __init__(self, on_speaking_changed: Callable[[bool], None] | None = None):
-        pygame.mixer.init()
-        self._tmp_dir = Path(tempfile.gettempdir())
-        self._synth_lock = threading.Lock()
-        self._model = None
-        self._rvc = None
-        self._rvc_tags: set[str] = set()
-        self._ready = threading.Event()
-        self._ffmpeg = shutil.which("ffmpeg")
-        self._gen_id = 0
-        self._on_speaking_changed = on_speaking_changed
+def _is_image_blank(pixmap: QPixmap) -> bool:
+    if pixmap.isNull() or pixmap.width() < 10 or pixmap.height() < 10:
+        return True
+    img = pixmap.toImage()
+    w, h = img.width(), img.height()
+    for fx in (0.2, 0.5, 0.8):
+        for fy in (0.2, 0.5, 0.8):
+            c = img.pixelColor(int(w * fx), int(h * fy))
+            if c.red() > 5 or c.green() > 5 or c.blue() > 5:
+                return False
+    return True
 
-        self.muted = False
-        self.volume = 100
-        self.rvc_pitch = RVC_PITCH_SHIFT
-        self.emotion_fx_enabled = True
 
-        rvc_models = discover_rvc_models()
-        self.preset = next(iter(rvc_models), "raw")
-        self._load_settings()
+def _open_file_native(path: Path) -> None:
+    if sys.platform == "win32":
+        os.startfile(str(path))
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
 
-        if TTS_BACKEND == "silero":
-            threading.Thread(target=self._load_silero, daemon=True).start()
-        else:
-            self._ready.set()
-            print(f"[TTS] Движок: {TTS_BACKEND}")
 
-    def _emit_speaking(self, speaking: bool) -> None:
-        if self._on_speaking_changed:
-            try:
-                self._on_speaking_changed(speaking)
-            except Exception:
-                pass
+class BrainWorker(QThread):
+    screen_capture_requested = pyqtSignal()
+    reply_ready = pyqtSignal(str, str)
+    status_changed = pyqtSignal(str)
+    tg_chat_requested = pyqtSignal(str, int)
+    tg_chat_stop_requested = pyqtSignal()
+    shutdown_requested = pyqtSignal()
+    tg_messages_polled = pyqtSignal(list)
+    speaking_changed = pyqtSignal(bool)
 
-    def _load_settings(self) -> None:
-        data = load_settings()
-        saved_preset = data.get("preset")
-        available = dict(self.get_presets())
-        if saved_preset in available:
-            self.preset = saved_preset
-        self.muted = bool(data.get("muted", False))
-        self.volume = max(0, min(100, int(data.get("voice_volume", 100))))
-        self.rvc_pitch = max(-12, min(12, int(data.get("rvc_pitch", RVC_PITCH_SHIFT))))
-        self.emotion_fx_enabled = bool(data.get("emotion_fx", True))
-        try:
-            if pygame.mixer.get_init():
-                pygame.mixer.music.set_volume(self.volume / 100.0)
-        except Exception:
-            pass
+    def __init__(self):
+        super().__init__()
+        self._queue: queue.Queue[tuple[str, object]] = queue.Queue()
+        self._tts = VoiceEngine(on_speaking_changed=self.speaking_changed.emit)
+        self._client: DeepSeekClient | None = None
+        self._busy = True
+        self._pending_show_browser: bool | None = None
+        self._screen_event = threading.Event()
+        self._screen_result: Path | None = None
 
-    def get_presets(self) -> list[tuple[str, str]]:
-        items: list[tuple[str, str]] = []
-        for key, (label, _) in discover_rvc_models().items():
-            items.append((key, label))
-        for key, (label, _, _) in SILERO_PRESETS.items():
-            items.append((key, label))
-        return items
+    def is_busy(self) -> bool:
+        return self._busy or not self._queue.empty()
+
+    # --- Захват экрана и промежуточные реплики ---
+
+    def _request_screen_capture(self) -> Path | None:
+        self._screen_result = None
+        self._screen_event.clear()
+        self.status_changed.emit("Смотрит экран...")
+        self.screen_capture_requested.emit()
+        if not self._screen_event.wait(timeout=10.0):
+            print("[Screen] Таймаут ожидания скриншота из UI-потока.")
+        return self._screen_result
+
+    def provide_screen_capture(self, path: Path | None) -> None:
+        self._screen_result = path
+        self._screen_event.set()
+
+    def _on_interim_reply(self, emotion: str, text: str) -> None:
+        if text and not (self._client and self._client._aborted):
+            self.reply_ready.emit(emotion, text)
+            self._tts.speak(text, emotion)
+
+    # --- Команды диалога и Telegram ---
+
+    def ask(self, text: str) -> None:
+        self._queue.put(("ask", text))
+
+    def ask_with_screen(self, text: str, image_path: str) -> None:
+        self._queue.put(("ask_screen", (text, image_path)))
+
+    def open_tg_chat(self, chat_name: str) -> None:
+        self._queue.put(("open_tg_chat", chat_name))
+
+    def poll_tg_chat(self) -> None:
+        self._queue.put(("poll_tg_chat", None))
+
+    def stop_tg_chat(self) -> None:
+        self._queue.put(("stop_tg_chat", None))
+
+    def reply_tg_chat(self, chat_name: str, messages: list[str]) -> None:
+        self._queue.put(("reply_tg_chat", (chat_name, messages)))
+
+    def reset_memory(self) -> None:
+        self._queue.put(("reset", None))
+
+    def open_telegram(self) -> None:
+        self._queue.put(("open_tg", None))
+
+    # --- Настройки клиента ---
+
+    def set_tg_enabled(self, enabled: bool) -> None:
+        self._queue.put(("set_tg_enabled", enabled))
+
+    def set_tg_auto(self, enabled: bool) -> None:
+        self._queue.put(("set_tg_auto", enabled))
+
+    def set_tg_prefix(self, enabled: bool) -> None:
+        self._queue.put(("set_tg_prefix", enabled))
+
+    def set_tg_prefix_text(self, text: str) -> None:
+        self._queue.put(("set_tg_prefix_text", text))
+
+    def set_tg_history_limit(self, limit: int) -> None:
+        self._queue.put(("set_tg_history_limit", limit))
+
+    def set_memory_enabled(self, enabled: bool) -> None:
+        self._queue.put(("set_memory_enabled", enabled))
+
+    def set_yt_player(self, player: str) -> None:
+        self._queue.put(("set_yt_player", player))
+
+    def set_music_volume(self, volume: int) -> None:
+        self._queue.put(("set_music_volume", volume))
+
+    def set_yt_audio_only(self, audio_only: bool) -> None:
+        self._queue.put(("set_yt_audio_only", audio_only))
+
+    def set_yt_window_size(self, size: str) -> None:
+        self._queue.put(("set_yt_window_size", size))
+
+    def set_yt_cookies_browser(self, browser: str) -> None:
+        self._queue.put(("set_yt_cookies_browser", browser))
+
+    def set_show_browser(self, show: bool) -> None:
+        self._pending_show_browser = show
+        if self._client:
+            self._client.cancel_current()
+        self._queue.put(("set_show_browser", show))
+
+    # --- Настройки голоса (мгновенно, без очереди) ---
 
     def set_muted(self, muted: bool) -> None:
-        self.muted = bool(muted)
-        update_settings(muted=self.muted)
-        if self.muted:
-            self._gen_id += 1
-            self._emit_speaking(False)
+        self._tts.set_muted(muted)
+
+    def set_voice_volume(self, volume: int) -> None:
+        self._tts.set_volume(volume)
+
+    def set_rvc_pitch(self, pitch: int) -> None:
+        self._tts.set_rvc_pitch(pitch)
+
+    def set_emotion_fx(self, enabled: bool) -> None:
+        self._tts.set_emotion_fx(enabled)
+
+    def set_voice_preset(self, preset_key: str) -> None:
+        self._tts.set_preset(preset_key)
+        self._tts.speak("Приветик! Вот так звучит этот голос.")
+
+    def get_voice_presets(self) -> list[tuple[str, str]]:
+        return self._tts.get_presets()
+
+    def stop(self) -> None:
+        self._tts.stop()
+        self._screen_event.set()
+        if self._client:
+            self._client.abort()
+        self._queue.put(("stop", None))
+
+    def _apply_pending_browser_toggle(self) -> None:
+        if self._pending_show_browser is None or not self._client:
+            return
+        show = self._pending_show_browser
+        self._pending_show_browser = None
+        self.status_changed.emit("Переключаю браузер...")
+        self._client.set_headless(not show)
+        self.status_changed.emit("Браузер открыт." if show else "Браузер скрыт в фон.")
+
+    def _check_chat_start_trigger(self) -> None:
+        if not self._client:
+            return
+        if self._client.pending_chat_start:
+            target, minutes = self._client.pending_chat_start
+            self._client.pending_chat_start = None
+            self.tg_chat_requested.emit(target, minutes or 0)
+        if getattr(self._client, "pending_stop_tg", False):
+            self._client.pending_stop_tg = False
+            self.tg_chat_stop_requested.emit()
+        if getattr(self._client, "pending_shutdown", False):
+            self._client.pending_shutdown = False
+            self.shutdown_requested.emit()
+
+    def run(self) -> None:
+        self._client = DeepSeekClient(screen_capturer=self._request_screen_capture)
+        if hasattr(self._client, "set_interim_callback"):
+            self._client.set_interim_callback(self._on_interim_reply)
+        try:
+            self._busy = True
+            self.status_changed.emit("Подключаюсь...")
+            emotion, greeting = self._client.start()
+            if self._client._aborted:
+                return
+            if greeting:
+                self.reply_ready.emit(emotion, greeting)
+                self._tts.speak(greeting, emotion)
+            self._busy = False
+
+            while True:
+                if self._pending_show_browser is not None:
+                    self._busy = True
+                    try:
+                        self._apply_pending_browser_toggle()
+                    except Exception as e:
+                        self.reply_ready.emit("angry", f"Сбой браузера: {e}")
+                    finally:
+                        self._busy = False
+
+                cmd, payload = self._queue.get()
+                if cmd == "stop" or self._client._aborted:
+                    break
+
+                self._busy = True
+                self._client.clear_cancel()
+                try:
+                    if cmd == "set_show_browser":
+                        self._apply_pending_browser_toggle()
+                    elif cmd == "reset":
+                        self.status_changed.emit("Стираю память...")
+                        emotion, reply = self._client.reset_memory()
+                        if reply and not self._client._aborted:
+                            self.reply_ready.emit(emotion, reply)
+                            self._tts.speak(reply, emotion)
+                    elif cmd == "ask" and isinstance(payload, str):
+                        self.status_changed.emit("Печатает...")
+                        emotion, reply = self._client.send_message(payload)
+                        if reply and not self._client._aborted:
+                            self.reply_ready.emit(emotion, reply)
+                            self._tts.speak(reply, emotion)
+                            self._check_chat_start_trigger()
+                    elif cmd == "ask_screen" and isinstance(payload, tuple):
+                        text, img_path = payload
+                        self.status_changed.emit("Смотрит экран...")
+                        emotion, reply = self._client.send_message(text, image_path=img_path)
+                        if reply and not self._client._aborted:
+                            self.reply_ready.emit(emotion, reply)
+                            self._tts.speak(reply, emotion)
+                            self._check_chat_start_trigger()
+                    elif cmd == "open_tg_chat" and isinstance(payload, str):
+                        ok, msg, history, last_is_in = self._client.open_tg_chat_mode(payload)
+                        if not ok:
+                            self.reply_ready.emit("sad", msg)
+                        else:
+                            self.status_changed.emit(msg)
+                            if last_is_in and not self._client._aborted:
+                                emotion, reply = self._client.reply_in_tg_chat(
+                                    payload, history_override=history
+                                )
+                                if reply and not self._client._aborted:
+                                    self.reply_ready.emit(emotion, reply)
+                                self._check_chat_start_trigger()
+                    elif cmd == "poll_tg_chat":
+                        new_msgs = self._client.poll_tg_messages()
+                        if new_msgs:
+                            self.tg_messages_polled.emit(new_msgs)
+                    elif cmd == "stop_tg_chat":
+                        self._client.stop_tg_chat_mode()
+                    elif cmd == "reply_tg_chat" and isinstance(payload, tuple):
+                        chat_name, msgs = payload
+                        emotion, reply = self._client.reply_in_tg_chat(chat_name, msgs)
+                        if reply and not self._client._aborted:
+                            self.reply_ready.emit(emotion, reply)
+                        self._check_chat_start_trigger()
+                    elif cmd == "open_tg":
+                        self._client.open_telegram()
+                        self.status_changed.emit("Открыла Telegram Web в браузере.")
+                    elif cmd == "set_tg_enabled":
+                        self._client.set_tg_enabled(bool(payload))
+                    elif cmd == "set_tg_auto":
+                        self._client.set_tg_auto(bool(payload))
+                    elif cmd == "set_tg_prefix":
+                        self._client.set_tg_prefix(bool(payload))
+                    elif cmd == "set_tg_prefix_text":
+                        self._client.set_tg_prefix_text(str(payload))
+                    elif cmd == "set_tg_history_limit":
+                        self._client.set_tg_history_limit(int(payload))
+                    elif cmd == "set_memory_enabled":
+                        self._client.set_memory_enabled(bool(payload))
+                    elif cmd == "set_yt_player":
+                        self._client.set_yt_player(str(payload))
+                    elif cmd == "set_music_volume":
+                        self._client.set_music_volume(int(payload))
+                    elif cmd == "set_yt_audio_only":
+                        self._client.set_yt_audio_only(bool(payload))
+                    elif cmd == "set_yt_window_size":
+                        self._client.set_yt_window_size(str(payload))
+                    elif cmd == "set_yt_cookies_browser":
+                        self._client.set_yt_cookies_browser(str(payload))
+                except Exception as e:
+                    traceback.print_exc()
+                    if not self._client._aborted:
+                        if cmd == "poll_tg_chat":
+                            print(f"[TG Poll] Ошибка: {e}")
+                        else:
+                            self.reply_ready.emit("angry", f"Сбой: {e}")
+                finally:
+                    self._busy = False
+        except Exception as e:
+            traceback.print_exc()
+            if not (self._client and self._client._aborted):
+                self.reply_ready.emit("angry", f"Ошибка: {e}")
+        finally:
+            self._busy = False
             try:
-                if pygame.mixer.get_init() and pygame.mixer.music.get_busy():
-                    pygame.mixer.music.stop()
+                self._client.close()
             except Exception:
                 pass
 
-    def set_volume(self, volume: int) -> None:
-        self.volume = max(0, min(100, int(volume)))
-        update_settings(voice_volume=self.volume)
-        try:
-            if pygame.mixer.get_init():
-                pygame.mixer.music.set_volume(self.volume / 100.0)
-        except Exception:
-            pass
-        print(f"[TTS] Громкость голоса: {self.volume}%")
 
-    def set_rvc_pitch(self, pitch: int) -> None:
-        self.rvc_pitch = max(-12, min(12, int(pitch)))
-        update_settings(rvc_pitch=self.rvc_pitch)
-        with self._synth_lock:
-            self._rvc_tags.clear()
-        print(f"[TTS] Тон RVC (pitch): {self.rvc_pitch:+d}")
+class WaifuOverlay(QWidget):
+    def __init__(self):
+        super().__init__()
+        self._drag_pos: QPoint | None = None
+        self._sprites: dict[str, QPixmap] = {}
+        self._is_speaking = False
+        self._exiting = False
 
-    def set_emotion_fx(self, enabled: bool) -> None:
-        self.emotion_fx_enabled = bool(enabled)
-        update_settings(emotion_fx=self.emotion_fx_enabled)
-        print(f"[TTS] Эффекты эмоций: {'вкл' if self.emotion_fx_enabled else 'выкл'}")
+        # Состояние всех настроек (подгружается в _init_worker)
+        self._voice_muted = False
+        self._current_preset = "raw"
+        self._voice_volume = 100
+        self._rvc_pitch = RVC_PITCH_SHIFT
+        self._emotion_fx = True
 
-    def set_preset(self, preset_key: str) -> None:
-        all_presets = dict(self.get_presets())
-        if preset_key in all_presets:
-            self.preset = preset_key
-            update_settings(preset=self.preset)
-            print(f"[TTS] Пресет голоса: {all_presets[preset_key]}")
+        self._music_volume = MUSIC_VOLUME
+        self._yt_player = YT_PLAYER
+        self._yt_audio_only = YT_AUDIO_ONLY
+        self._yt_window_size = YT_WINDOW_SIZE
+        self._yt_cookies_browser = YT_COOKIES_BROWSER
 
-    def stop(self) -> None:
-        self._gen_id += 1
-        self.muted = True
-        self._emit_speaking(False)
-        try:
-            if pygame.mixer.get_init():
-                pygame.mixer.music.stop()
-                pygame.mixer.quit()
-        except Exception:
-            pass
+        self._tg_enabled = True
+        self._tg_auto = False
+        self._tg_prefix = False
+        self._tg_prefix_text = TG_PREFIX_TEXT
+        self._tg_history_limit = TG_CHAT_HISTORY_LIMIT
+        self._chat_duration_min = TG_CHAT_DEFAULT_MINUTES
+        self._chat_session_min = TG_CHAT_DEFAULT_MINUTES
 
-    def _load_silero(self) -> None:
-        try:
-            MODELS_DIR.mkdir(parents=True, exist_ok=True)
-            model_path = MODELS_DIR / "v4_ru.pt"
-            if not model_path.exists():
-                print("[TTS] Скачиваю локальную модель Silero TTS...")
-                torch.hub.download_url_to_file(SILERO_MODEL_URL, str(model_path))
+        self._memory_enabled = True
+        self._show_browser = False
+        self._bubble_autohide_ms = BUBBLE_AUTOHIDE_MS
 
-            torch.set_num_threads(4)
-            importer = torch.package.PackageImporter(str(model_path))
-            model = importer.load_pickle("tts_models", "model")
-            model.to(torch.device("cpu"))
-            self._model = model
-            all_presets = dict(self.get_presets())
-            print(f"[TTS] Silero готов (пресет: {all_presets.get(self.preset, self.preset)})")
-        except Exception as e:
-            print(f"[TTS] Ошибка загрузки Silero: {e}")
-        finally:
-            self._ready.set()
+        # Режим общения в Telegram
+        self._chat_mode_active = False
+        self._chat_mode_target: str | None = None
+        self._chat_replies_sent = 0
+        self._pending_tg_msgs: list[str] = []
 
-    def _ensure_rvc_tag(self, preset_key: str) -> str | None:
-        rvc_models = discover_rvc_models()
-        entry = rvc_models.get(preset_key)
-        if not entry:
-            return None
+        self._chat_poll_timer = QTimer(self)
+        self._chat_poll_timer.setInterval(TG_CHAT_POLL_MS)
+        self._chat_poll_timer.timeout.connect(self._on_chat_poll_tick)
 
-        label, pth_path = entry
-        tag = _RE_TAG_SAFE.sub("_", f"{preset_key}_p{self.rvc_pitch}")
+        self._chat_debounce_timer = QTimer(self)
+        self._chat_debounce_timer.setSingleShot(True)
+        self._chat_debounce_timer.setInterval(TG_CHAT_DEBOUNCE_MS)
+        self._chat_debounce_timer.timeout.connect(self._on_chat_debounce_fire)
 
-        try:
-            if self._rvc is None:
-                if not hasattr(torch.jit, "script"):
-                    torch.jit.script = lambda fn, *args, **kwargs: fn
-                if not hasattr(torch.jit, "ignore"):
-                    torch.jit.ignore = lambda fn, *args, **kwargs: fn
-                if not getattr(torch.load, "_rvc_patched", False):
-                    _orig_load = torch.load
+        self._chat_end_timer = QTimer(self)
+        self._chat_end_timer.setSingleShot(True)
+        self._chat_end_timer.timeout.connect(self._on_chat_mode_expired)
 
-                    def _compat_load(*args, **kwargs):
-                        kwargs.setdefault("weights_only", False)
-                        return _orig_load(*args, **kwargs)
+        self._bubble_hide_timer = QTimer(self)
+        self._bubble_hide_timer.setSingleShot(True)
+        self._bubble_hide_timer.setInterval(BUBBLE_AUTOHIDE_MS)
+        self._bubble_hide_timer.timeout.connect(self._fade_out_bubble)
 
-                    _compat_load._rvc_patched = True
-                    torch.load = _compat_load
+        self._load_sprites()
+        self._init_ui()
+        self._restore_position()
+        self._init_worker()
 
-                from infer_rvc_python import BaseLoader
+    def _load_sprites(self) -> None:
+        for png in SPRITES_DIR.glob("*.png"):
+            pix = QPixmap(str(png))
+            if png.stem != "heart":
+                pix = _trim_bottom_alpha(pix)
+            self._sprites[png.stem] = pix
 
-                print("[TTS] Инициализирую движок RVC...")
-                self._rvc = BaseLoader(only_cpu=True, hubert_path=None, rmvpe_path=None)
+    def _init_ui(self) -> None:
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setFixedWidth(WINDOW_WIDTH)
+        self.setMinimumHeight(WINDOW_HEIGHT)
 
-            if tag not in self._rvc_tags:
-                index_files = sorted(pth_path.parent.glob("*.index"))
-                index_file = str(index_files[0]) if index_files else ""
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(0)
 
-                print(f"[TTS] Загружаю {label} (pitch={self.rvc_pitch:+d})...")
-                self._rvc.apply_conf(
-                    tag=tag,
-                    file_model=str(pth_path),
-                    pitch_algo="rmvpe+",
-                    pitch_lvl=self.rvc_pitch,
-                    file_index=index_file,
-                    index_influence=RVC_INDEX_RATE if index_file else 0.0,
-                    respiration_median_filtering=3,
-                    envelope_ratio=0.25,
-                    consonant_breath_protection=0.5,
+        # 1. НАД НЕЙ: её реплика
+        self.bot_bubble = QLabel("Загружаюсь...")
+        self.bot_bubble.setWordWrap(True)
+        self.bot_bubble.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.bot_bubble.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.bot_bubble.setStyleSheet(
+            f"""
+            QLabel {{
+                background-color: rgba(28, 28, 30, 215);
+                color: #F5F5F7;
+                border: 1px solid rgba(255, 255, 255, 42);
+                border-radius: 16px;
+                padding: 9px 14px;
+                font-size: 13px;
+                font-family: {_FONT_STACK};
+            }}
+            """
+        )
+        self._bubble_opacity = QGraphicsOpacityEffect(self.bot_bubble)
+        self._bubble_opacity.setOpacity(1.0)
+        self.bot_bubble.setGraphicsEffect(self._bubble_opacity)
+        self._bubble_fade = QPropertyAnimation(self._bubble_opacity, b"opacity", self)
+        layout.addWidget(self.bot_bubble)
+        layout.addSpacing(8)
+
+        # 2. В ЦЕНТРЕ: статичный спрайт вплотную к полю ввода
+        self.sprite_label = QLabel()
+        self.sprite_label.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom)
+        self.sprite_label.setFixedHeight(300)
+        self.sprite_label.setContentsMargins(0, 0, 0, 0)
+        self.sprite_label.setStyleSheet("background: transparent; margin: 0px; padding: 0px;")
+        layout.addWidget(self.sprite_label)
+        self.set_emotion("neutral")
+
+        # 3. ПОД НЕЙ: поле ввода + кнопка глазика
+        input_row = QHBoxLayout()
+        input_row.setContentsMargins(0, 0, 0, 0)
+        input_row.setSpacing(6)
+
+        self.input_box = QLineEdit()
+        self.input_box.setPlaceholderText("Написать ей...")
+        self.input_box.setStyleSheet(
+            f"""
+            QLineEdit {{
+                background-color: rgba(28, 28, 30, 225);
+                color: #FFFFFF;
+                border: 1px solid rgba(255, 255, 255, 42);
+                border-radius: 16px;
+                padding: 8px 14px;
+                font-size: 13px;
+                font-family: {_FONT_STACK};
+            }}
+            QLineEdit:focus {{
+                border: 1px solid rgba(255, 255, 255, 110);
+                background-color: rgba(38, 38, 42, 240);
+            }}
+            """
+        )
+        self.input_box.returnPressed.connect(self._on_send)
+        input_row.addWidget(self.input_box, stretch=1)
+
+        self.eye_btn = QPushButton()
+        self.eye_btn.setIcon(_make_eye_icon())
+        self.eye_btn.setIconSize(QSize(18, 18))
+        self.eye_btn.setFixedSize(36, 36)
+        self.eye_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.eye_btn.setToolTip("Показать ей текущий экран")
+        self.eye_btn.setStyleSheet(
+            """
+            QPushButton {
+                background-color: rgba(28, 28, 30, 225);
+                border: 1px solid rgba(255, 255, 255, 42);
+                border-radius: 16px;
+            }
+            QPushButton:hover {
+                background-color: rgba(48, 48, 52, 240);
+                border: 1px solid rgba(255, 255, 255, 95);
+            }
+            QPushButton:pressed {
+                background-color: rgba(65, 65, 70, 245);
+            }
+            """
+        )
+        self.eye_btn.clicked.connect(self._on_send_screen)
+        input_row.addWidget(self.eye_btn)
+
+        layout.addLayout(input_row)
+        layout.addSpacing(6)
+
+        # 4. ПОД ПОЛЕМ ВВОДА: твоё последнее сообщение
+        self.user_bubble = QLabel("")
+        self.user_bubble.setWordWrap(True)
+        self.user_bubble.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.user_bubble.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.user_bubble.setStyleSheet(
+            f"""
+            QLabel {{
+                background-color: rgba(58, 58, 62, 205);
+                color: #D1D1D6;
+                border: 1px solid rgba(255, 255, 255, 28);
+                border-radius: 14px;
+                padding: 7px 14px;
+                font-size: 12px;
+                font-family: {_FONT_STACK};
+            }}
+            """
+        )
+        self.user_bubble.hide()
+        layout.addWidget(self.user_bubble)
+        layout.addSpacing(6)
+
+        # 5. КНОПКА ПРОДЛЕНИЯ РЕЖИМА ОБЩЕНИЯ
+        self.continue_bar = QWidget()
+        cbar_layout = QHBoxLayout(self.continue_bar)
+        cbar_layout.setContentsMargins(0, 0, 0, 0)
+        cbar_layout.setSpacing(6)
+
+        self.continue_btn = QPushButton("Продолжить общение?")
+        self.continue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.continue_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: rgba(48, 48, 54, 235);
+                color: #FFFFFF;
+                border: 1px solid rgba(255, 255, 255, 65);
+                border-radius: 14px;
+                padding: 7px 12px;
+                font-size: 12px;
+                font-family: {_FONT_STACK};
+            }}
+            QPushButton:hover {{
+                background-color: rgba(68, 68, 76, 245);
+                border: 1px solid rgba(255, 255, 255, 115);
+            }}
+            """
+        )
+        self.continue_btn.clicked.connect(self._on_continue_chat)
+        cbar_layout.addWidget(self.continue_btn, stretch=1)
+
+        self.dismiss_continue_btn = QPushButton("✕")
+        self.dismiss_continue_btn.setFixedSize(30, 30)
+        self.dismiss_continue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dismiss_continue_btn.setStyleSheet(
+            """
+            QPushButton {
+                background-color: rgba(38, 38, 42, 225);
+                color: #A1A1A6;
+                border: 1px solid rgba(255, 255, 255, 35);
+                border-radius: 14px;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                background-color: rgba(58, 58, 64, 240);
+                color: #FFFFFF;
+            }
+            """
+        )
+        self.dismiss_continue_btn.clicked.connect(self._hide_continue_bar)
+        cbar_layout.addWidget(self.dismiss_continue_btn)
+
+        self.continue_bar.hide()
+        layout.addWidget(self.continue_bar)
+        layout.addStretch()
+
+        # Сердечко поверх спрайта
+        self.heart_label = QLabel(self)
+        if "heart" in self._sprites:
+            self.heart_label.setPixmap(
+                self._sprites["heart"].scaled(
+                    60, 60, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
                 )
-                self._rvc_tags.add(tag)
-                print(f"[TTS] Готово: {label}")
-
-            return tag
-        except Exception as e:
-            print(f"[TTS] Ошибка инициализации RVC ({label}): {e}")
-            return None
-
-    def _clean_common(self, text: str) -> str:
-        text = _RE_BRACKETS.sub("", text)
-        text = _RE_ASTERISKS.sub("", text)
-        return _RE_SPACES.sub(" ", text).strip()
-
-    def _prepare_silero_text(self, text: str) -> str:
-        def replace_num(match: re.Match) -> str:
-            try:
-                return num2words(int(match.group()), lang="ru")
-            except Exception:
-                return ""
-
-        text = _RE_DIGITS.sub(replace_num, text)
-        text = _RE_NON_RU.sub(" ", text)
-        text = _RE_SPACES.sub(" ", text).strip()
-        if text and text[-1] not in ".!?…":
-            text += "."
-        return text
-
-    def _run_ffmpeg_filter(self, src: Path, dst: Path, filter_chain: str) -> Path:
-        if not filter_chain or not self._ffmpeg:
-            return src
-        res = subprocess.run(
-            [self._ffmpeg, "-y", "-loglevel", "error", "-i", str(src), "-af", filter_chain, str(dst)],
-            check=False,
-        )
-        return dst if res.returncode == 0 and dst.exists() else src
-
-    def _synth_chunk(self, chunk_text: str, emotion: str, stem: str) -> Path | None:
-        if TTS_BACKEND == "elevenlabs":
-            if not ELEVENLABS_API_KEY:
-                raise ValueError("Не указан ELEVENLABS_API_KEY в config.py")
-            out_mp3 = self._tmp_dir / f"{stem}.mp3"
-            url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
-            payload = json.dumps(
-                {
-                    "text": chunk_text,
-                    "model_id": ELEVENLABS_MODEL_ID,
-                    "voice_settings": {
-                        "stability": 0.42,
-                        "similarity_boost": 0.80,
-                        "style": 0.35,
-                        "use_speaker_boost": True,
-                    },
-                }
-            ).encode("utf-8")
-            req = urllib.request.Request(
-                url,
-                data=payload,
-                headers={
-                    "xi-api-key": ELEVENLABS_API_KEY,
-                    "Content-Type": "application/json",
-                    "Accept": "audio/mpeg",
-                },
-                method="POST",
             )
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                out_mp3.write_bytes(resp.read())
-            return out_mp3
-
-        if TTS_BACKEND == "fish":
-            if not FISH_API_KEY or not FISH_VOICE_ID:
-                raise ValueError("Не указан FISH_API_KEY или FISH_VOICE_ID в config.py")
-            out_mp3 = self._tmp_dir / f"{stem}.mp3"
-            payload = json.dumps(
-                {"text": chunk_text, "reference_id": FISH_VOICE_ID, "format": "mp3"}
-            ).encode("utf-8")
-            req = urllib.request.Request(
-                "https://api.fish.audio/v1/tts",
-                data=payload,
-                headers={"Authorization": f"Bearer {FISH_API_KEY}", "Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                out_mp3.write_bytes(resp.read())
-            return out_mp3
-
-        self._ready.wait()
-        if self._model is None:
-            return None
-
-        clean = self._prepare_silero_text(chunk_text)
-        if not clean:
-            return None
-
-        raw_wav = self._tmp_dir / f"{stem}_raw.wav"
-        rvc_wav = self._tmp_dir / f"{stem}_rvc.wav"
-        fx_wav = self._tmp_dir / f"{stem}_fx.wav"
-
-        is_rvc = self.preset.startswith("rvc:")
-        if is_rvc:
-            speaker, preset_fx = "xenia", None
         else:
-            _, speaker, preset_fx = SILERO_PRESETS.get(self.preset, SILERO_PRESETS["raw"])
+            self.heart_label.setText("❤️")
+            self.heart_label.setStyleSheet("font-size: 38px; background: transparent;")
+        self.heart_label.resize(60, 60)
+        self.heart_label.hide()
 
-        audio = self._model.apply_tts(
-            text=clean,
-            speaker=speaker,
-            sample_rate=SILERO_SAMPLE_RATE,
-            put_accent=True,
-            put_yo=True,
+        self._heart_opacity = QGraphicsOpacityEffect(self.heart_label)
+        self.heart_label.setGraphicsEffect(self._heart_opacity)
+
+    # --- Позиция окна и загрузка настроек ---
+
+    def _restore_position(self) -> None:
+        settings = load_settings()
+        x = settings.get("window_x")
+        y = settings.get("window_y")
+        if isinstance(x, int) and isinstance(y, int):
+            pt = QPoint(x, y)
+            if any(s.availableGeometry().contains(pt) for s in QApplication.screens()):
+                self.move(pt)
+
+    def _save_position(self) -> None:
+        update_settings(window_x=int(self.x()), window_y=int(self.y()))
+
+    def _init_worker(self) -> None:
+        self.worker = BrainWorker()
+        self._current_preset = self.worker._tts.preset
+        self._voice_muted = self.worker._tts.muted
+        self._voice_volume = self.worker._tts.volume
+        self._rvc_pitch = self.worker._tts.rvc_pitch
+        self._emotion_fx = self.worker._tts.emotion_fx_enabled
+
+        settings = load_settings()
+        is_first_run = not CHAT_URL_FILE.exists() and "show_browser" not in settings
+
+        saved_yt = str(settings.get("yt_player", YT_PLAYER)).strip().lower()
+        self._yt_player = saved_yt if saved_yt in ("ffplay", "mpv") else "ffplay"
+        self._music_volume = int(settings.get("music_volume", MUSIC_VOLUME))
+        self._yt_audio_only = bool(settings.get("yt_audio_only", YT_AUDIO_ONLY))
+        self._yt_window_size = str(settings.get("yt_window_size", YT_WINDOW_SIZE))
+        self._yt_cookies_browser = str(settings.get("yt_cookies_browser", YT_COOKIES_BROWSER) or "")
+
+        self._tg_enabled = bool(settings.get("tg_enabled", True))
+        self._tg_auto = bool(settings.get("tg_auto", False))
+        self._tg_prefix = bool(settings.get("tg_prefix", False))
+        self._tg_prefix_text = str(settings.get("tg_prefix_text", TG_PREFIX_TEXT))
+        self._tg_history_limit = int(settings.get("tg_history_limit", TG_CHAT_HISTORY_LIMIT))
+        self._chat_duration_min = int(settings.get("chat_duration_min", TG_CHAT_DEFAULT_MINUTES))
+        self._chat_session_min = self._chat_duration_min
+
+        self._memory_enabled = bool(settings.get("memory_enabled", True))
+        self._show_browser = True if is_first_run else bool(settings.get("show_browser", not HEADLESS))
+        self._bubble_autohide_ms = int(settings.get("bubble_autohide_ms", BUBBLE_AUTOHIDE_MS))
+        if self._bubble_autohide_ms > 0:
+            self._bubble_hide_timer.setInterval(self._bubble_autohide_ms)
+
+        self.worker.screen_capture_requested.connect(self._on_auto_screen_capture)
+        self.worker.status_changed.connect(self._set_bot_text)
+        self.worker.reply_ready.connect(self._on_reply)
+        self.worker.tg_chat_requested.connect(self._start_tg_chat_mode)
+        self.worker.tg_chat_stop_requested.connect(lambda: self._stop_tg_chat_mode(show_prompt=False))
+        self.worker.shutdown_requested.connect(self._on_delayed_quit)
+        self.worker.tg_messages_polled.connect(self._on_tg_messages_received)
+        self.worker.speaking_changed.connect(self._on_speaking_changed)
+        self.worker.start()
+
+    # --- Плавное скрытие баббла ---
+
+    def _schedule_bubble_hide(self) -> None:
+        if self._bubble_autohide_ms > 0:
+            self._bubble_hide_timer.start(self._bubble_autohide_ms)
+        else:
+            self._bubble_hide_timer.stop()
+
+    def _on_auto_screen_capture(self) -> None:
+        img_path = self._capture_current_screen()
+        self.worker.provide_screen_capture(img_path)
+
+    def _on_speaking_changed(self, speaking: bool) -> None:
+        self._is_speaking = speaking
+        if speaking:
+            self._bubble_hide_timer.stop()
+            self._fade_in_bubble()
+        else:
+            self._schedule_bubble_hide()
+
+    def _fade_in_bubble(self) -> None:
+        self._bubble_fade.stop()
+        self._bubble_fade.setDuration(200)
+        self._bubble_fade.setStartValue(self._bubble_opacity.opacity())
+        self._bubble_fade.setEndValue(1.0)
+        self._bubble_fade.start()
+
+    def _fade_out_bubble(self) -> None:
+        if self._bubble_autohide_ms <= 0:
+            return
+        if self._is_speaking or self.worker.is_busy():
+            self._schedule_bubble_hide()
+            return
+        self._bubble_fade.stop()
+        self._bubble_fade.setDuration(600)
+        self._bubble_fade.setStartValue(self._bubble_opacity.opacity())
+        self._bubble_fade.setEndValue(0.0)
+        self._bubble_fade.start()
+
+    def _set_bot_text(self, text: str) -> None:
+        self.bot_bubble.setText(text)
+        self.bot_bubble.adjustSize()
+        self.adjustSize()
+        self._fade_in_bubble()
+        self._schedule_bubble_hide()
+
+    # --- Режим общения в Telegram ---
+
+    def _on_chat_poll_tick(self) -> None:
+        if not self._chat_mode_active or self._exiting:
+            return
+        if not self.worker.is_busy():
+            self.worker.poll_tg_chat()
+
+    def _on_tg_messages_received(self, new_msgs: list[str]) -> None:
+        if not self._chat_mode_active:
+            return
+        self._pending_tg_msgs.extend(new_msgs)
+        self._chat_debounce_timer.start()
+
+    def _on_chat_debounce_fire(self) -> None:
+        if not self._chat_mode_active or not self._pending_tg_msgs or not self._chat_mode_target:
+            return
+        if self._chat_replies_sent >= TG_CHAT_MAX_REPLIES:
+            self._stop_tg_chat_mode(show_prompt=True)
+            self._set_bot_text("Лимит ответов в чате достигнут — продолжим?")
+            return
+
+        batch = list(self._pending_tg_msgs)
+        self._pending_tg_msgs.clear()
+        self._chat_replies_sent += 1
+        self.worker.reply_tg_chat(self._chat_mode_target, batch)
+
+    def _start_tg_chat_mode(self, chat_name: str, minutes: int = 0) -> None:
+        if not self._tg_enabled:
+            self._set_bot_text("Включи доступ к Telegram в настройках, чтобы я могла общаться в чате.")
+            return
+
+        duration = max(2, min(30, minutes)) if minutes > 0 else self._chat_duration_min
+        self._hide_continue_bar()
+        self._chat_mode_target = chat_name
+        self._chat_session_min = duration
+        self._chat_mode_active = True
+        self._chat_replies_sent = 0
+        self._pending_tg_msgs.clear()
+
+        self.worker.open_tg_chat(chat_name)
+        self._chat_poll_timer.start()
+        self._chat_end_timer.start(duration * 60 * 1000)
+        print(f"[TG Chat] Режим общения запущен: «{chat_name}» на {duration} мин.")
+
+    def _stop_tg_chat_mode(self, show_prompt: bool = False) -> None:
+        self._chat_mode_active = False
+        self._chat_poll_timer.stop()
+        self._chat_debounce_timer.stop()
+        self._chat_end_timer.stop()
+        self._pending_tg_msgs.clear()
+        self.worker.stop_tg_chat()
+
+        if show_prompt and self._chat_mode_target:
+            self.continue_btn.setText(
+                f"Продолжить с «{self._chat_mode_target}» (+{self._chat_session_min} мин)?"
+            )
+            self.continue_bar.show()
+            self.adjustSize()
+
+    def _on_chat_mode_expired(self) -> None:
+        self._stop_tg_chat_mode(show_prompt=True)
+        self._set_bot_text(
+            f"Прошло {self._chat_session_min} мин. Продолжить общение в «{self._chat_mode_target}»?"
         )
-        audio_np = (audio.cpu().numpy() * 32767.0).clip(-32768, 32767).astype(np.int16)
-        with wave.open(str(raw_wav), "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(SILERO_SAMPLE_RATE)
-            wf.writeframes(audio_np.tobytes())
 
-        base_path = raw_wav
-        if is_rvc:
-            tag = self._ensure_rvc_tag(self.preset)
-            if tag:
-                try:
-                    result_array, sr = self._rvc.generate_from_cache(audio_data=str(raw_wav), tag=tag)
-                    sf.write(file=str(rvc_wav), samplerate=sr, data=result_array)
-                    base_path = rvc_wav
-                except Exception as e:
-                    print(f"[TTS] Ошибка конвертации RVC (откат на Xenia): {e}")
+    def _on_continue_chat(self) -> None:
+        if self._chat_mode_target:
+            self._start_tg_chat_mode(self._chat_mode_target, self._chat_session_min)
 
-        # Склеиваем фильтр пресета и фильтр эмоции в один проход ffmpeg
-        emo_fx = EMOTION_FX.get(emotion) if self.emotion_fx_enabled else None
-        filters = [f for f in (None if is_rvc else preset_fx, emo_fx) if f]
-        final_path = self._run_ffmpeg_filter(base_path, fx_wav, ",".join(filters)) if filters else base_path
+    def _hide_continue_bar(self) -> None:
+        self.continue_bar.hide()
+        self.adjustSize()
 
-        for p in (raw_wav, rvc_wav, fx_wav):
-            if p != final_path and p.exists():
-                p.unlink(missing_ok=True)
-        return final_path
+    # --- Захват экрана ---
 
-    def speak(self, text: str, emotion: str = "neutral") -> None:
-        if self.muted:
-            return
+    def _capture_current_screen(self) -> Path | None:
+        out_path = Path(tempfile.gettempdir()) / "tyan_screen.jpg"
+        raw_png = Path(tempfile.gettempdir()) / "tyan_screen_full.png"
 
-        clean_text = self._clean_common(text)
-        if not clean_text:
-            return
+        screen = (
+            QApplication.screenAt(self.frameGeometry().center())
+            or self.screen()
+            or QApplication.primaryScreen()
+        )
+        if not screen:
+            return None
 
-        chunks = split_into_sentences(clean_text)
-        if not chunks:
-            return
+        is_linux = sys.platform.startswith("linux")
+        is_wayland = is_linux and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
 
-        self._gen_id += 1
-        my_gen = self._gen_id
+        self.hide()
+        QApplication.processEvents()
+        time.sleep(0.15)
 
         try:
-            if pygame.mixer.get_init() and pygame.mixer.music.get_busy():
-                pygame.mixer.music.stop()
-        except Exception:
-            pass
+            pix = QPixmap()
+            if not is_wayland:
+                pix = screen.grabWindow(0)
 
-        ready_q: queue.Queue[Path | None] = queue.Queue()
+            if is_linux and _is_image_blank(pix):
+                if raw_png.exists():
+                    raw_png.unlink()
 
-        def producer() -> None:
-            try:
-                for idx, chunk in enumerate(chunks):
-                    if my_gen != self._gen_id or self.muted:
-                        break
-                    with self._synth_lock:
-                        if my_gen != self._gen_id or self.muted:
-                            break
-                        stem = f"aura_tts_{my_gen}_{idx}"
-                        path = self._synth_chunk(chunk, emotion, stem)
-                    if path and path.exists():
-                        ready_q.put(path)
-            except Exception as e:
-                print(f"[TTS] Ошибка ({TTS_BACKEND}): {e}")
-            finally:
-                ready_q.put(None)
+                if shutil.which("gnome-screenshot"):
+                    subprocess.run(["gnome-screenshot", "-f", str(raw_png)], check=False)
+                elif shutil.which("spectacle"):
+                    subprocess.run(["spectacle", "-b", "-n", "-o", str(raw_png)], check=False)
+                elif shutil.which("grim"):
+                    subprocess.run(["grim", str(raw_png)], check=False)
 
-        def player() -> None:
-            started_speaking = False
-            try:
-                while True:
-                    audio_path = ready_q.get()
-                    if audio_path is None:
-                        break
-                    if my_gen != self._gen_id or self.muted or not pygame.mixer.get_init():
-                        audio_path.unlink(missing_ok=True)
-                        continue
+                if raw_png.exists():
+                    full_pix = QPixmap(str(raw_png))
+                    if not full_pix.isNull():
+                        screens = QApplication.screens()
+                        if len(screens) <= 1:
+                            pix = full_pix
+                        else:
+                            min_x = min(s.geometry().x() for s in screens)
+                            min_y = min(s.geometry().y() for s in screens)
+                            geo = screen.geometry()
+                            dpr = screen.devicePixelRatio()
+                            x = int((geo.x() - min_x) * dpr)
+                            y = int((geo.y() - min_y) * dpr)
+                            w = int(geo.width() * dpr)
+                            h = int(geo.height() * dpr)
+                            pix = full_pix.copy(x, y, w, h)
 
-                    try:
-                        pygame.mixer.music.load(str(audio_path))
-                        pygame.mixer.music.set_volume(self.volume / 100.0)
-                        pygame.mixer.music.play()
-                        if not started_speaking:
-                            started_speaking = True
-                            self._emit_speaking(True)
+            if not _is_image_blank(pix):
+                pix.save(str(out_path), "JPG", 85)
+                return out_path
+        finally:
+            self.show()
 
-                        while pygame.mixer.get_init() and pygame.mixer.music.get_busy():
-                            if my_gen != self._gen_id or self.muted:
-                                pygame.mixer.music.stop()
-                                break
-                            time.sleep(0.05)
+        return None
 
-                        if pygame.mixer.get_init():
-                            pygame.mixer.music.unload()
-                    finally:
-                        audio_path.unlink(missing_ok=True)
-            finally:
-                if started_speaking and my_gen == self._gen_id:
-                    self._emit_speaking(False)
+    # --- UI и обработчики настроек ---
 
-        threading.Thread(target=producer, daemon=True).start()
-        threading.Thread(target=player, daemon=True).start()
+    def set_emotion(self, emotion: str) -> None:
+        pix = (
+            self._sprites.get(emotion)
+            or self._sprites.get("neutral")
+            or self._sprites.get("happy")
+        )
+        if pix:
+            scaled = pix.scaled(
+                285, 300, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            self.sprite_label.setPixmap(scaled)
+
+    def show_heart(self) -> None:
+        start_x = self.width() // 2 + 45
+        start_y = self.sprite_label.y() + 60
+        self.heart_label.move(start_x, start_y)
+        self._heart_opacity.setOpacity(1.0)
+        self.heart_label.show()
+
+        self._pos_anim = QPropertyAnimation(self.heart_label, b"pos")
+        self._pos_anim.setDuration(1100)
+        self._pos_anim.setStartValue(QPoint(start_x, start_y))
+        self._pos_anim.setEndValue(QPoint(start_x + 15, start_y - 90))
+        self._pos_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        self._fade_anim = QPropertyAnimation(self._heart_opacity, b"opacity")
+        self._fade_anim.setDuration(1100)
+        self._fade_anim.setStartValue(1.0)
+        self._fade_anim.setEndValue(0.0)
+
+        self._pos_anim.start()
+        self._fade_anim.start()
+        QTimer.singleShot(1150, self.heart_label.hide)
+
+    def _toggle_voice(self) -> None:
+        self._voice_muted = not self._voice_muted
+        self.worker.set_muted(self._voice_muted)
+
+    def _select_preset(self, preset_key: str) -> None:
+        self._current_preset = preset_key
+        self.worker.set_voice_preset(preset_key)
+
+    def _select_voice_volume(self, vol: int) -> None:
+        self._voice_volume = vol
+        self.worker.set_voice_volume(vol)
+
+    def _select_rvc_pitch(self, pitch: int) -> None:
+        self._rvc_pitch = pitch
+        self.worker.set_rvc_pitch(pitch)
+
+    def _toggle_emotion_fx(self, checked: bool) -> None:
+        self._emotion_fx = checked
+        self.worker.set_emotion_fx(checked)
+
+    def _select_music_volume(self, vol: int) -> None:
+        self._music_volume = vol
+        self.worker.set_music_volume(vol)
+
+    def _select_yt_player(self, player: str) -> None:
+        self._yt_player = player
+        self.worker.set_yt_player(player)
+
+    def _toggle_yt_audio_only(self, checked: bool) -> None:
+        self._yt_audio_only = checked
+        self.worker.set_yt_audio_only(checked)
+
+    def _select_yt_window_size(self, size: str) -> None:
+        self._yt_window_size = size
+        self.worker.set_yt_window_size(size)
+
+    def _select_yt_cookies_browser(self, browser: str) -> None:
+        self._yt_cookies_browser = browser
+        self.worker.set_yt_cookies_browser(browser)
+
+    def _toggle_tg_enabled(self, checked: bool) -> None:
+        self._tg_enabled = checked
+        self.worker.set_tg_enabled(checked)
+        if not checked and self._chat_mode_active:
+            self._stop_tg_chat_mode(show_prompt=False)
+
+    def _toggle_tg_auto(self, checked: bool) -> None:
+        self._tg_auto = checked
+        self.worker.set_tg_auto(checked)
+
+    def _toggle_tg_prefix(self, checked: bool) -> None:
+        self._tg_prefix = checked
+        self.worker.set_tg_prefix(checked)
+
+    def _select_tg_prefix_text(self, text: str) -> None:
+        self._tg_prefix_text = text
+        self.worker.set_tg_prefix_text(text)
+
+    def _edit_custom_tg_prefix(self) -> None:
+        text, ok = QInputDialog.getText(
+            self,
+            "Подпись Ауры в Telegram",
+            "Введи шапку, с которой Аура будет подписывать сообщения:",
+            text=self._tg_prefix_text,
+        )
+        if ok and text.strip():
+            self._select_tg_prefix_text(text.strip())
+
+    def _set_chat_duration(self, minutes: int) -> None:
+        self._chat_duration_min = minutes
+        update_settings(chat_duration_min=minutes)
+
+    def _set_tg_history_limit(self, limit: int) -> None:
+        self._tg_history_limit = limit
+        self.worker.set_tg_history_limit(limit)
+
+    def _toggle_memory_enabled(self, checked: bool) -> None:
+        self._memory_enabled = checked
+        self.worker.set_memory_enabled(checked)
+
+    def _open_memory_file(self) -> None:
+        ensure_memory_file()
+        _open_file_native(MEMORY_FILE)
+
+    def _select_bubble_autohide(self, ms: int) -> None:
+        self._bubble_autohide_ms = ms
+        update_settings(bubble_autohide_ms=ms)
+        if ms <= 0:
+            self._bubble_hide_timer.stop()
+            self._fade_in_bubble()
+        else:
+            self._bubble_hide_timer.setInterval(ms)
+            self._bubble_hide_timer.start()
+
+    def _toggle_show_browser(self, checked: bool) -> None:
+        self._show_browser = checked
+        self.worker.set_show_browser(checked)
+
+    def _on_reset_memory(self) -> None:
+        self._stop_tg_chat_mode(show_prompt=False)
+        self._hide_continue_bar()
+        self.user_bubble.clear()
+        self.user_bubble.hide()
+        self.set_emotion("neutral")
+        self.adjustSize()
+        self.worker.reset_memory()
+
+    def _on_send(self) -> None:
+        text = self.input_box.text().strip()
+        if not text:
+            return
+        self.input_box.clear()
+        self.user_bubble.setText(text)
+        self.user_bubble.show()
+        self.user_bubble.adjustSize()
+        self.adjustSize()
+        self._fade_in_bubble()
+        self.worker.ask(text)
+
+    def _on_send_screen(self) -> None:
+        user_text = self.input_box.text().strip()
+        self.input_box.clear()
+
+        img_path = self._capture_current_screen()
+        if not img_path:
+            self._set_bot_text("Не получилось сделать скриншот экрана...")
+            return
+
+        prompt = user_text or "Посмотри, что у меня сейчас на экране, и прокомментируй."
+        bubble_text = f"👁 {user_text}" if user_text else "👁 [Показал экран]"
+
+        self.user_bubble.setText(bubble_text)
+        self.user_bubble.show()
+        self.user_bubble.adjustSize()
+        self.adjustSize()
+        self._fade_in_bubble()
+        self.worker.ask_with_screen(prompt, str(img_path))
+
+    def _on_reply(self, emotion: str, text: str) -> None:
+        self.set_emotion(emotion)
+        self._set_bot_text(text)
+        if emotion == "love":
+            self.show_heart()
+
+    def _on_delayed_quit(self) -> None:
+        QTimer.singleShot(2500, self._on_quit)
+
+    def _on_quit(self) -> None:
+        if self._exiting:
+            return
+        self._exiting = True
+        self._save_position()
+        self._stop_tg_chat_mode(show_prompt=False)
+        self.hide()
+        self.worker.stop()
+        self.worker.wait(2500)
+        QApplication.quit()
+        os._exit(0)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_pos and event.buttons() == Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag_pos is not None:
+            self._drag_pos = None
+            self._save_position()
+
+    # --- Контекстное меню ---
+
+    def _add_radio_submenu(self, parent: QMenu, title: str, options: list[tuple[object, str]], current, callback) -> QMenu:
+        sub = QMenu(title, parent)
+        sub.setStyleSheet(_MENU_STYLE)
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        for val, label in options:
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setChecked(val == current)
+            act.triggered.connect(lambda checked, v=val: callback(v))
+            group.addAction(act)
+            sub.addAction(act)
+        parent.addMenu(sub)
+        return sub
+
+    def contextMenuEvent(self, event) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(_MENU_STYLE)
+
+        heart_action = QAction("Показать сердечко", self)
+        heart_action.triggered.connect(self.show_heart)
+        menu.addAction(heart_action)
+
+        if self._chat_mode_active:
+            stop_chat_action = QAction(f"Остановить общение («{self._chat_mode_target}»)", self)
+            stop_chat_action.triggered.connect(lambda: self._stop_tg_chat_mode(show_prompt=False))
+            menu.addAction(stop_chat_action)
+
+        settings_menu = QMenu("Настройки", self)
+        settings_menu.setStyleSheet(_MENU_STYLE)
+
+        # 1. ГОЛОС
+        voice_menu = QMenu("Голос (TTS / RVC)", settings_menu)
+        voice_menu.setStyleSheet(_MENU_STYLE)
+
+        mute_act = QAction("Включить голос" if self._voice_muted else "Выключить голос", self)
+        mute_act.triggered.connect(self._toggle_voice)
+        voice_menu.addAction(mute_act)
+
+        self._add_radio_submenu(
+            voice_menu,
+            "Пресет голоса",
+            self.worker.get_voice_presets(),
+            self._current_preset,
+            self._select_preset,
+        )
+        self._add_radio_submenu(
+            voice_menu,
+            f"Громкость голоса ({self._voice_volume}%)",
+            [(v, f"{v}%") for v in (20, 40, 60, 80, 100)],
+            self._voice_volume,
+            self._select_voice_volume,
+        )
+        self._add_radio_submenu(
+            voice_menu,
+            f"Тон RVC ({self._rvc_pitch:+d})",
+            [(p, f"{p:+d}") for p in (-4, -2, 0, 2, 4, 6, 8)],
+            self._rvc_pitch,
+            self._select_rvc_pitch,
+        )
+
+        fx_act = QAction("Аудио-эффекты эмоций", self)
+        fx_act.setCheckable(True)
+        fx_act.setChecked(self._emotion_fx)
+        fx_act.triggered.connect(self._toggle_emotion_fx)
+        voice_menu.addAction(fx_act)
+        settings_menu.addMenu(voice_menu)
+
+        # 2. МУЗЫКА И YOUTUBE
+        media_menu = QMenu("Музыка и YouTube", settings_menu)
+        media_menu.setStyleSheet(_MENU_STYLE)
+
+        self._add_radio_submenu(
+            media_menu,
+            f"Громкость ({self._music_volume}%)",
+            [(v, f"{v}%") for v in (10, 20, 30, 40, 60, 80, 100)],
+            self._music_volume,
+            self._select_music_volume,
+        )
+        self._add_radio_submenu(
+            media_menu,
+            f"YouTube плеер ({self._yt_player})",
+            [("ffplay", "ffplay (пайп, по умолчанию)"), ("mpv", "mpv (лёгкое окно)")],
+            self._yt_player,
+            self._select_yt_player,
+        )
+
+        audio_only_act = QAction("YouTube: только звук (без окна видео)", self)
+        audio_only_act.setCheckable(True)
+        audio_only_act.setChecked(self._yt_audio_only)
+        audio_only_act.triggered.connect(self._toggle_yt_audio_only)
+        media_menu.addAction(audio_only_act)
+
+        self._add_radio_submenu(
+            media_menu,
+            f"Размер окна ({self._yt_window_size})",
+            [(s, s) for s in ("480x270", "640x360", "854x480", "1280x720")],
+            self._yt_window_size,
+            self._select_yt_window_size,
+        )
+        self._add_radio_submenu(
+            media_menu,
+            f"Куки браузера ({self._yt_cookies_browser or 'выкл'})",
+            [
+                ("firefox", "Firefox"),
+                ("chrome", "Chrome"),
+                ("edge", "Edge"),
+                ("chromium", "Chromium"),
+                ("opera", "Opera"),
+                ("brave", "Brave"),
+                ("", "Выключено"),
+            ],
+            self._yt_cookies_browser,
+            self._select_yt_cookies_browser,
+        )
+        settings_menu.addMenu(media_menu)
+
+        # 3. TELEGRAM
+        tg_menu = QMenu("Telegram", settings_menu)
+        tg_menu.setStyleSheet(_MENU_STYLE)
+
+        tg_toggle_act = QAction("Разрешить доступ к Telegram", self)
+        tg_toggle_act.setCheckable(True)
+        tg_toggle_act.setChecked(self._tg_enabled)
+        tg_toggle_act.triggered.connect(self._toggle_tg_enabled)
+        tg_menu.addAction(tg_toggle_act)
+
+        tg_auto_act = QAction("Автономно писать без спроса", self)
+        tg_auto_act.setCheckable(True)
+        tg_auto_act.setChecked(self._tg_auto)
+        tg_auto_act.setEnabled(self._tg_enabled)
+        tg_auto_act.triggered.connect(self._toggle_tg_auto)
+        tg_menu.addAction(tg_auto_act)
+
+        tg_prefix_act = QAction("Подписывать сообщения в ТГ", self)
+        tg_prefix_act.setCheckable(True)
+        tg_prefix_act.setChecked(self._tg_prefix)
+        tg_prefix_act.setEnabled(self._tg_enabled)
+        tg_prefix_act.triggered.connect(self._toggle_tg_prefix)
+        tg_menu.addAction(tg_prefix_act)
+
+        prefix_style_menu = self._add_radio_submenu(
+            tg_menu,
+            f"Стиль подписи ({self._tg_prefix_text})",
+            [(s, s) for s in TG_PREFIX_STYLES],
+            self._tg_prefix_text,
+            self._select_tg_prefix_text,
+        )
+        prefix_style_menu.setEnabled(self._tg_enabled)
+        prefix_style_menu.addSeparator()
+        custom_prefix_act = QAction("Свой вариант…", self)
+        custom_prefix_act.triggered.connect(self._edit_custom_tg_prefix)
+        prefix_style_menu.addAction(custom_prefix_act)
+
+        dur_menu = self._add_radio_submenu(
+            tg_menu,
+            f"Время режима общения ({self._chat_duration_min} мин)",
+            [(m, f"{m} минут") for m in (2, 5, 10, 15, 30)],
+            self._chat_duration_min,
+            self._set_chat_duration,
+        )
+        dur_menu.setEnabled(self._tg_enabled)
+
+        hist_menu = self._add_radio_submenu(
+            tg_menu,
+            f"История чата ({self._tg_history_limit} сообщ.)",
+            [(n, f"{n} сообщений") for n in (5, 10, 15, 20, 30)],
+            self._tg_history_limit,
+            self._set_tg_history_limit,
+        )
+        hist_menu.setEnabled(self._tg_enabled)
+
+        tg_menu.addSeparator()
+        tg_open_act = QAction("Открыть Telegram Web", self)
+        tg_open_act.triggered.connect(self.worker.open_telegram)
+        tg_menu.addAction(tg_open_act)
+        settings_menu.addMenu(tg_menu)
+
+        # 4. ПАМЯТЬ И ИНТЕРФЕЙС
+        settings_menu.addSeparator()
+
+        mem_act = QAction("Долгосрочная память (memory.json)", self)
+        mem_act.setCheckable(True)
+        mem_act.setChecked(self._memory_enabled)
+        mem_act.triggered.connect(self._toggle_memory_enabled)
+        settings_menu.addAction(mem_act)
+
+        open_mem_act = QAction("Открыть memory.json", self)
+        open_mem_act.triggered.connect(self._open_memory_file)
+        settings_menu.addAction(open_mem_act)
+
+        autohide_label = f"{self._bubble_autohide_ms // 1000} сек" if self._bubble_autohide_ms > 0 else "выкл"
+        self._add_radio_submenu(
+            settings_menu,
+            f"Автоскрытие баббла ({autohide_label})",
+            [(0, "Не скрывать"), (10_000, "10 секунд"), (20_000, "20 секунд"), (40_000, "40 секунд"), (60_000, "60 секунд")],
+            self._bubble_autohide_ms,
+            self._select_bubble_autohide,
+        )
+
+        browser_act = QAction("Показывать браузер (Chromium)", self)
+        browser_act.setCheckable(True)
+        browser_act.setChecked(self._show_browser)
+        browser_act.triggered.connect(self._toggle_show_browser)
+        settings_menu.addAction(browser_act)
+
+        settings_menu.addSeparator()
+
+        reset_act = QAction("Стереть память (новый чат)", self)
+        reset_act.triggered.connect(self._on_reset_memory)
+        settings_menu.addAction(reset_act)
+
+        menu.addMenu(settings_menu)
+        menu.addSeparator()
+
+        quit_act = QAction("Выход", self)
+        quit_act.triggered.connect(self._on_quit)
+        menu.addAction(quit_act)
+
+        menu.exec(event.globalPos())
+
+    def closeEvent(self, event) -> None:
+        event.accept()
+        self._on_quit()

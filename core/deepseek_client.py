@@ -4,6 +4,7 @@ import random
 import re
 import time
 from typing import Callable
+import sys
 
 try:
     from patchright.sync_api import sync_playwright
@@ -39,7 +40,10 @@ from core.system_control import SystemController
 from core.telegram_web import TelegramWebClient
 
 STEALTH_USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+    if sys.platform == "win32"
+    else "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 )
 

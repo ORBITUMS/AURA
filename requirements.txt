@@ -1,5 +1,9 @@
 PyQt6
-playwright
-edge-tts
+patchright
 pygame
-Pillow
+numpy
+soundfile
+num2words
+yt-dlp
+infer_rvc_python
+transformers<5

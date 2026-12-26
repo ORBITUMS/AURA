@@ -12,7 +12,67 @@ import config
 from config import MUSIC_DIR
 from core.settings import load_settings, update_settings
 
+IS_WINDOWS = sys.platform == "win32"
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
 AUDIO_EXTS = {".mp3", ".ogg", ".wav", ".flac", ".m4a", ".opus"}
+
+
+def _popen_kwargs(hide_window: bool = True, detached: bool = False) -> dict:
+    kwargs: dict = {}
+    if IS_WINDOWS:
+        if hide_window:
+            kwargs["creationflags"] = _CREATE_NO_WINDOW
+    elif detached:
+        kwargs["start_new_session"] = True
+    return kwargs
+
+
+def _set_process_suspended(proc: subprocess.Popen, suspend: bool) -> None:
+    if IS_WINDOWS:
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            ntdll = ctypes.windll.ntdll
+            handle = kernel32.OpenProcess(0x0800, False, proc.pid)
+            if handle:
+                try:
+                    if suspend:
+                        ntdll.NtSuspendProcess(handle)
+                    else:
+                        ntdll.NtResumeProcess(handle)
+                finally:
+                    kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+    else:
+        sig = signal.SIGSTOP if suspend else signal.SIGCONT
+        try:
+            os.kill(proc.pid, sig)
+        except Exception:
+            pass
+
+
+def _send_win_media_key(action: str) -> tuple[bool, str]:
+    vk_map = {
+        "play": 0xB3,
+        "play-pause": 0xB3,
+        "next": 0xB0,
+        "previous": 0xB1,
+        "stop": 0xB2,
+    }
+    vk = vk_map.get(action)
+    if not vk:
+        return False, f"Неизвестное медиа-действие: {action}"
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        user32.keybd_event(vk, 0, 0, 0)
+        user32.keybd_event(vk, 0, 2, 0)
+        return True, f"Выполнено в системном плеере ({action})."
+    except Exception as e:
+        return False, f"Не удалось отправить медиа-клавишу: {e}"
 
 
 class SystemController:
@@ -27,10 +87,10 @@ class SystemController:
 
         self._ffplay = shutil.which("ffplay")
         self._mpv = shutil.which("mpv")
-        self._playerctl = shutil.which("playerctl")
+        self._playerctl = None if IS_WINDOWS else shutil.which("playerctl")
         self._deno = shutil.which("deno")
         self._node = shutil.which("node")
-        self._xdg_open = shutil.which("xdg-open")
+        self._xdg_open = None if IS_WINDOWS else shutil.which("xdg-open")
 
         settings = load_settings()
         self.volume = self._clamp_volume(settings.get("music_volume", getattr(config, "MUSIC_VOLUME", 40)))
@@ -96,7 +156,7 @@ class SystemController:
         if proc and proc.poll() is None:
             try:
                 if self._paused:
-                    os.kill(proc.pid, signal.SIGCONT)
+                    _set_process_suspended(proc, suspend=False)
                 proc.terminate()
                 proc.wait(timeout=1.5)
             except Exception:
@@ -112,17 +172,14 @@ class SystemController:
         self._yt_proc = None
         self._paused = False
 
-    def _signal_running_locked(self, sig: int) -> None:
+    def _pause_running_locked(self, suspend: bool) -> None:
         for p in (self._proc, self._yt_proc):
             if p and p.poll() is None:
-                try:
-                    os.kill(p.pid, sig)
-                except Exception:
-                    pass
+                _set_process_suspended(p, suspend=suspend)
 
     def _start_track_locked(self) -> tuple[bool, str]:
         if not self._ffplay:
-            return False, "Не найден ffplay (установи ffmpeg)."
+            return False, "Не найден ffplay (установи ffmpeg и добавь в PATH)."
         if not self._tracks:
             return False, "В папке assets/music пока нет треков."
 
@@ -146,6 +203,7 @@ class SystemController:
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            **_popen_kwargs(hide_window=True),
         )
         proc_ref = self._proc
 
@@ -159,7 +217,9 @@ class SystemController:
         threading.Thread(target=watcher, daemon=True).start()
         return True, f"Играет: {track.stem}"
 
-    def _run_playerctl(self, action: str) -> tuple[bool, str]:
+    def _run_system_player(self, action: str) -> tuple[bool, str]:
+        if IS_WINDOWS:
+            return _send_win_media_key(action)
         if not self._playerctl:
             return False, "В папке assets/music нет треков, а playerctl не установлен."
         res = subprocess.run([self._playerctl, action], capture_output=True, text=True, check=False)
@@ -173,10 +233,20 @@ class SystemController:
                 [self._xdg_open, url],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,
+                **_popen_kwargs(hide_window=True, detached=True),
             )
         else:
             webbrowser.open(url)
+
+    def _find_vscode(self) -> str | None:
+        if IS_WINDOWS:
+            found = shutil.which("code.cmd") or shutil.which("code")
+            if found:
+                return found
+            local_app = os.environ.get("LOCALAPPDATA", "")
+            candidate = Path(local_app) / "Programs" / "Microsoft VS Code" / "Code.exe"
+            return str(candidate) if candidate.exists() else None
+        return shutil.which("code")
 
     def _search_youtube_fast(self, query: str) -> tuple[str | None, str | None]:
         """Быстро (за 1-2 сек) находит ID и название первого видео."""
@@ -198,6 +268,7 @@ class SystemController:
                 text=True,
                 timeout=15,
                 check=False,
+                **_popen_kwargs(hide_window=True),
             )
             lines = [
                 ln.strip()
@@ -284,12 +355,14 @@ class SystemController:
                 yt_cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                **_popen_kwargs(hide_window=True),
             )
             player_proc = subprocess.Popen(
                 player_cmd,
                 stdin=yt_proc.stdout,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
+                **_popen_kwargs(hide_window=True),
             )
             if yt_proc.stdout:
                 yt_proc.stdout.close()
@@ -318,14 +391,14 @@ class SystemController:
             return self._play_youtube(arg)
 
         if action == "open_vscode":
-            code_bin = shutil.which("code")
+            code_bin = self._find_vscode()
             if not code_bin:
                 return False, "VS Code (команда code) не найден в PATH."
             subprocess.Popen(
                 [code_bin],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,
+                **_popen_kwargs(hide_window=True, detached=True),
             )
             return True, "Открыла VS Code."
 
@@ -337,16 +410,16 @@ class SystemController:
                 if proc_running:
                     if action == "music_pause":
                         if self._paused:
-                            self._signal_running_locked(signal.SIGCONT)
+                            self._pause_running_locked(suspend=False)
                             self._paused = False
                             return True, "Сняла с паузы."
-                        self._signal_running_locked(signal.SIGSTOP)
+                        self._pause_running_locked(suspend=True)
                         self._paused = True
                         return True, "Поставила на паузу."
 
                     if action == "music_play":
                         if self._paused:
-                            self._signal_running_locked(signal.SIGCONT)
+                            self._pause_running_locked(suspend=False)
                             self._paused = False
                             return True, "Продолжаю воспроизведение."
                         return True, "Уже играет."
@@ -367,8 +440,8 @@ class SystemController:
                         "music_stop": "stop",
                     }
                     if not self._tracks:
-                        return self._run_playerctl(ctl_map[action])
-                    ok, msg = self._run_playerctl(ctl_map[action])
+                        return self._run_system_player(ctl_map[action])
+                    ok, msg = self._run_system_player(ctl_map[action])
                     if ok:
                         return True, msg
 
