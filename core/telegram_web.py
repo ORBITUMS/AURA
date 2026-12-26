@@ -1,17 +1,97 @@
+import random
 import time
-from playwright.sync_api import BrowserContext, Page
 
-from config import TELEGRAM_WEB_URL
+try:
+    from patchright.sync_api import BrowserContext, Page
+except ImportError:
+    from playwright.sync_api import BrowserContext, Page
+
+from config import TELEGRAM_WEB_URL, TG_CHAT_HISTORY_LIMIT, TG_PREFIX_STYLES, TG_PREFIX_TEXT
+from core.settings import load_settings
+
+_MSG_BOX_SELECTORS = (
+    ".chat.active .input-message-container .input-message-input[contenteditable='true']:not(.input-field-input-fake)",
+    ".input-message-container .input-message-input[contenteditable='true']:not(.input-field-input-fake)",
+    ".input-message-container [contenteditable='true']",
+    "div.input-message-input[contenteditable='true']",
+)
+
+_JS_READ_HISTORY = """
+(limit) => {
+    const root =
+        document.querySelector('.chat.tabs-tab.active') ||
+        document.querySelector('#column-center .chat.active') ||
+        document.querySelector('.chat.active') ||
+        document;
+
+    const bubbles = Array.from(root.querySelectorAll('.bubble[data-mid]'));
+    bubbles.sort((a, b) =>
+        parseInt(a.getAttribute('data-mid') || '0', 10) -
+        parseInt(b.getAttribute('data-mid') || '0', 10)
+    );
+    const out = [];
+    let lastSender = 'Собеседник';
+    for (const b of bubbles) {
+        const isIn = b.classList.contains('is-in');
+        const isOut = b.classList.contains('is-out');
+        if (!isIn && !isOut) continue;
+        const mid = parseInt(b.getAttribute('data-mid') || '0', 10);
+        if (!mid) continue;
+
+        let sender = isOut ? 'Пользователь' : lastSender;
+        if (isIn) {
+            const nameEl = b.querySelector('.name .peer-title, .bubble-name .peer-title');
+            if (nameEl && nameEl.innerText.trim()) {
+                sender = nameEl.innerText.trim();
+                lastSender = sender;
+            }
+        }
+
+        const msgEl = b.querySelector('.message');
+        if (!msgEl) continue;
+        const clone = msgEl.cloneNode(true);
+        clone.querySelectorAll('.time, .reactions, .reply, .translatable-message-button').forEach(e => e.remove());
+        const text = (clone.innerText || '').trim();
+        if (text) out.push([mid, isIn ? 'in' : 'out', sender, text]);
+    }
+    return out.slice(-limit);
+}
+"""
 
 
 class TelegramWebClient:
     def __init__(self, context: BrowserContext):
         self._context = context
+        self._aura_mids: set[int] = set()
         self._page: Page | None = None
+        self._last_seen_mid: int = 0
+        self._active_chat: str | None = None
+
+    def _default_limit(self) -> int:
+        saved = load_settings().get("tg_history_limit", TG_CHAT_HISTORY_LIMIT)
+        try:
+            return max(5, min(30, int(saved)))
+        except Exception:
+            return TG_CHAT_HISTORY_LIMIT
+
+    def _is_aura_message(self, raw_text: str) -> bool:
+        """Определяет по верхней подписи, что сообщение отправила сама Аура."""
+        first_line = raw_text.splitlines()[0].strip() if raw_text else ""
+        if not first_line:
+            return False
+
+        saved_prefix = str(load_settings().get("tg_prefix_text", TG_PREFIX_TEXT)).strip()
+        prefixes = {saved_prefix, TG_PREFIX_TEXT, *TG_PREFIX_STYLES}
+
+        if first_line.lower().startswith("аура:"):
+            return True
+        for p in prefixes:
+            if p and (first_line == p or first_line.startswith(p)):
+                return True
+        return False
 
     def _ensure_page(self) -> Page:
         if self._page is None or self._page.is_closed():
-            # Ищем уже открытую вкладку Telegram или создаём новую
             for p in self._context.pages:
                 if "web.telegram.org" in p.url:
                     self._page = p
@@ -22,72 +102,266 @@ class TelegramWebClient:
         return self._page
 
     def open_for_login(self) -> None:
-        """Открывает вкладку Telegram Web на переднем плане для входа по QR-коду."""
         page = self._ensure_page()
         if "web.telegram.org" not in page.url:
             page.goto(TELEGRAM_WEB_URL, wait_until="domcontentloaded")
         page.bring_to_front()
 
-    def send_message(self, chat_name: str, text: str) -> tuple[bool, str]:
-        """Ищет чат по названию в Telegram Web K и отправляет туда сообщение."""
-        page = self._ensure_page()
-        page.bring_to_front()
+    def _get_open_chat_title(self, page: Page) -> str:
+        for sel in (
+            ".chat.tabs-tab.active .chat-info .peer-title",
+            ".chat.active .chat-info .peer-title",
+            ".chat.active .top .peer-title",
+            ".chat-info .peer-title",
+        ):
+            try:
+                title_el = page.locator(sel).first
+                if title_el.is_visible():
+                    return title_el.inner_text().strip()
+            except Exception:
+                pass
+        return ""
+
+    def _wait_chat_loaded(self, page: Page, expected_name: str, timeout: float = 4.0) -> None:
+        """Ждёт смены активного чата и появления сообщений в нём."""
+        deadline = time.time() + timeout
+        needle = expected_name.lower()
+        while time.time() < deadline:
+            title = self._get_open_chat_title(page)
+            has_bubbles = False
+            try:
+                has_bubbles = page.locator(".chat.active .bubble[data-mid], .bubble[data-mid]").count() > 0
+            except Exception:
+                pass
+            if title and needle in title.lower() and has_bubbles:
+                time.sleep(0.25)
+                return
+            time.sleep(0.2)
+
+    def _find_visible_msg_box(self, page: Page):
+        for sel in _MSG_BOX_SELECTORS:
+            loc = page.locator(sel)
+            for i in range(loc.count()):
+                el = loc.nth(i)
+                try:
+                    if el.is_visible():
+                        return el
+                except Exception:
+                    pass
+        return None
+
+    def _select_chat(self, page: Page, chat_name: str) -> tuple[bool, str]:
+        """Открывает чат строго по заголовку .peer-title (без ложных срабатываний на текст сообщений)."""
+        clean_name = chat_name.strip().strip("«»\"'")
+        if not clean_name:
+            return False, "Не указано название чата."
 
         if "web.telegram.org" not in page.url:
             page.goto(TELEGRAM_WEB_URL, wait_until="domcontentloaded")
 
-        # 1. Ждём строку поиска (если её нет — значит, пользователь не авторизован)
+        # 1. Уже открыт нужный чат
+        current_title = self._get_open_chat_title(page)
+        if current_title and clean_name.lower() in current_title.lower():
+            return True, "OK"
+
         search_input = page.locator("input.input-search-input").first
         try:
             search_input.wait_for(state="visible", timeout=8000)
         except Exception:
-            return False, "Сначала войди в Telegram Web (поставь HEADLESS = False и отсканируй QR)."
+            return False, "Сначала войди в Telegram Web (включи показ браузера и отсканируй QR)."
 
-        # 2. Вбиваем название чата в поиск
+        # 2. Ищем в левом списке чатов строго по .peer-title
+        title_filter = page.locator(".peer-title", has_text=clean_name)
+        local_chat = (
+            page.locator("#folders-container .chatlist-chat, .chatlist-top .chatlist-chat")
+            .filter(has=title_filter)
+            .first
+        )
+        if local_chat.count() > 0:
+            try:
+                if local_chat.is_visible():
+                    local_chat.click()
+                    self._wait_chat_loaded(page, clean_name)
+                    print(f"[Telegram] Открыт из списка: «{self._get_open_chat_title(page)}»")
+                    return True, "OK"
+            except Exception:
+                pass
+
+        # 3. Ищем через строку поиска
         search_input.click()
         search_input.fill("")
-        search_input.fill(chat_name)
-        time.sleep(1.3)
+        search_input.press_sequentially(clean_name, delay=random.randint(30, 65))
+        time.sleep(1.5)
 
-        # 3. Ищем подходящий чат в результатах поиска (или в общем списке)
-        candidates = page.locator("#search-container .chatlist-chat, .search-super .chatlist-chat")
-        target = candidates.filter(has_text=chat_name).first
-
+        candidates = page.locator(
+            "#search-container .search-group-contacts .chatlist-chat, "
+            "#search-container .chatlist-chat"
+        )
+        target = candidates.filter(has=page.locator(".peer-title", has_text=clean_name)).first
         if target.count() == 0:
-            # Фоллбек: берём самый первый результат поиска, если регистр/формат чуть отличается
             target = candidates.first
 
         if target.count() == 0:
-            # Второй фоллбек: поиск прямо по левому списку чатов
-            target = page.locator(".chatlist-chat").filter(has_text=chat_name).first
-
-        if target.count() == 0:
-            page.keyboard.press("Escape")
-            return False, f"Не нашла чат «{chat_name}» в Telegram."
+            try:
+                search_input.fill("")
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            return False, f"Не нашла чат «{clean_name}» в Telegram."
 
         target.click()
-        time.sleep(0.5)
+        self._wait_chat_loaded(page, clean_name)
 
-        # 4. Вводим текст в поле сообщения и отправляем
-        msg_box = page.locator(
-            ".input-message-container .input-message-input[contenteditable='true']"
-        ).first
-        try:
-            msg_box.wait_for(state="visible", timeout=5000)
-        except Exception:
-            return False, f"Открыла «{chat_name}», но поле ввода недоступно (возможно, это канал)."
-
-        msg_box.click()
-        page.keyboard.insert_text(text)
-        time.sleep(0.25)
-        page.keyboard.press("Enter")
-        time.sleep(0.4)
-
-        # Сбрасываем поиск, чтобы список чатов остался чистым
         try:
             search_input.fill("")
             page.keyboard.press("Escape")
         except Exception:
             pass
 
+        print(f"[Telegram] Открыт через поиск: «{self._get_open_chat_title(page)}»")
+        return True, "OK"
+
+    def _read_history_dom(self, page: Page, limit: int | None = None) -> list[tuple[int, str, str]]:
+        """Возвращает [(mid, role, formatted_text)], где role: 'in' | 'user' | 'aura'."""
+        lim = limit if limit is not None else self._default_limit()
+        try:
+            items = page.evaluate(_JS_READ_HISTORY, lim)
+        except Exception:
+            return []
+
+        result: list[tuple[int, str, str]] = []
+        for mid, side, sender, raw_text in items:
+            mid_int = int(mid)
+            txt = str(raw_text).strip()
+            if side == "out":
+                if mid_int in self._aura_mids or self._is_aura_message(txt):
+                    result.append((mid_int, "aura", f"Аура (ты): {txt}"))
+                else:
+                    result.append((mid_int, "user", f"Пользователь: {txt}"))
+            else:
+                result.append((mid_int, "in", f"{sender}: {txt}"))
+        return result
+
+    def get_recent_history(self, limit: int | None = None) -> list[str]:
+        if not self._page or self._page.is_closed():
+            return []
+        history = self._read_history_dom(self._page, limit=limit)
+        return [txt for _, _, txt in history]
+
+    def read_chat_messages(
+        self,
+        chat_name: str,
+        limit: int = 10,
+        return_to: str | None = None,
+    ) -> tuple[bool, str, list[str]]:
+        limit = max(1, min(30, int(limit)))
+        page = self._ensure_page()
+        page.bring_to_front()
+
+        ok, err = self._select_chat(page, chat_name)
+        if not ok:
+            return False, err, []
+
+        history = self._read_history_dom(page, limit=limit)
+        lines = [txt for _, _, txt in history]
+        print(f"[Telegram] Прочитано {len(lines)} сообщ. из «{chat_name}» (запрошено {limit})")
+
+        if return_to and return_to.lower() != chat_name.lower():
+            self._select_chat(page, return_to)
+
+        return True, "OK", lines
+
+    def stop_chat_mode(self) -> None:
+        """Сразу сбрасывает активный чат, чтобы фоновые опросы мгновенно прекратились."""
+        self._active_chat = None
+        self._last_seen_mid = 0
+
+    def open_chat_for_mode(self, chat_name: str) -> tuple[bool, str, list[str], bool]:
+        page = self._ensure_page()
+        page.bring_to_front()
+        ok, err = self._select_chat(page, chat_name)
+        if not ok:
+            return False, err, [], False
+
+        history = self._read_history_dom(page, limit=self._default_limit())
+        self._last_seen_mid = max((mid for mid, _, _ in history), default=0)
+        self._active_chat = chat_name
+
+        lines = [txt for _, _, txt in history]
+        last_needs_reply = bool(history) and history[-1][1] != "aura"
+
+        print(
+            f"[TG Chat] Открыт «{chat_name}», сообщений в контексте: {len(lines)}, "
+            f"нужен ответ: {last_needs_reply}"
+        )
+        return True, f"Открыла «{chat_name}», читаю переписку.", lines, last_needs_reply
+
+    def poll_new_messages(self) -> list[str]:
+        """Возвращает новые сообщения от собеседников и пользователя (игнорируя сообщения самой Ауры)."""
+        if not self._page or self._page.is_closed() or not self._active_chat:
+            return []
+        history = self._read_history_dom(self._page, limit=self._default_limit())
+        new_texts: list[str] = []
+        max_mid = self._last_seen_mid
+        for mid, role, txt in history:
+            if mid > self._last_seen_mid:
+                if mid > max_mid:
+                    max_mid = mid
+                if role != "aura":
+                    new_texts.append(txt)
+        self._last_seen_mid = max_mid
+        return new_texts
+
+    def send_to_current_chat(self, text: str) -> tuple[bool, str]:
+        page = self._ensure_page()
+
+        msg_box = None
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            msg_box = self._find_visible_msg_box(page)
+            if msg_box is not None:
+                break
+            time.sleep(0.25)
+
+        if msg_box is None:
+            return False, "Поле ввода в чате недоступно (возможно, открыт канал или не выбран чат)."
+
+        msg_box.click()
+        time.sleep(random.uniform(0.25, 0.55))
+
+        parts = text.splitlines()
+        for idx, line in enumerate(parts):
+            if line:
+                page.keyboard.insert_text(line)
+            if idx < len(parts) - 1:
+                page.keyboard.press("Shift+Enter")
+
+        time.sleep(random.uniform(0.35, 0.85))
+        page.keyboard.press("Enter")
+        time.sleep(0.6)
+
+        history = self._read_history_dom(page, limit=5)
+        if history:
+            latest_mid = max(mid for mid, _, _ in history)
+            self._aura_mids.add(latest_mid)
+            self._last_seen_mid = max(self._last_seen_mid, latest_mid)
+
+        return True, "OK"
+
+    def send_message(
+        self,
+        chat_name: str,
+        text: str,
+        return_to: str | None = None,
+    ) -> tuple[bool, str]:
+        page = self._ensure_page()
+        page.bring_to_front()
+        ok, err = self._select_chat(page, chat_name)
+        if not ok:
+            return False, err
+        ok, err = self.send_to_current_chat(text)
+        if return_to and return_to.lower() != chat_name.lower():
+            self._select_chat(page, return_to)
+        if not ok:
+            return False, f"Открыла «{chat_name}», но {err.lower()}"
         return True, f"Отправлено в «{chat_name}»."

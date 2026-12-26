@@ -1,0 +1,396 @@
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import urllib.parse
+import webbrowser
+from pathlib import Path
+
+import config
+from config import MUSIC_DIR
+from core.settings import load_settings, update_settings
+
+AUDIO_EXTS = {".mp3", ".ogg", ".wav", ".flac", ".m4a", ".opus"}
+
+
+class SystemController:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._tracks: list[Path] = []
+        self._index: int = 0
+        self._proc: subprocess.Popen | None = None
+        self._yt_proc: subprocess.Popen | None = None
+        self._paused: bool = False
+        self._manual_stop: bool = False
+
+        self._ffplay = shutil.which("ffplay")
+        self._mpv = shutil.which("mpv")
+        self._playerctl = shutil.which("playerctl")
+        self._deno = shutil.which("deno")
+        self._node = shutil.which("node")
+        self._xdg_open = shutil.which("xdg-open")
+
+        settings = load_settings()
+        self.volume = self._clamp_volume(settings.get("music_volume", getattr(config, "MUSIC_VOLUME", 40)))
+        self.yt_player = str(settings.get("yt_player", getattr(config, "YT_PLAYER", "ffplay"))).strip().lower()
+        self.yt_audio_only = bool(settings.get("yt_audio_only", getattr(config, "YT_AUDIO_ONLY", False)))
+        self.yt_window_size = str(settings.get("yt_window_size", getattr(config, "YT_WINDOW_SIZE", "640x360"))).strip()
+        self.yt_cookies_browser = str(
+            settings.get("yt_cookies_browser", getattr(config, "YT_COOKIES_BROWSER", "firefox")) or ""
+        ).strip()
+
+    @staticmethod
+    def _clamp_volume(value: int | str) -> int:
+        try:
+            return max(0, min(100, int(value)))
+        except Exception:
+            return 40
+
+    # --- Настройки (вызываются из меню) ---
+
+    def set_volume(self, volume: int) -> None:
+        self.volume = self._clamp_volume(volume)
+        update_settings(music_volume=self.volume)
+        print(f"[Music] Громкость: {self.volume}%")
+
+    def set_yt_player(self, player: str) -> None:
+        clean = player.strip().lower()
+        if clean in ("ffplay", "mpv"):
+            self.yt_player = clean
+            update_settings(yt_player=self.yt_player)
+            print(f"[YouTube] Плеер: {self.yt_player}")
+
+    def set_yt_audio_only(self, audio_only: bool) -> None:
+        self.yt_audio_only = bool(audio_only)
+        update_settings(yt_audio_only=self.yt_audio_only)
+        print(f"[YouTube] Только звук: {self.yt_audio_only}")
+
+    def set_yt_window_size(self, size: str) -> None:
+        self.yt_window_size = size.strip()
+        update_settings(yt_window_size=self.yt_window_size)
+        print(f"[YouTube] Размер окна: {self.yt_window_size}")
+
+    def set_yt_cookies_browser(self, browser: str) -> None:
+        self.yt_cookies_browser = browser.strip().lower()
+        update_settings(yt_cookies_browser=self.yt_cookies_browser)
+        print(f"[YouTube] Куки браузера: {self.yt_cookies_browser or 'выкл'}")
+
+    def _parse_win_size(self) -> tuple[int, int]:
+        try:
+            w, h = self.yt_window_size.lower().split("x", 1)
+            return max(320, int(w)), max(180, int(h))
+        except Exception:
+            return 640, 360
+
+    def _scan_music(self) -> list[Path]:
+        if not MUSIC_DIR.exists():
+            return []
+        return sorted(
+            p for p in MUSIC_DIR.rglob("*")
+            if p.is_file() and p.suffix.lower() in AUDIO_EXTS
+        )
+
+    def _kill_one(self, proc: subprocess.Popen | None) -> None:
+        if proc and proc.poll() is None:
+            try:
+                if self._paused:
+                    os.kill(proc.pid, signal.SIGCONT)
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _kill_proc_locked(self) -> None:
+        self._kill_one(self._proc)
+        self._kill_one(self._yt_proc)
+        self._proc = None
+        self._yt_proc = None
+        self._paused = False
+
+    def _signal_running_locked(self, sig: int) -> None:
+        for p in (self._proc, self._yt_proc):
+            if p and p.poll() is None:
+                try:
+                    os.kill(p.pid, sig)
+                except Exception:
+                    pass
+
+    def _start_track_locked(self) -> tuple[bool, str]:
+        if not self._ffplay:
+            return False, "Не найден ffplay (установи ffmpeg)."
+        if not self._tracks:
+            return False, "В папке assets/music пока нет треков."
+
+        self._manual_stop = True
+        self._kill_proc_locked()
+
+        self._index %= len(self._tracks)
+        track = self._tracks[self._index]
+        self._manual_stop = False
+
+        self._proc = subprocess.Popen(
+            [
+                self._ffplay,
+                "-nodisp",
+                "-autoexit",
+                "-loglevel",
+                "quiet",
+                "-volume",
+                str(self.volume),
+                str(track),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        proc_ref = self._proc
+
+        def watcher() -> None:
+            proc_ref.wait()
+            with self._lock:
+                if self._proc is proc_ref and not self._manual_stop and self._tracks:
+                    self._index = (self._index + 1) % len(self._tracks)
+                    self._start_track_locked()
+
+        threading.Thread(target=watcher, daemon=True).start()
+        return True, f"Играет: {track.stem}"
+
+    def _run_playerctl(self, action: str) -> tuple[bool, str]:
+        if not self._playerctl:
+            return False, "В папке assets/music нет треков, а playerctl не установлен."
+        res = subprocess.run([self._playerctl, action], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            return False, "Активных системных плееров не найдено."
+        return True, f"Выполнено в системном плеере ({action})."
+
+    def _open_url(self, url: str) -> None:
+        if self._xdg_open:
+            subprocess.Popen(
+                [self._xdg_open, url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        else:
+            webbrowser.open(url)
+
+    def _search_youtube_fast(self, query: str) -> tuple[str | None, str | None]:
+        """Быстро (за 1-2 сек) находит ID и название первого видео."""
+        try:
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "yt_dlp",
+                    "--flat-playlist",
+                    "--no-warnings",
+                    "--print",
+                    "id",
+                    "--print",
+                    "title",
+                    f"ytsearch1:{query}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            lines = [
+                ln.strip()
+                for ln in (res.stdout.splitlines() if res.returncode == 0 else [])
+                if ln.strip()
+            ]
+            if len(lines) >= 2:
+                return lines[0], lines[1]
+        except Exception as e:
+            print(f"[YouTube] Ошибка поиска: {e}")
+        return None, None
+
+    def _play_youtube(self, query: str) -> tuple[bool, str]:
+        q = query.strip()
+        if not q:
+            return False, "Не указан запрос для YouTube."
+
+        if not (self._mpv or self._ffplay):
+            encoded = urllib.parse.quote_plus(q)
+            self._open_url(f"https://www.youtube.com/results?search_query={encoded}")
+            return False, "Не найден ни ffplay, ни mpv — открыла поиск в браузере."
+
+        video_id, title = self._search_youtube_fast(q)
+        if not video_id:
+            encoded = urllib.parse.quote_plus(q)
+            self._open_url(f"https://www.youtube.com/results?search_query={encoded}")
+            return True, f"Открыла поиск YouTube: {q}"
+
+        watch_url = f"https://www.youtube.com/watch?v={video_id}"
+        title = title or q
+        w, h = self._parse_win_size()
+        fmt = "bestaudio[ext=webm]/bestaudio/best" if self.yt_audio_only else "18/best[ext=mp4]/bestaudio/best"
+
+        yt_cmd = [
+            sys.executable,
+            "-m",
+            "yt_dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "--remote-components",
+            "ejs:github",
+            "-q",
+        ]
+        if self._deno:
+            yt_cmd.extend(["--js-runtimes", "deno"])
+        elif self._node:
+            yt_cmd.extend(["--js-runtimes", "node"])
+        if self.yt_cookies_browser:
+            yt_cmd.extend(["--cookies-from-browser", self.yt_cookies_browser])
+        yt_cmd.extend(["-f", fmt, "-o", "-", watch_url])
+
+        use_mpv = (self.yt_player == "mpv" and self._mpv) or (not self._ffplay and self._mpv)
+        if use_mpv:
+            player_cmd = [
+                self._mpv,
+                f"--volume={self.volume}",
+                f"--autofit={w}x{h}",
+                f"--title=AURA — {title}",
+            ]
+            if self.yt_audio_only:
+                player_cmd.append("--no-video")
+            player_cmd.append("-")
+        else:
+            player_cmd = [
+                self._ffplay,
+                "-autoexit",
+                "-loglevel",
+                "error",
+                "-volume",
+                str(self.volume),
+            ]
+            if self.yt_audio_only:
+                player_cmd.append("-nodisp")
+            else:
+                player_cmd.extend(["-x", str(w), "-y", str(h), "-window_title", f"AURA — {title}"])
+            player_cmd.append("-")
+
+        with self._lock:
+            self._manual_stop = True
+            self._kill_proc_locked()
+            self._manual_stop = False
+
+            yt_proc = subprocess.Popen(
+                yt_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            player_proc = subprocess.Popen(
+                player_cmd,
+                stdin=yt_proc.stdout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            if yt_proc.stdout:
+                yt_proc.stdout.close()
+
+            self._yt_proc = yt_proc
+            self._proc = player_proc
+
+        def _log_stderr(proc: subprocess.Popen, tag: str) -> None:
+            if not proc.stderr:
+                return
+            err = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+            if err:
+                print(f"[{tag}] {err}")
+
+        threading.Thread(target=_log_stderr, args=(yt_proc, "YouTube yt-dlp"), daemon=True).start()
+        threading.Thread(target=_log_stderr, args=(player_proc, "YouTube player"), daemon=True).start()
+
+        return True, f"Включила: {title}"
+
+    def execute(self, cmd: str) -> tuple[bool, str]:
+        parts = [p.strip() for p in cmd.split("|", 1)]
+        action = parts[0].lower()
+        arg = parts[1] if len(parts) > 1 else ""
+
+        if action == "yt_play":
+            return self._play_youtube(arg)
+
+        if action == "open_vscode":
+            code_bin = shutil.which("code")
+            if not code_bin:
+                return False, "VS Code (команда code) не найден в PATH."
+            subprocess.Popen(
+                [code_bin],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True, "Открыла VS Code."
+
+        if action in ("music_play", "music_pause", "music_next", "music_prev", "music_stop"):
+            with self._lock:
+                self._tracks = self._scan_music()
+                proc_running = self._proc is not None and self._proc.poll() is None
+
+                if proc_running:
+                    if action == "music_pause":
+                        if self._paused:
+                            self._signal_running_locked(signal.SIGCONT)
+                            self._paused = False
+                            return True, "Сняла с паузы."
+                        self._signal_running_locked(signal.SIGSTOP)
+                        self._paused = True
+                        return True, "Поставила на паузу."
+
+                    if action == "music_play":
+                        if self._paused:
+                            self._signal_running_locked(signal.SIGCONT)
+                            self._paused = False
+                            return True, "Продолжаю воспроизведение."
+                        return True, "Уже играет."
+
+                    if action == "music_stop":
+                        self._manual_stop = True
+                        self._kill_proc_locked()
+                        return True, "Выключила."
+
+                if not self._tracks or (
+                    not proc_running and action in ("music_pause", "music_next", "music_prev", "music_stop")
+                ):
+                    ctl_map = {
+                        "music_play": "play",
+                        "music_pause": "play-pause",
+                        "music_next": "next",
+                        "music_prev": "previous",
+                        "music_stop": "stop",
+                    }
+                    if not self._tracks:
+                        return self._run_playerctl(ctl_map[action])
+                    ok, msg = self._run_playerctl(ctl_map[action])
+                    if ok:
+                        return True, msg
+
+                if action in ("music_play", "music_pause"):
+                    return self._start_track_locked()
+
+                if action == "music_next":
+                    self._index = (self._index + 1) % len(self._tracks)
+                    return self._start_track_locked()
+
+                if action == "music_prev":
+                    self._index = (self._index - 1) % len(self._tracks)
+                    return self._start_track_locked()
+
+                if action == "music_stop":
+                    self._manual_stop = True
+                    self._kill_proc_locked()
+                    return True, "Выключила музыку."
+
+        return False, f"Неизвестная команда: {action}"
+
+    def stop_music(self) -> None:
+        with self._lock:
+            self._manual_stop = True
+            self._kill_proc_locked()

@@ -4,7 +4,9 @@ import queue
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+import traceback
 
 from PyQt6.QtCore import (
     Qt,
@@ -39,24 +41,63 @@ from PyQt6.QtWidgets import (
     QMenu,
     QGraphicsOpacityEffect,
     QSizePolicy,
+    QInputDialog,
 )
 
 from config import (
+    BUBBLE_AUTOHIDE_MS,
     CHAT_URL_FILE,
     HEADLESS,
-    LIVE_INTERVAL_MS,
-    LIVE_MAX_CHECKS,
+    MEMORY_FILE,
+    MUSIC_VOLUME,
+    RVC_PITCH_SHIFT,
     SPRITES_DIR,
+    TG_CHAT_DEBOUNCE_MS,
+    TG_CHAT_DEFAULT_MINUTES,
+    TG_CHAT_HISTORY_LIMIT,
+    TG_CHAT_MAX_REPLIES,
+    TG_CHAT_POLL_MS,
+    TG_PREFIX_STYLES,
+    TG_PREFIX_TEXT,
     WINDOW_HEIGHT,
     WINDOW_WIDTH,
+    YT_AUDIO_ONLY,
+    YT_COOKIES_BROWSER,
+    YT_PLAYER,
+    YT_WINDOW_SIZE,
 )
 from core.deepseek_client import DeepSeekClient
-from core.settings import load_settings
+from core.memory import ensure_memory_file
+from core.settings import load_settings, update_settings
 from core.tts import VoiceEngine
+
+_MENU_STYLE = """
+    QMenu {
+        background-color: rgba(38, 38, 42, 242);
+        color: #FFFFFF;
+        border: 1px solid rgba(255, 255, 255, 35);
+        border-radius: 10px;
+        padding: 4px;
+    }
+    QMenu::item {
+        padding: 6px 18px;
+        border-radius: 6px;
+    }
+    QMenu::item:selected {
+        background-color: rgba(255, 255, 255, 40);
+    }
+    QMenu::item:disabled {
+        color: rgba(255, 255, 255, 90);
+    }
+    QMenu::separator {
+        height: 1px;
+        background: rgba(255, 255, 255, 25);
+        margin: 4px 10px;
+    }
+"""
 
 
 def _trim_bottom_alpha(pixmap: QPixmap) -> QPixmap:
-    """Убирает пустую прозрачную полосу внизу PNG, чтобы тян сидела ровно на поле ввода."""
     img = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
     w, h = img.width(), img.height()
     bottom = h - 1
@@ -75,7 +116,6 @@ def _trim_bottom_alpha(pixmap: QPixmap) -> QPixmap:
 
 
 def _make_eye_icon() -> QIcon:
-    """Рисует аккуратную монохромную иконку глазика в стиле macOS."""
     pix = QPixmap(24, 24)
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
@@ -98,7 +138,6 @@ def _make_eye_icon() -> QIcon:
 
 
 def _is_image_blank(pixmap: QPixmap) -> bool:
-    """Проверяет, не вернул ли Wayland пустой чёрный кадр."""
     if pixmap.isNull() or pixmap.width() < 10 or pixmap.height() < 10:
         return True
     img = pixmap.toImage()
@@ -112,18 +151,49 @@ def _is_image_blank(pixmap: QPixmap) -> bool:
 
 
 class BrainWorker(QThread):
+    screen_capture_requested = pyqtSignal()
     reply_ready = pyqtSignal(str, str)
     status_changed = pyqtSignal(str)
+    tg_chat_requested = pyqtSignal(str, int)
+    tg_chat_stop_requested = pyqtSignal()
+    shutdown_requested = pyqtSignal()
+    tg_messages_polled = pyqtSignal(list)
+    speaking_changed = pyqtSignal(bool)
 
     def __init__(self):
         super().__init__()
         self._queue: queue.Queue[tuple[str, object]] = queue.Queue()
-        self._tts = VoiceEngine()
+        self._tts = VoiceEngine(on_speaking_changed=self.speaking_changed.emit)
         self._client: DeepSeekClient | None = None
-        self._busy = True  # True пока идёт стартовая инициализация
+        self._busy = True
+        self._pending_show_browser: bool | None = None
+        self._screen_event = threading.Event()
+        self._screen_result: Path | None = None
 
     def is_busy(self) -> bool:
         return self._busy or not self._queue.empty()
+
+    # --- Захват экрана и промежуточные реплики ---
+
+    def _request_screen_capture(self) -> Path | None:
+        self._screen_result = None
+        self._screen_event.clear()
+        self.status_changed.emit("Смотрит экран...")
+        self.screen_capture_requested.emit()
+        if not self._screen_event.wait(timeout=10.0):
+            print("[Screen] Таймаут ожидания скриншота из UI-потока.")
+        return self._screen_result
+
+    def provide_screen_capture(self, path: Path | None) -> None:
+        self._screen_result = path
+        self._screen_event.set()
+
+    def _on_interim_reply(self, emotion: str, text: str) -> None:
+        if text and not (self._client and self._client._aborted):
+            self.reply_ready.emit(emotion, text)
+            self._tts.speak(text, emotion)
+
+    # --- Команды диалога и Telegram ---
 
     def ask(self, text: str) -> None:
         self._queue.put(("ask", text))
@@ -131,8 +201,17 @@ class BrainWorker(QThread):
     def ask_with_screen(self, text: str, image_path: str) -> None:
         self._queue.put(("ask_screen", (text, image_path)))
 
-    def live_check(self, image_path: str) -> None:
-        self._queue.put(("live_check", image_path))
+    def open_tg_chat(self, chat_name: str) -> None:
+        self._queue.put(("open_tg_chat", chat_name))
+
+    def poll_tg_chat(self) -> None:
+        self._queue.put(("poll_tg_chat", None))
+
+    def stop_tg_chat(self) -> None:
+        self._queue.put(("stop_tg_chat", None))
+
+    def reply_tg_chat(self, chat_name: str, messages: list[str]) -> None:
+        self._queue.put(("reply_tg_chat", (chat_name, messages)))
 
     def reset_memory(self) -> None:
         self._queue.put(("reset", None))
@@ -140,17 +219,60 @@ class BrainWorker(QThread):
     def open_telegram(self) -> None:
         self._queue.put(("open_tg", None))
 
+    # --- Настройки клиента ---
+
     def set_tg_enabled(self, enabled: bool) -> None:
         self._queue.put(("set_tg_enabled", enabled))
 
     def set_tg_auto(self, enabled: bool) -> None:
         self._queue.put(("set_tg_auto", enabled))
 
+    def set_tg_prefix(self, enabled: bool) -> None:
+        self._queue.put(("set_tg_prefix", enabled))
+
+    def set_tg_prefix_text(self, text: str) -> None:
+        self._queue.put(("set_tg_prefix_text", text))
+
+    def set_tg_history_limit(self, limit: int) -> None:
+        self._queue.put(("set_tg_history_limit", limit))
+
+    def set_memory_enabled(self, enabled: bool) -> None:
+        self._queue.put(("set_memory_enabled", enabled))
+
+    def set_yt_player(self, player: str) -> None:
+        self._queue.put(("set_yt_player", player))
+
+    def set_music_volume(self, volume: int) -> None:
+        self._queue.put(("set_music_volume", volume))
+
+    def set_yt_audio_only(self, audio_only: bool) -> None:
+        self._queue.put(("set_yt_audio_only", audio_only))
+
+    def set_yt_window_size(self, size: str) -> None:
+        self._queue.put(("set_yt_window_size", size))
+
+    def set_yt_cookies_browser(self, browser: str) -> None:
+        self._queue.put(("set_yt_cookies_browser", browser))
+
     def set_show_browser(self, show: bool) -> None:
+        self._pending_show_browser = show
+        if self._client:
+            self._client.cancel_current()
         self._queue.put(("set_show_browser", show))
+
+    # --- Настройки голоса (мгновенно, без очереди) ---
 
     def set_muted(self, muted: bool) -> None:
         self._tts.set_muted(muted)
+
+    def set_voice_volume(self, volume: int) -> None:
+        self._tts.set_volume(volume)
+
+    def set_rvc_pitch(self, pitch: int) -> None:
+        self._tts.set_rvc_pitch(pitch)
+
+    def set_emotion_fx(self, enabled: bool) -> None:
+        self._tts.set_emotion_fx(enabled)
 
     def set_voice_preset(self, preset_key: str) -> None:
         self._tts.set_preset(preset_key)
@@ -161,59 +283,115 @@ class BrainWorker(QThread):
 
     def stop(self) -> None:
         self._tts.stop()
+        self._screen_event.set()
         if self._client:
             self._client.abort()
         self._queue.put(("stop", None))
 
+    def _apply_pending_browser_toggle(self) -> None:
+        if self._pending_show_browser is None or not self._client:
+            return
+        show = self._pending_show_browser
+        self._pending_show_browser = None
+        self.status_changed.emit("Переключаю браузер...")
+        self._client.set_headless(not show)
+        self.status_changed.emit("Браузер открыт." if show else "Браузер скрыт в фон.")
+
+    def _check_chat_start_trigger(self) -> None:
+        if not self._client:
+            return
+        if self._client.pending_chat_start:
+            target, minutes = self._client.pending_chat_start
+            self._client.pending_chat_start = None
+            self.tg_chat_requested.emit(target, minutes or 0)
+        if getattr(self._client, "pending_stop_tg", False):
+            self._client.pending_stop_tg = False
+            self.tg_chat_stop_requested.emit()
+        if getattr(self._client, "pending_shutdown", False):
+            self._client.pending_shutdown = False
+            self.shutdown_requested.emit()
+
     def run(self) -> None:
-        self._client = DeepSeekClient()
+        self._client = DeepSeekClient(screen_capturer=self._request_screen_capture)
+        if hasattr(self._client, "set_interim_callback"):
+            self._client.set_interim_callback(self._on_interim_reply)
         try:
             self._busy = True
             self.status_changed.emit("Подключаюсь...")
             emotion, greeting = self._client.start()
             if self._client._aborted:
                 return
-            self.reply_ready.emit(emotion, greeting)
-            self._tts.speak(greeting, emotion)
+            if greeting:
+                self.reply_ready.emit(emotion, greeting)
+                self._tts.speak(greeting, emotion)
             self._busy = False
 
             while True:
+                if self._pending_show_browser is not None:
+                    self._busy = True
+                    try:
+                        self._apply_pending_browser_toggle()
+                    except Exception as e:
+                        self.reply_ready.emit("angry", f"Сбой браузера: {e}")
+                    finally:
+                        self._busy = False
+
                 cmd, payload = self._queue.get()
                 if cmd == "stop" or self._client._aborted:
                     break
+
                 self._busy = True
+                self._client.clear_cancel()
                 try:
-                    if cmd == "reset":
+                    if cmd == "set_show_browser":
+                        self._apply_pending_browser_toggle()
+                    elif cmd == "reset":
                         self.status_changed.emit("Стираю память...")
                         emotion, reply = self._client.reset_memory()
-                        if self._client._aborted:
-                            break
-                        self.reply_ready.emit(emotion, reply)
-                        self._tts.speak(reply, emotion)
+                        if reply and not self._client._aborted:
+                            self.reply_ready.emit(emotion, reply)
+                            self._tts.speak(reply, emotion)
                     elif cmd == "ask" and isinstance(payload, str):
                         self.status_changed.emit("Печатает...")
                         emotion, reply = self._client.send_message(payload)
-                        if self._client._aborted:
-                            break
-                        self.reply_ready.emit(emotion, reply)
-                        self._tts.speak(reply, emotion)
+                        if reply and not self._client._aborted:
+                            self.reply_ready.emit(emotion, reply)
+                            self._tts.speak(reply, emotion)
+                            self._check_chat_start_trigger()
                     elif cmd == "ask_screen" and isinstance(payload, tuple):
                         text, img_path = payload
                         self.status_changed.emit("Смотрит экран...")
                         emotion, reply = self._client.send_message(text, image_path=img_path)
-                        if self._client._aborted:
-                            break
-                        self.reply_ready.emit(emotion, reply)
-                        self._tts.speak(reply, emotion)
-                    elif cmd == "live_check" and isinstance(payload, str):
-                        emotion, reply = self._client.send_live_check(payload)
-                        if self._client._aborted:
-                            break
-                        if emotion != "skip" and reply:
+                        if reply and not self._client._aborted:
                             self.reply_ready.emit(emotion, reply)
                             self._tts.speak(reply, emotion)
+                            self._check_chat_start_trigger()
+                    elif cmd == "open_tg_chat" and isinstance(payload, str):
+                        ok, msg, history, last_is_in = self._client.open_tg_chat_mode(payload)
+                        if not ok:
+                            self.reply_ready.emit("sad", msg)
                         else:
-                            print("[Live] Ничего нового — молчит.")
+                            self.status_changed.emit(msg)
+                            if last_is_in and not self._client._aborted:
+                                emotion, reply = self._client.reply_in_tg_chat(
+                                    payload, history_override=history
+                                )
+                                if reply and not self._client._aborted:
+                                    self.reply_ready.emit(emotion, reply)
+                                self._check_chat_start_trigger()
+                    elif cmd == "poll_tg_chat":
+                        new_msgs = self._client.poll_tg_messages()
+                        if new_msgs:
+                            self.tg_messages_polled.emit(new_msgs)
+                    elif cmd == "stop_tg_chat":
+                        self._client.stop_tg_chat_mode()
+
+                    elif cmd == "reply_tg_chat" and isinstance(payload, tuple):
+                        chat_name, msgs = payload
+                        emotion, reply = self._client.reply_in_tg_chat(chat_name, msgs)
+                        if reply and not self._client._aborted:
+                            self.reply_ready.emit(emotion, reply)
+                        self._check_chat_start_trigger()
                     elif cmd == "open_tg":
                         self._client.open_telegram()
                         self.status_changed.emit("Открыла Telegram Web в браузере.")
@@ -221,22 +399,35 @@ class BrainWorker(QThread):
                         self._client.set_tg_enabled(bool(payload))
                     elif cmd == "set_tg_auto":
                         self._client.set_tg_auto(bool(payload))
-                    elif cmd == "set_show_browser":
-                        show = bool(payload)
-                        self.status_changed.emit("Переключаю браузер...")
-                        self._client.set_headless(not show)
-                        self.status_changed.emit(
-                            "Браузер открыт." if show else "Браузер скрыт в фон."
-                        )
+                    elif cmd == "set_tg_prefix":
+                        self._client.set_tg_prefix(bool(payload))
+                    elif cmd == "set_tg_prefix_text":
+                        self._client.set_tg_prefix_text(str(payload))
+                    elif cmd == "set_tg_history_limit":
+                        self._client.set_tg_history_limit(int(payload))
+                    elif cmd == "set_memory_enabled":
+                        self._client.set_memory_enabled(bool(payload))
+                    elif cmd == "set_yt_player":
+                        self._client.set_yt_player(str(payload))
+                    elif cmd == "set_music_volume":
+                        self._client.set_music_volume(int(payload))
+                    elif cmd == "set_yt_audio_only":
+                        self._client.set_yt_audio_only(bool(payload))
+                    elif cmd == "set_yt_window_size":
+                        self._client.set_yt_window_size(str(payload))
+                    elif cmd == "set_yt_cookies_browser":
+                        self._client.set_yt_cookies_browser(str(payload))
                 except Exception as e:
+                    traceback.print_exc()
                     if not self._client._aborted:
-                        if cmd == "live_check":
-                            print(f"[Live] Ошибка проверки: {e}")
+                        if cmd == "poll_tg_chat":
+                            print(f"[TG Poll] Ошибка: {e}")
                         else:
                             self.reply_ready.emit("angry", f"Сбой: {e}")
                 finally:
                     self._busy = False
         except Exception as e:
+            traceback.print_exc()
             if not (self._client and self._client._aborted):
                 self.reply_ready.emit("angry", f"Ошибка: {e}")
         finally:
@@ -252,21 +443,61 @@ class WaifuOverlay(QWidget):
         super().__init__()
         self._drag_pos: QPoint | None = None
         self._sprites: dict[str, QPixmap] = {}
-        self._voice_muted = False
-        self._current_preset = "raw"
-        self._tg_enabled = True
-        self._tg_auto = False
-        self._show_browser = False
-        self._live_active = False
-        self._live_checks_done = 0
+        self._is_speaking = False
         self._exiting = False
 
-        self._live_timer = QTimer(self)
-        self._live_timer.setInterval(LIVE_INTERVAL_MS)
-        self._live_timer.timeout.connect(self._on_live_tick)
+        # Состояние всех настроек (подгружается в _init_worker)
+        self._voice_muted = False
+        self._current_preset = "raw"
+        self._voice_volume = 100
+        self._rvc_pitch = RVC_PITCH_SHIFT
+        self._emotion_fx = True
+
+        self._music_volume = MUSIC_VOLUME
+        self._yt_player = YT_PLAYER
+        self._yt_audio_only = YT_AUDIO_ONLY
+        self._yt_window_size = YT_WINDOW_SIZE
+        self._yt_cookies_browser = YT_COOKIES_BROWSER
+
+        self._tg_enabled = True
+        self._tg_auto = False
+        self._tg_prefix = False
+        self._tg_prefix_text = TG_PREFIX_TEXT
+        self._tg_history_limit = TG_CHAT_HISTORY_LIMIT
+        self._chat_duration_min = TG_CHAT_DEFAULT_MINUTES
+        self._chat_session_min = TG_CHAT_DEFAULT_MINUTES
+
+        self._memory_enabled = True
+        self._show_browser = False
+        self._bubble_autohide_ms = BUBBLE_AUTOHIDE_MS
+
+        # Режим общения в Telegram
+        self._chat_mode_active = False
+        self._chat_mode_target: str | None = None
+        self._chat_replies_sent = 0
+        self._pending_tg_msgs: list[str] = []
+
+        self._chat_poll_timer = QTimer(self)
+        self._chat_poll_timer.setInterval(TG_CHAT_POLL_MS)
+        self._chat_poll_timer.timeout.connect(self._on_chat_poll_tick)
+
+        self._chat_debounce_timer = QTimer(self)
+        self._chat_debounce_timer.setSingleShot(True)
+        self._chat_debounce_timer.setInterval(TG_CHAT_DEBOUNCE_MS)
+        self._chat_debounce_timer.timeout.connect(self._on_chat_debounce_fire)
+
+        self._chat_end_timer = QTimer(self)
+        self._chat_end_timer.setSingleShot(True)
+        self._chat_end_timer.timeout.connect(self._on_chat_mode_expired)
+
+        self._bubble_hide_timer = QTimer(self)
+        self._bubble_hide_timer.setSingleShot(True)
+        self._bubble_hide_timer.setInterval(BUBBLE_AUTOHIDE_MS)
+        self._bubble_hide_timer.timeout.connect(self._fade_out_bubble)
 
         self._load_sprites()
         self._init_ui()
+        self._restore_position()
         self._init_worker()
 
     def _load_sprites(self) -> None:
@@ -308,21 +539,23 @@ class WaifuOverlay(QWidget):
             }
             """
         )
+        self._bubble_opacity = QGraphicsOpacityEffect(self.bot_bubble)
+        self._bubble_opacity.setOpacity(1.0)
+        self.bot_bubble.setGraphicsEffect(self._bubble_opacity)
+        self._bubble_fade = QPropertyAnimation(self._bubble_opacity, b"opacity", self)
         layout.addWidget(self.bot_bubble)
         layout.addSpacing(8)
 
-        # 2. В ЦЕНТРЕ: сама тян — прижата вплотную к полю ввода (0 px)
+        # 2. В ЦЕНТРЕ: статичный спрайт вплотную к полю ввода
         self.sprite_label = QLabel()
-        self.sprite_label.setAlignment(
-            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom
-        )
+        self.sprite_label.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom)
         self.sprite_label.setFixedHeight(300)
         self.sprite_label.setContentsMargins(0, 0, 0, 0)
         self.sprite_label.setStyleSheet("background: transparent; margin: 0px; padding: 0px;")
         layout.addWidget(self.sprite_label)
         self.set_emotion("neutral")
 
-        # 3. ПОД НЕЙ: поле ввода + кнопка глазика справа
+        # 3. ПОД НЕЙ: поле ввода + кнопка глазика
         input_row = QHBoxLayout()
         input_row.setContentsMargins(0, 0, 0, 0)
         input_row.setSpacing(6)
@@ -377,7 +610,7 @@ class WaifuOverlay(QWidget):
         layout.addLayout(input_row)
         layout.addSpacing(6)
 
-        # 4. ПОД ПОЛЕМ ВВОДА: твоё последнее сообщение (на всю ширину)
+        # 4. ПОД ПОЛЕМ ВВОДА: твоё последнее сообщение
         self.user_bubble = QLabel("")
         self.user_bubble.setWordWrap(True)
         self.user_bubble.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -397,6 +630,59 @@ class WaifuOverlay(QWidget):
         )
         self.user_bubble.hide()
         layout.addWidget(self.user_bubble)
+        layout.addSpacing(6)
+
+        # 5. КНОПКА ПРОДЛЕНИЯ РЕЖИМА ОБЩЕНИЯ
+        self.continue_bar = QWidget()
+        cbar_layout = QHBoxLayout(self.continue_bar)
+        cbar_layout.setContentsMargins(0, 0, 0, 0)
+        cbar_layout.setSpacing(6)
+
+        self.continue_btn = QPushButton("Продолжить общение?")
+        self.continue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.continue_btn.setStyleSheet(
+            """
+            QPushButton {
+                background-color: rgba(48, 48, 54, 235);
+                color: #FFFFFF;
+                border: 1px solid rgba(255, 255, 255, 65);
+                border-radius: 14px;
+                padding: 7px 12px;
+                font-size: 12px;
+                font-family: -apple-system, 'SF Pro Text', 'Inter', 'Ubuntu', sans-serif;
+            }
+            QPushButton:hover {
+                background-color: rgba(68, 68, 76, 245);
+                border: 1px solid rgba(255, 255, 255, 115);
+            }
+            """
+        )
+        self.continue_btn.clicked.connect(self._on_continue_chat)
+        cbar_layout.addWidget(self.continue_btn, stretch=1)
+
+        self.dismiss_continue_btn = QPushButton("✕")
+        self.dismiss_continue_btn.setFixedSize(30, 30)
+        self.dismiss_continue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dismiss_continue_btn.setStyleSheet(
+            """
+            QPushButton {
+                background-color: rgba(38, 38, 42, 225);
+                color: #A1A1A6;
+                border: 1px solid rgba(255, 255, 255, 35);
+                border-radius: 14px;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                background-color: rgba(58, 58, 64, 240);
+                color: #FFFFFF;
+            }
+            """
+        )
+        self.dismiss_continue_btn.clicked.connect(self._hide_continue_bar)
+        cbar_layout.addWidget(self.dismiss_continue_btn)
+
+        self.continue_bar.hide()
+        layout.addWidget(self.continue_bar)
         layout.addStretch()
 
         # Сердечко поверх спрайта
@@ -416,28 +702,186 @@ class WaifuOverlay(QWidget):
         self._heart_opacity = QGraphicsOpacityEffect(self.heart_label)
         self.heart_label.setGraphicsEffect(self._heart_opacity)
 
+    # --- Позиция окна и загрузка настроек ---
+
+    def _restore_position(self) -> None:
+        settings = load_settings()
+        x = settings.get("window_x")
+        y = settings.get("window_y")
+        if isinstance(x, int) and isinstance(y, int):
+            pt = QPoint(x, y)
+            if any(s.availableGeometry().contains(pt) for s in QApplication.screens()):
+                self.move(pt)
+
+    def _save_position(self) -> None:
+        update_settings(window_x=int(self.x()), window_y=int(self.y()))
+
     def _init_worker(self) -> None:
         self.worker = BrainWorker()
         self._current_preset = self.worker._tts.preset
         self._voice_muted = self.worker._tts.muted
+        self._voice_volume = self.worker._tts.volume
+        self._rvc_pitch = self.worker._tts.rvc_pitch
+        self._emotion_fx = self.worker._tts.emotion_fx_enabled
 
         settings = load_settings()
         is_first_run = not CHAT_URL_FILE.exists() and "show_browser" not in settings
+
+        saved_yt = str(settings.get("yt_player", YT_PLAYER)).strip().lower()
+        self._yt_player = saved_yt if saved_yt in ("ffplay", "mpv") else "ffplay"
+        self._music_volume = int(settings.get("music_volume", MUSIC_VOLUME))
+        self._yt_audio_only = bool(settings.get("yt_audio_only", YT_AUDIO_ONLY))
+        self._yt_window_size = str(settings.get("yt_window_size", YT_WINDOW_SIZE))
+        self._yt_cookies_browser = str(settings.get("yt_cookies_browser", YT_COOKIES_BROWSER) or "")
+
         self._tg_enabled = bool(settings.get("tg_enabled", True))
         self._tg_auto = bool(settings.get("tg_auto", False))
-        self._show_browser = True if is_first_run else bool(settings.get("show_browser", not HEADLESS))
+        self._tg_prefix = bool(settings.get("tg_prefix", False))
+        self._tg_prefix_text = str(settings.get("tg_prefix_text", TG_PREFIX_TEXT))
+        self._tg_history_limit = int(settings.get("tg_history_limit", TG_CHAT_HISTORY_LIMIT))
+        self._chat_duration_min = int(settings.get("chat_duration_min", TG_CHAT_DEFAULT_MINUTES))
+        self._chat_session_min = self._chat_duration_min
 
+        self._memory_enabled = bool(settings.get("memory_enabled", True))
+        self._show_browser = True if is_first_run else bool(settings.get("show_browser", not HEADLESS))
+        self._bubble_autohide_ms = int(settings.get("bubble_autohide_ms", BUBBLE_AUTOHIDE_MS))
+        if self._bubble_autohide_ms > 0:
+            self._bubble_hide_timer.setInterval(self._bubble_autohide_ms)
+
+        self.worker.screen_capture_requested.connect(self._on_auto_screen_capture)
         self.worker.status_changed.connect(self._set_bot_text)
         self.worker.reply_ready.connect(self._on_reply)
+        self.worker.tg_chat_requested.connect(self._start_tg_chat_mode)
+        self.worker.tg_chat_stop_requested.connect(lambda: self._stop_tg_chat_mode(show_prompt=False))
+        self.worker.shutdown_requested.connect(self._on_delayed_quit)
+        self.worker.tg_messages_polled.connect(self._on_tg_messages_received)
+        self.worker.speaking_changed.connect(self._on_speaking_changed)
         self.worker.start()
+
+    # --- Плавное скрытие баббла ---
+
+    def _schedule_bubble_hide(self) -> None:
+        if self._bubble_autohide_ms > 0:
+            self._bubble_hide_timer.start(self._bubble_autohide_ms)
+        else:
+            self._bubble_hide_timer.stop()
+
+    def _on_auto_screen_capture(self) -> None:
+        img_path = self._capture_current_screen()
+        self.worker.provide_screen_capture(img_path)
+
+    def _on_speaking_changed(self, speaking: bool) -> None:
+        self._is_speaking = speaking
+        if speaking:
+            self._bubble_hide_timer.stop()
+            self._fade_in_bubble()
+        else:
+            self._schedule_bubble_hide()
+
+    def _fade_in_bubble(self) -> None:
+        self._bubble_fade.stop()
+        self._bubble_fade.setDuration(200)
+        self._bubble_fade.setStartValue(self._bubble_opacity.opacity())
+        self._bubble_fade.setEndValue(1.0)
+        self._bubble_fade.start()
+
+    def _fade_out_bubble(self) -> None:
+        if self._bubble_autohide_ms <= 0:
+            return
+        if self._is_speaking or self.worker.is_busy():
+            self._schedule_bubble_hide()
+            return
+        self._bubble_fade.stop()
+        self._bubble_fade.setDuration(600)
+        self._bubble_fade.setStartValue(self._bubble_opacity.opacity())
+        self._bubble_fade.setEndValue(0.0)
+        self._bubble_fade.start()
 
     def _set_bot_text(self, text: str) -> None:
         self.bot_bubble.setText(text)
         self.bot_bubble.adjustSize()
         self.adjustSize()
+        self._fade_in_bubble()
+        self._schedule_bubble_hide()
+
+    # --- Режим общения в Telegram ---
+
+    def _on_chat_poll_tick(self) -> None:
+        if not self._chat_mode_active or self._exiting:
+            return
+        if not self.worker.is_busy():
+            self.worker.poll_tg_chat()
+
+    def _on_tg_messages_received(self, new_msgs: list[str]) -> None:
+        if not self._chat_mode_active:
+            return
+        self._pending_tg_msgs.extend(new_msgs)
+        self._chat_debounce_timer.start()
+
+    def _on_chat_debounce_fire(self) -> None:
+        if not self._chat_mode_active or not self._pending_tg_msgs or not self._chat_mode_target:
+            return
+        if self._chat_replies_sent >= TG_CHAT_MAX_REPLIES:
+            self._stop_tg_chat_mode(show_prompt=True)
+            self._set_bot_text("Лимит ответов в чате достигнут — продолжим?")
+            return
+
+        batch = list(self._pending_tg_msgs)
+        self._pending_tg_msgs.clear()
+        self._chat_replies_sent += 1
+        self.worker.reply_tg_chat(self._chat_mode_target, batch)
+
+    def _start_tg_chat_mode(self, chat_name: str, minutes: int = 0) -> None:
+        if not self._tg_enabled:
+            self._set_bot_text("Включи доступ к Telegram в настройках, чтобы я могла общаться в чате.")
+            return
+
+        duration = max(2, min(30, minutes)) if minutes > 0 else self._chat_duration_min
+        self._hide_continue_bar()
+        self._chat_mode_target = chat_name
+        self._chat_session_min = duration
+        self._chat_mode_active = True
+        self._chat_replies_sent = 0
+        self._pending_tg_msgs.clear()
+
+        self.worker.open_tg_chat(chat_name)
+        self._chat_poll_timer.start()
+        self._chat_end_timer.start(duration * 60 * 1000)
+        print(f"[TG Chat] Режим общения запущен: «{chat_name}» на {duration} мин.")
+
+    def _stop_tg_chat_mode(self, show_prompt: bool = False) -> None:
+        self._chat_mode_active = False
+        self._chat_poll_timer.stop()
+        self._chat_debounce_timer.stop()
+        self._chat_end_timer.stop()
+        self._pending_tg_msgs.clear()
+        self._pending_tg_msgs.clear()
+        self.worker.stop_tg_chat()
+
+        if show_prompt and self._chat_mode_target:
+            self.continue_btn.setText(
+                f"Продолжить с «{self._chat_mode_target}» (+{self._chat_session_min} мин)?"
+            )
+            self.continue_bar.show()
+            self.adjustSize()
+
+    def _on_chat_mode_expired(self) -> None:
+        self._stop_tg_chat_mode(show_prompt=True)
+        self._set_bot_text(
+            f"Прошло {self._chat_session_min} мин. Продолжить общение в «{self._chat_mode_target}»?"
+        )
+
+    def _on_continue_chat(self) -> None:
+        if self._chat_mode_target:
+            self._start_tg_chat_mode(self._chat_mode_target, self._chat_session_min)
+
+    def _hide_continue_bar(self) -> None:
+        self.continue_bar.hide()
+        self.adjustSize()
+
+    # --- Захват экрана ---
 
     def _capture_current_screen(self) -> Path | None:
-        """Фоткает именно тот монитор, на котором сейчас находится окно оверлея."""
         out_path = Path(tempfile.gettempdir()) / "tyan_screen.jpg"
         raw_png = Path(tempfile.gettempdir()) / "tyan_screen_full.png"
 
@@ -457,7 +901,6 @@ class WaifuOverlay(QWidget):
 
         try:
             pix = QPixmap()
-
             if not is_wayland:
                 pix = screen.grabWindow(0)
 
@@ -497,6 +940,8 @@ class WaifuOverlay(QWidget):
 
         return None
 
+    # --- UI и обработчики настроек ---
+
     def set_emotion(self, emotion: str) -> None:
         pix = (
             self._sprites.get(emotion)
@@ -535,56 +980,103 @@ class WaifuOverlay(QWidget):
         self._voice_muted = not self._voice_muted
         self.worker.set_muted(self._voice_muted)
 
+    def _select_preset(self, preset_key: str) -> None:
+        self._current_preset = preset_key
+        self.worker.set_voice_preset(preset_key)
+
+    def _select_voice_volume(self, vol: int) -> None:
+        self._voice_volume = vol
+        self.worker.set_voice_volume(vol)
+
+    def _select_rvc_pitch(self, pitch: int) -> None:
+        self._rvc_pitch = pitch
+        self.worker.set_rvc_pitch(pitch)
+
+    def _toggle_emotion_fx(self, checked: bool) -> None:
+        self._emotion_fx = checked
+        self.worker.set_emotion_fx(checked)
+
+    def _select_music_volume(self, vol: int) -> None:
+        self._music_volume = vol
+        self.worker.set_music_volume(vol)
+
+    def _select_yt_player(self, player: str) -> None:
+        self._yt_player = player
+        self.worker.set_yt_player(player)
+
+    def _toggle_yt_audio_only(self, checked: bool) -> None:
+        self._yt_audio_only = checked
+        self.worker.set_yt_audio_only(checked)
+
+    def _select_yt_window_size(self, size: str) -> None:
+        self._yt_window_size = size
+        self.worker.set_yt_window_size(size)
+
+    def _select_yt_cookies_browser(self, browser: str) -> None:
+        self._yt_cookies_browser = browser
+        self.worker.set_yt_cookies_browser(browser)
+
     def _toggle_tg_enabled(self, checked: bool) -> None:
         self._tg_enabled = checked
         self.worker.set_tg_enabled(checked)
+        if not checked and self._chat_mode_active:
+            self._stop_tg_chat_mode(show_prompt=False)
 
     def _toggle_tg_auto(self, checked: bool) -> None:
         self._tg_auto = checked
         self.worker.set_tg_auto(checked)
 
+    def _toggle_tg_prefix(self, checked: bool) -> None:
+        self._tg_prefix = checked
+        self.worker.set_tg_prefix(checked)
+
+    def _select_tg_prefix_text(self, text: str) -> None:
+        self._tg_prefix_text = text
+        self.worker.set_tg_prefix_text(text)
+
+    def _edit_custom_tg_prefix(self) -> None:
+        text, ok = QInputDialog.getText(
+            self,
+            "Подпись Ауры в Telegram",
+            "Введи шапку, с которой Аура будет подписывать сообщения:",
+            text=self._tg_prefix_text,
+        )
+        if ok and text.strip():
+            self._select_tg_prefix_text(text.strip())
+
+    def _set_chat_duration(self, minutes: int) -> None:
+        self._chat_duration_min = minutes
+        update_settings(chat_duration_min=minutes)
+
+    def _set_tg_history_limit(self, limit: int) -> None:
+        self._tg_history_limit = limit
+        self.worker.set_tg_history_limit(limit)
+
+    def _toggle_memory_enabled(self, checked: bool) -> None:
+        self._memory_enabled = checked
+        self.worker.set_memory_enabled(checked)
+
+    def _open_memory_file(self) -> None:
+        ensure_memory_file()
+        subprocess.Popen(["xdg-open", str(MEMORY_FILE)])
+
+    def _select_bubble_autohide(self, ms: int) -> None:
+        self._bubble_autohide_ms = ms
+        update_settings(bubble_autohide_ms=ms)
+        if ms <= 0:
+            self._bubble_hide_timer.stop()
+            self._fade_in_bubble()
+        else:
+            self._bubble_hide_timer.setInterval(ms)
+            self._bubble_hide_timer.start()
+
     def _toggle_show_browser(self, checked: bool) -> None:
         self._show_browser = checked
         self.worker.set_show_browser(checked)
 
-    def _toggle_live_mode(self, checked: bool) -> None:
-        self._live_active = checked
-        if checked:
-            self._live_checks_done = 0
-            self._live_timer.start()
-            print(f"[Live] Включён режим «Живая»: {LIVE_MAX_CHECKS} проверок каждые {LIVE_INTERVAL_MS // 1000} сек.")
-            self._set_bot_text("Окей, побуду «живой» пару минут — буду посматривать на экран!")
-        else:
-            self._live_timer.stop()
-            print("[Live] Режим «Живая» выключен вручную.")
-
-    def _on_live_tick(self) -> None:
-        if not self._live_active or self._exiting:
-            self._live_timer.stop()
-            return
-
-        # Не мешаем, если тян сейчас занята другим ответом или пользователь двигает окно
-        if self.worker.is_busy() or self._drag_pos is not None:
-            print("[Live] Пропуск тика (занята или окно перетаскивается).")
-            return
-
-        self._live_checks_done += 1
-        print(f"[Live] Проверка экрана {self._live_checks_done}/{LIVE_MAX_CHECKS}...")
-
-        img_path = self._capture_current_screen()
-        if img_path:
-            self.worker.live_check(str(img_path))
-
-        if self._live_checks_done >= LIVE_MAX_CHECKS:
-            self._live_active = False
-            self._live_timer.stop()
-            print(f"[Live] Все {LIVE_MAX_CHECKS} проверок выполнены — режим автоматически выключен.")
-
-    def _select_preset(self, preset_key: str) -> None:
-        self._current_preset = preset_key
-        self.worker.set_voice_preset(preset_key)
-
     def _on_reset_memory(self) -> None:
+        self._stop_tg_chat_mode(show_prompt=False)
+        self._hide_continue_bar()
         self.user_bubble.clear()
         self.user_bubble.hide()
         self.set_emotion("neutral")
@@ -600,6 +1092,7 @@ class WaifuOverlay(QWidget):
         self.user_bubble.show()
         self.user_bubble.adjustSize()
         self.adjustSize()
+        self._fade_in_bubble()
         self.worker.ask(text)
 
     def _on_send_screen(self) -> None:
@@ -618,6 +1111,7 @@ class WaifuOverlay(QWidget):
         self.user_bubble.show()
         self.user_bubble.adjustSize()
         self.adjustSize()
+        self._fade_in_bubble()
         self.worker.ask_with_screen(prompt, str(img_path))
 
     def _on_reply(self, emotion: str, text: str) -> None:
@@ -626,12 +1120,15 @@ class WaifuOverlay(QWidget):
         if emotion == "love":
             self.show_heart()
 
+    def _on_delayed_quit(self) -> None:
+        QTimer.singleShot(2500, self._on_quit)
+
     def _on_quit(self) -> None:
         if self._exiting:
             return
         self._exiting = True
-        self._live_active = False
-        self._live_timer.stop()
+        self._save_position()
+        self._stop_tg_chat_mode(show_prompt=False)
         self.hide()
         self.worker.stop()
         self.worker.wait(2500)
@@ -649,113 +1146,229 @@ class WaifuOverlay(QWidget):
             event.accept()
 
     def mouseReleaseEvent(self, event) -> None:
-        self._drag_pos = None
+        if self._drag_pos is not None:
+            self._drag_pos = None
+            self._save_position()
+
+    # --- Контекстное меню ---
+
+    def _add_radio_submenu(self, parent: QMenu, title: str, options: list[tuple[object, str]], current, callback) -> QMenu:
+        sub = QMenu(title, parent)
+        sub.setStyleSheet(_MENU_STYLE)
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        for val, label in options:
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setChecked(val == current)
+            act.triggered.connect(lambda checked, v=val: callback(v))
+            group.addAction(act)
+            sub.addAction(act)
+        parent.addMenu(sub)
+        return sub
 
     def contextMenuEvent(self, event) -> None:
-        menu_style = """
-            QMenu {
-                background-color: rgba(38, 38, 42, 242);
-                color: #FFFFFF;
-                border: 1px solid rgba(255, 255, 255, 35);
-                border-radius: 10px;
-                padding: 4px;
-            }
-            QMenu::item {
-                padding: 6px 18px;
-                border-radius: 6px;
-            }
-            QMenu::item:selected {
-                background-color: rgba(255, 255, 255, 40);
-            }
-            QMenu::separator {
-                height: 1px;
-                background: rgba(255, 255, 255, 25);
-                margin: 4px 10px;
-            }
-        """
-
         menu = QMenu(self)
-        menu.setStyleSheet(menu_style)
+        menu.setStyleSheet(_MENU_STYLE)
 
         heart_action = QAction("Показать сердечко", self)
         heart_action.triggered.connect(self.show_heart)
         menu.addAction(heart_action)
 
+        if self._chat_mode_active:
+            stop_chat_action = QAction(f"Остановить общение («{self._chat_mode_target}»)", self)
+            stop_chat_action.triggered.connect(lambda: self._stop_tg_chat_mode(show_prompt=False))
+            menu.addAction(stop_chat_action)
+
         settings_menu = QMenu("Настройки", self)
-        settings_menu.setStyleSheet(menu_style)
+        settings_menu.setStyleSheet(_MENU_STYLE)
 
-        voice_label = "Включить голос" if self._voice_muted else "Выключить голос"
-        voice_action = QAction(voice_label, self)
-        voice_action.triggered.connect(self._toggle_voice)
-        settings_menu.addAction(voice_action)
+        # 1. ГОЛОС
+        voice_menu = QMenu("Голос (TTS / RVC)", settings_menu)
+        voice_menu.setStyleSheet(_MENU_STYLE)
 
-        preset_menu = QMenu("Голос (пресет)", self)
-        preset_menu.setStyleSheet(menu_style)
-        preset_group = QActionGroup(self)
-        preset_group.setExclusive(True)
+        mute_act = QAction("Включить голос" if self._voice_muted else "Выключить голос", self)
+        mute_act.triggered.connect(self._toggle_voice)
+        voice_menu.addAction(mute_act)
 
-        for key, label in self.worker.get_voice_presets():
-            act = QAction(label, self)
-            act.setCheckable(True)
-            act.setChecked(key == self._current_preset)
-            act.triggered.connect(lambda checked, k=key: self._select_preset(k))
-            preset_group.addAction(act)
-            preset_menu.addAction(act)
+        self._add_radio_submenu(
+            voice_menu,
+            "Пресет голоса",
+            self.worker.get_voice_presets(),
+            self._current_preset,
+            self._select_preset,
+        )
+        self._add_radio_submenu(
+            voice_menu,
+            f"Громкость голоса ({self._voice_volume}%)",
+            [(v, f"{v}%") for v in (20, 40, 60, 80, 100)],
+            self._voice_volume,
+            self._select_voice_volume,
+        )
+        self._add_radio_submenu(
+            voice_menu,
+            f"Тон RVC ({self._rvc_pitch:+d})",
+            [(p, f"{p:+d}") for p in (-4, -2, 0, 2, 4, 6, 8)],
+            self._rvc_pitch,
+            self._select_rvc_pitch,
+        )
 
-        settings_menu.addMenu(preset_menu)
+        fx_act = QAction("Аудио-эффекты эмоций", self)
+        fx_act.setCheckable(True)
+        fx_act.setChecked(self._emotion_fx)
+        fx_act.triggered.connect(self._toggle_emotion_fx)
+        voice_menu.addAction(fx_act)
+        settings_menu.addMenu(voice_menu)
+
+        # 2. МУЗЫКА И YOUTUBE
+        media_menu = QMenu("Музыка и YouTube", settings_menu)
+        media_menu.setStyleSheet(_MENU_STYLE)
+
+        self._add_radio_submenu(
+            media_menu,
+            f"Громкость ({self._music_volume}%)",
+            [(v, f"{v}%") for v in (10, 20, 30, 40, 60, 80, 100)],
+            self._music_volume,
+            self._select_music_volume,
+        )
+        self._add_radio_submenu(
+            media_menu,
+            f"YouTube плеер ({self._yt_player})",
+            [("ffplay", "ffplay (пайп, по умолчанию)"), ("mpv", "mpv (лёгкое окно)")],
+            self._yt_player,
+            self._select_yt_player,
+        )
+
+        audio_only_act = QAction("YouTube: только звук (без окна видео)", self)
+        audio_only_act.setCheckable(True)
+        audio_only_act.setChecked(self._yt_audio_only)
+        audio_only_act.triggered.connect(self._toggle_yt_audio_only)
+        media_menu.addAction(audio_only_act)
+
+        self._add_radio_submenu(
+            media_menu,
+            f"Размер окна ({self._yt_window_size})",
+            [(s, s) for s in ("480x270", "640x360", "854x480", "1280x720")],
+            self._yt_window_size,
+            self._select_yt_window_size,
+        )
+        self._add_radio_submenu(
+            media_menu,
+            f"Куки браузера ({self._yt_cookies_browser or 'выкл'})",
+            [
+                ("firefox", "Firefox"),
+                ("chrome", "Chrome"),
+                ("chromium", "Chromium"),
+                ("opera", "Opera"),
+                ("brave", "Brave"),
+                ("", "Выключено"),
+            ],
+            self._yt_cookies_browser,
+            self._select_yt_cookies_browser,
+        )
+        settings_menu.addMenu(media_menu)
+
+        # 3. TELEGRAM
+        tg_menu = QMenu("Telegram", settings_menu)
+        tg_menu.setStyleSheet(_MENU_STYLE)
+
+        tg_toggle_act = QAction("Разрешить доступ к Telegram", self)
+        tg_toggle_act.setCheckable(True)
+        tg_toggle_act.setChecked(self._tg_enabled)
+        tg_toggle_act.triggered.connect(self._toggle_tg_enabled)
+        tg_menu.addAction(tg_toggle_act)
+
+        tg_auto_act = QAction("Автономно писать без спроса", self)
+        tg_auto_act.setCheckable(True)
+        tg_auto_act.setChecked(self._tg_auto)
+        tg_auto_act.setEnabled(self._tg_enabled)
+        tg_auto_act.triggered.connect(self._toggle_tg_auto)
+        tg_menu.addAction(tg_auto_act)
+
+        tg_prefix_act = QAction("Подписывать сообщения в ТГ", self)
+        tg_prefix_act.setCheckable(True)
+        tg_prefix_act.setChecked(self._tg_prefix)
+        tg_prefix_act.setEnabled(self._tg_enabled)
+        tg_prefix_act.triggered.connect(self._toggle_tg_prefix)
+        tg_menu.addAction(tg_prefix_act)
+
+        prefix_style_menu = self._add_radio_submenu(
+            tg_menu,
+            f"Стиль подписи ({self._tg_prefix_text})",
+            [(s, s) for s in TG_PREFIX_STYLES],
+            self._tg_prefix_text,
+            self._select_tg_prefix_text,
+        )
+        prefix_style_menu.setEnabled(self._tg_enabled)
+        prefix_style_menu.addSeparator()
+        custom_prefix_act = QAction("Свой вариант…", self)
+        custom_prefix_act.triggered.connect(self._edit_custom_tg_prefix)
+        prefix_style_menu.addAction(custom_prefix_act)
+
+        dur_menu = self._add_radio_submenu(
+            tg_menu,
+            f"Время режима общения ({self._chat_duration_min} мин)",
+            [(m, f"{m} минут") for m in (2, 5, 10, 15, 30)],
+            self._chat_duration_min,
+            self._set_chat_duration,
+        )
+        dur_menu.setEnabled(self._tg_enabled)
+
+        hist_menu = self._add_radio_submenu(
+            tg_menu,
+            f"История чата ({self._tg_history_limit} сообщ.)",
+            [(n, f"{n} сообщений") for n in (5, 10, 15, 20, 30)],
+            self._tg_history_limit,
+            self._set_tg_history_limit,
+        )
+        hist_menu.setEnabled(self._tg_enabled)
+
+        tg_menu.addSeparator()
+        tg_open_act = QAction("Открыть Telegram Web", self)
+        tg_open_act.triggered.connect(self.worker.open_telegram)
+        tg_menu.addAction(tg_open_act)
+        settings_menu.addMenu(tg_menu)
+
+        # 4. ПАМЯТЬ И ИНТЕРФЕЙС
         settings_menu.addSeparator()
 
-        # Настройки Telegram
-        tg_toggle_action = QAction("Разрешить писать в Telegram", self)
-        tg_toggle_action.setCheckable(True)
-        tg_toggle_action.setChecked(self._tg_enabled)
-        tg_toggle_action.triggered.connect(self._toggle_tg_enabled)
-        settings_menu.addAction(tg_toggle_action)
+        mem_act = QAction("Долгосрочная память (memory.json)", self)
+        mem_act.setCheckable(True)
+        mem_act.setChecked(self._memory_enabled)
+        mem_act.triggered.connect(self._toggle_memory_enabled)
+        settings_menu.addAction(mem_act)
 
-        tg_auto_action = QAction("Автономно писать в Telegram (без спроса)", self)
-        tg_auto_action.setCheckable(True)
-        tg_auto_action.setChecked(self._tg_auto)
-        tg_auto_action.setEnabled(self._tg_enabled)
-        tg_auto_action.triggered.connect(self._toggle_tg_auto)
-        settings_menu.addAction(tg_auto_action)
+        open_mem_act = QAction("Открыть memory.json", self)
+        open_mem_act.triggered.connect(self._open_memory_file)
+        settings_menu.addAction(open_mem_act)
 
-        tg_open_action = QAction("Открыть Telegram Web", self)
-        tg_open_action.triggered.connect(self.worker.open_telegram)
-        settings_menu.addAction(tg_open_action)
+        autohide_label = f"{self._bubble_autohide_ms // 1000} сек" if self._bubble_autohide_ms > 0 else "выкл"
+        self._add_radio_submenu(
+            settings_menu,
+            f"Автоскрытие баббла ({autohide_label})",
+            [(0, "Не скрывать"), (10_000, "10 секунд"), (20_000, "20 секунд"), (40_000, "40 секунд"), (60_000, "60 секунд")],
+            self._bubble_autohide_ms,
+            self._select_bubble_autohide,
+        )
 
-        settings_menu.addSeparator()
-
-        # Экспериментальный режим «Живая»
-        if self._live_active:
-            rem = max(0, LIVE_MAX_CHECKS - self._live_checks_done)
-            live_label = f"Режим «Живая» (эксп., осталось {rem}/{LIVE_MAX_CHECKS})"
-        else:
-            live_label = "Режим «Живая» (эксп., 2 мин)"
-        live_action = QAction(live_label, self)
-        live_action.setCheckable(True)
-        live_action.setChecked(self._live_active)
-        live_action.triggered.connect(self._toggle_live_mode)
-        settings_menu.addAction(live_action)
-
-        # Видимость Chromium
-        browser_toggle_action = QAction("Показывать браузер (Chromium)", self)
-        browser_toggle_action.setCheckable(True)
-        browser_toggle_action.setChecked(self._show_browser)
-        browser_toggle_action.triggered.connect(self._toggle_show_browser)
-        settings_menu.addAction(browser_toggle_action)
+        browser_act = QAction("Показывать браузер (Chromium)", self)
+        browser_act.setCheckable(True)
+        browser_act.setChecked(self._show_browser)
+        browser_act.triggered.connect(self._toggle_show_browser)
+        settings_menu.addAction(browser_act)
 
         settings_menu.addSeparator()
 
-        reset_action = QAction("Стереть память (новый чат)", self)
-        reset_action.triggered.connect(self._on_reset_memory)
-        settings_menu.addAction(reset_action)
+        reset_act = QAction("Стереть память (новый чат)", self)
+        reset_act.triggered.connect(self._on_reset_memory)
+        settings_menu.addAction(reset_act)
 
         menu.addMenu(settings_menu)
         menu.addSeparator()
 
-        quit_action = QAction("Выход", self)
-        quit_action.triggered.connect(self._on_quit)
-        menu.addAction(quit_action)
+        quit_act = QAction("Выход", self)
+        quit_act.triggered.connect(self._on_quit)
+        menu.addAction(quit_act)
 
         menu.exec(event.globalPos())
 
