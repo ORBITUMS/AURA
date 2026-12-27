@@ -1,3 +1,4 @@
+# Базовые зависимости AURA 5.0
 PyQt6
 patchright
 pygame
@@ -7,3 +8,10 @@ num2words
 yt-dlp
 infer_rvc_python
 transformers<5
+
+# Дополнительные модули (мониторинг ресурсов, управление мышью, голосовой ввод)
+psutil
+pyautogui
+pyperclip
+SpeechRecognition
+# PyAudio  # Раскомментируйте для микрофона (на Linux предварительно: sudo apt install portaudio19-dev)

@@ -2,16 +2,9 @@ from datetime import datetime
 from pathlib import Path
 import random
 import re
-import time
-from typing import Callable
 import sys
-
-_VISION_TRIGGERS = (
-    "видишь", "видеть", "экран", "монитор", "скрин", "посмотри", "глянь",
-    "оцени", "что открыто", "что на экране", "что я делаю", "покажи", "зацени",
-)
-_TG_TRIGGERS = ("телеграм", "тг", "напиши ", "прочитай ", "чат", "сообщени", "перешли")
-_MEDIA_TRIGGERS = ("музык", "трек", "песн", "ютуб", "youtube", "видео", "пауз", "выключи звук", "vscode", "вскод")
+import time
+from typing import Any, Callable
 
 try:
     from patchright.sync_api import sync_playwright
@@ -26,25 +19,43 @@ from config import (
     DEEPSEEK_URL,
     HEADLESS,
     MEMORY_REMIND_EVERY,
-    PERSONA_PROMPT,
-    RESUME_PROMPT,
     TG_CHAT_HISTORY_LIMIT,
+    TG_INLINE_MAX_MSGS,
+    TG_INLINE_MIN_MSGS,
     TG_PREFIX_TEXT,
     VALID_EMOTIONS,
 )
-
 from core.memory import (
     add_fact,
+    archive_and_reset_memory,
     delete_facts,
     edit_fact,
-    format_memory_block,
     format_memory_reminder,
     mark_memory_synced,
     was_modified_externally,
 )
-from core.settings import load_settings, update_settings
+from core.module_manager import get_assistant_name, is_module_enabled, is_tool_available
+from core.prompts import (
+    build_context_hints,
+    build_notes_ping_prompt,
+    build_persona_prompt,
+    build_resume_prompt,
+    build_tg_chat_prompt,
+    build_watch_screen_prompt,
+)
+from core.settings import apply_agent_setting, load_settings, update_settings
 from core.system_control import SystemController
 from core.telegram_web import TelegramWebClient
+from modules.screen_control import ScreenController
+from modules.second_brain import SecondBrainManager
+from modules.timers_notes import (
+    add_note,
+    add_timer,
+    complete_note,
+    delete_note,
+    format_notes_block,
+    has_active_notes,
+)
 
 STEALTH_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -56,6 +67,8 @@ STEALTH_USER_AGENT = (
 
 _RE_EMOTION = re.compile(r"^\s*\[([A-Za-z]+)\]\s*(.*)", flags=re.DOTALL)
 _RE_TG_SEND = re.compile(r"\[TG_SEND:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_TG_SAY = re.compile(r"\[TG_SAY:\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_TG_INLINE = re.compile(r"\[TG_INLINE:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
 _RE_TG_CHAT_START = re.compile(
     r"\[TG_CHAT_START:\s*([^|\]]+?)(?:\s*\|\s*(\d+)[^\]]*)?\s*\]",
     flags=re.DOTALL | re.IGNORECASE,
@@ -69,8 +82,17 @@ _RE_TG_MORE = re.compile(r"\[TG_MORE:\s*(\d+)\s*\]", flags=re.IGNORECASE)
 _RE_MEM_ADD = re.compile(r"\[MEM_ADD:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
 _RE_MEM_EDIT = re.compile(r"\[MEM_EDIT:\s*#?(\d+)\s*\|\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
 _RE_MEM_DEL = re.compile(r"\[MEM_DEL:\s*#?(\d+)\s*\]", flags=re.IGNORECASE)
+_RE_SET_OPT = re.compile(r"\[SET_OPT:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
+_RE_TIMER_SET = re.compile(r"\[TIMER_SET:\s*([^|\]]+?)(?:\s*\|\s*([^\]]+?))?\s*\]", flags=re.IGNORECASE)
+_RE_NOTE_ADD = re.compile(r"\[NOTE_ADD:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
+_RE_NOTE_DONE = re.compile(r"\[NOTE_DONE:\s*#?(\d+)\s*\]", flags=re.IGNORECASE)
+_RE_NOTE_DEL = re.compile(r"\[NOTE_DEL:\s*#?(\d+)\s*\]", flags=re.IGNORECASE)
+_RE_NOTE_LIST = re.compile(r"\[NOTE_LIST(?::[^\]]*)?\]", flags=re.IGNORECASE)
 _RE_SYS_CMD = re.compile(r"\[SYS_CMD:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
-_RE_CLEAN_TAGS = re.compile(r"\[(?:TG_[A-Z_]+|SYS_CMD|MEM_(?:ADD|EDIT|DEL))(?::[^\]]*)?\]", flags=re.IGNORECASE)
+_RE_CLEAN_TAGS = re.compile(
+    r"\[(?:TG_[A-Z_]+|SYS_CMD|MEM_(?:ADD|EDIT|DEL)|SET_OPT|TIMER_SET|NOTE_(?:ADD|DONE|DEL|LIST))(?::[^\]]*)?\]",
+    flags=re.IGNORECASE,
+)
 _RE_SKIP = re.compile(r"^\s*\[?SKIP\]?\s*$", flags=re.IGNORECASE)
 _RE_QUOTED = re.compile(r"[«\"]([^»\"]+)[»\"]")
 
@@ -131,6 +153,18 @@ def extract_tg_command(text: str) -> tuple[str, tuple[str, str] | None]:
     return clean, (chat_name, msg_text)
 
 
+def extract_tg_say(text: str) -> tuple[str, list[str]]:
+    says = [m.strip() for m in _RE_TG_SAY.findall(text) if m.strip()]
+    clean = _RE_TG_SAY.sub("", text).strip()
+    return clean, says
+
+
+def extract_tg_inline(text: str) -> tuple[str, list[str]]:
+    inlines = [m.strip() for m in _RE_TG_INLINE.findall(text) if m.strip()]
+    clean = _RE_TG_INLINE.sub("", text).strip()
+    return clean, inlines
+
+
 def extract_tg_chat_start(text: str) -> tuple[str, tuple[str, int | None] | None]:
     match = _RE_TG_CHAT_START.search(text)
     if not match:
@@ -161,6 +195,29 @@ def extract_memory_ops(text: str) -> tuple[str, list[str], list[tuple[int, str]]
     clean = _RE_MEM_DEL.sub("", clean)
     clean = _RE_MEM_ADD.sub("", clean).strip()
     return clean, adds, edits, dels
+
+
+def extract_set_opts(text: str) -> tuple[str, list[tuple[str, str]]]:
+    opts = [(k.strip(), v.strip()) for k, v in _RE_SET_OPT.findall(text)]
+    clean = _RE_SET_OPT.sub("", text).strip()
+    return clean, opts
+
+
+def extract_timers_notes_ops(
+    text: str,
+) -> tuple[str, list[tuple[str, str]], list[str], list[int], list[int], bool]:
+    timers = [(dur.strip(), (lbl or "").strip()) for dur, lbl in _RE_TIMER_SET.findall(text)]
+    note_adds = [n.strip() for n in _RE_NOTE_ADD.findall(text) if n.strip()]
+    note_dones = [int(i) for i in _RE_NOTE_DONE.findall(text)]
+    note_dels = [int(i) for i in _RE_NOTE_DEL.findall(text)]
+    wants_note_list = bool(_RE_NOTE_LIST.search(text))
+
+    clean = _RE_TIMER_SET.sub("", text)
+    clean = _RE_NOTE_ADD.sub("", clean)
+    clean = _RE_NOTE_DONE.sub("", clean)
+    clean = _RE_NOTE_DEL.sub("", clean)
+    clean = _RE_NOTE_LIST.sub("", clean).strip()
+    return clean, timers, note_adds, note_dones, note_dels, wants_note_list
 
 
 def extract_sys_commands(text: str) -> tuple[str, list[str]]:
@@ -198,22 +255,27 @@ class DeepSeekClient:
     def __init__(self, screen_capturer: Callable[[], Path | None] | None = None):
         self._screen_capturer = screen_capturer
         self._interim_cb: Callable[[str, str], None] | None = None
+        self._setting_changed_cb: Callable[[str, Any], None] | None = None
         self.pending_chat_start: tuple[str, int | None] | None = None
         self.pending_stop_tg = False
         self.pending_shutdown = False
+
         self._pw = None
         self._context = None
         self._page = None
         self._tg: TelegramWebClient | None = None
         self._sys = SystemController()
+        self._screen_ctrl = ScreenController()
+        self._second_brain = SecondBrainManager()
         self._initialized = False
         self._aborted = False
         self._cancel_current = False
 
-        # Счётчики для экономной отправки напоминаний о памяти и правилах
+        # Счётчики напоминаний и inline-ботов в Telegram
         self._msg_counter = 0
         self._tg_rules_chat: str | None = None
         self._tg_msg_counter = 0
+        self._tg_inline_countdown = random.randint(TG_INLINE_MIN_MSGS, TG_INLINE_MAX_MSGS)
 
         settings = load_settings()
         self.is_first_run = not CHAT_URL_FILE.exists() and "show_browser" not in settings
@@ -223,24 +285,30 @@ class DeepSeekClient:
         self.tg_prefix_text = str(settings.get("tg_prefix_text", TG_PREFIX_TEXT))
         self.tg_history_limit = int(settings.get("tg_history_limit", TG_CHAT_HISTORY_LIMIT))
         self.memory_enabled = bool(settings.get("memory_enabled", True))
+        self.remind_every = max(2, min(10, int(settings.get("remind_every", MEMORY_REMIND_EVERY))))
         show_browser = True if self.is_first_run else bool(settings.get("show_browser", not HEADLESS))
         self._headless = not show_browser
 
     def set_interim_callback(self, cb: Callable[[str, str], None] | None) -> None:
         self._interim_cb = cb
 
+    def set_setting_changed_callback(self, cb: Callable[[str, Any], None] | None) -> None:
+        self._setting_changed_cb = cb
+
+    def set_screen_geometry(self, x: int, y: int, width: int, height: int) -> None:
+        self._screen_ctrl.set_monitor_geometry(x, y, width, height)
+
     def abort(self) -> None:
         self._aborted = True
         self._cancel_current = True
 
     def cancel_current(self) -> None:
-        """Мгновенно прерывает текущее ожидание (без закрытия потока)."""
         self._cancel_current = True
 
     def clear_cancel(self) -> None:
         self._cancel_current = False
 
-    # --- Настройки (управляются из UI) ---
+    # --- Настройки (управляются из UI или через [SET_OPT]) ---
 
     def set_tg_enabled(self, enabled: bool) -> None:
         self.tg_enabled = bool(enabled)
@@ -268,32 +336,50 @@ class DeepSeekClient:
         self.memory_enabled = bool(enabled)
         update_settings(memory_enabled=self.memory_enabled)
 
+    def set_remind_every(self, every: int) -> None:
+        self.remind_every = max(2, min(10, int(every)))
+        update_settings(remind_every=self.remind_every)
+
     def set_yt_player(self, player: str) -> None:
         self._sys.set_yt_player(player)
 
     def set_music_volume(self, volume: int) -> None:
-        if hasattr(self._sys, "set_volume"):
-            self._sys.set_volume(volume)
-        else:
-            update_settings(music_volume=max(0, min(100, int(volume))))
+        self._sys.set_volume(volume)
 
     def set_yt_audio_only(self, audio_only: bool) -> None:
-        if hasattr(self._sys, "set_yt_audio_only"):
-            self._sys.set_yt_audio_only(audio_only)
-        else:
-            update_settings(yt_audio_only=bool(audio_only))
+        self._sys.set_yt_audio_only(audio_only)
 
     def set_yt_window_size(self, size: str) -> None:
-        if hasattr(self._sys, "set_yt_window_size"):
-            self._sys.set_yt_window_size(size)
-        else:
-            update_settings(yt_window_size=size)
+        self._sys.set_yt_window_size(size)
 
     def set_yt_cookies_browser(self, browser: str) -> None:
-        if hasattr(self._sys, "set_yt_cookies_browser"):
-            self._sys.set_yt_cookies_browser(browser)
-        else:
-            update_settings(yt_cookies_browser=browser)
+        self._sys.set_yt_cookies_browser(browser)
+
+    def _sync_local_setting(self, key: str, value: Any) -> None:
+        if key == "tg_enabled":
+            self.tg_enabled = bool(value)
+        elif key == "tg_auto":
+            self.tg_auto = bool(value)
+        elif key == "tg_prefix":
+            self.tg_prefix = bool(value)
+        elif key == "tg_prefix_text":
+            self.tg_prefix_text = str(value)
+        elif key == "tg_history_limit":
+            self.tg_history_limit = int(value)
+        elif key == "memory_enabled":
+            self.memory_enabled = bool(value)
+        elif key == "remind_every":
+            self.remind_every = max(2, min(10, int(value)))
+        elif key == "music_volume":
+            self._sys.set_volume(int(value))
+        elif key == "yt_player":
+            self._sys.set_yt_player(str(value))
+        elif key == "yt_audio_only":
+            self._sys.set_yt_audio_only(bool(value))
+        elif key == "yt_window_size":
+            self._sys.set_yt_window_size(str(value))
+        elif key == "yt_cookies_browser":
+            self._sys.set_yt_cookies_browser(str(value))
 
     # --- Telegram прокси ---
 
@@ -308,6 +394,7 @@ class DeepSeekClient:
         if ok:
             self._tg_rules_chat = None
             self._tg_msg_counter = 0
+            self._tg_inline_countdown = random.randint(TG_INLINE_MIN_MSGS, TG_INLINE_MAX_MSGS)
         return ok, msg, history, last_is_in
 
     def stop_tg_chat_mode(self) -> None:
@@ -326,7 +413,8 @@ class DeepSeekClient:
         if not self.tg_prefix or not clean:
             return clean
         prefix = self.tg_prefix_text.strip()
-        if not prefix or clean.startswith(prefix) or clean.lower().startswith("аура:"):
+        name_low = get_assistant_name().lower()
+        if not prefix or clean.startswith(prefix) or clean.lower().startswith(("аура:", f"{name_low}:")):
             return clean
         return f"{prefix}\n{clean}"
 
@@ -335,17 +423,15 @@ class DeepSeekClient:
     def _build_persona_prompt(self) -> str:
         if self.memory_enabled:
             mark_memory_synced()
-            return PERSONA_PROMPT + format_memory_block()
-        return PERSONA_PROMPT
+        return build_persona_prompt(include_memory=self.memory_enabled)
 
-    def _should_remind_memory(self, text: str) -> bool:
-        if not self.memory_enabled:
-            return False
+    def _should_remind_now(self, text: str) -> bool:
         if was_modified_externally():
             return True
-        if "//" in text or ".." in text:
+        low = text.lower()
+        if "//" in text or ".." in text or "команд" in low or "инструкц" in low:
             return True
-        every = max(1, int(MEMORY_REMIND_EVERY))
+        every = max(2, min(10, int(self.remind_every)))
         return self._msg_counter > 0 and (self._msg_counter % every == 0)
 
     def _load_saved_url(self) -> str | None:
@@ -360,10 +446,10 @@ class DeepSeekClient:
             CHAT_URL_FILE.parent.mkdir(parents=True, exist_ok=True)
             CHAT_URL_FILE.write_text(self._page.url, encoding="utf-8")
 
-    def _get_response_state(self) -> tuple[int, str]:
-        """Быстро возвращает (кол-во ответов, текст последнего ответа) без чтения всей истории."""
+    @staticmethod
+    def _get_page_response_state(page) -> tuple[int, str]:
         for selector in (".ds-markdown", "[class*='markdown']"):
-            loc = self._page.locator(selector)
+            loc = page.locator(selector)
             count = loc.count()
             if count > 0:
                 try:
@@ -373,16 +459,22 @@ class DeepSeekClient:
                 return count, last_text
         return 0, ""
 
-    def _wait_textarea(self, timeout_sec: float = 120.0) -> bool:
+    def _get_response_state(self) -> tuple[int, str]:
+        return self._get_page_response_state(self._page)
+
+    def _wait_textarea_on(self, page, timeout_sec: float = 120.0) -> bool:
         deadline = time.time() + timeout_sec
         while time.time() < deadline and not self._aborted and not self._cancel_current:
             try:
-                if self._page.locator("textarea").first.is_visible():
+                if page.locator("textarea").first.is_visible():
                     return True
             except Exception:
                 pass
             time.sleep(0.5)
         return False
+
+    def _wait_textarea(self, timeout_sec: float = 120.0) -> bool:
+        return self._wait_textarea_on(self._page, timeout_sec=timeout_sec)
 
     def _wait_for_history(self, timeout: float = 5.0) -> bool:
         deadline = time.time() + timeout
@@ -454,7 +546,7 @@ class DeepSeekClient:
             time.sleep(1.0)
 
         if not self._aborted and not self._cancel_current:
-            self._disable_thinking_and_search()
+            self._disable_thinking_and_search(self._page)
         return resuming
 
     def set_headless(self, headless: bool) -> None:
@@ -476,7 +568,7 @@ class DeepSeekClient:
     def start(self) -> tuple[str, str]:
         self._launch_browser()
 
-        if self.is_first_run and self._tg:
+        if self.is_first_run and self._tg and is_module_enabled("telegram"):
             self._tg.open_for_login()
             self._page.bring_to_front()
 
@@ -490,37 +582,16 @@ class DeepSeekClient:
         self._tg_msg_counter = 0
         self._tg_rules_chat = None
 
-        prompt = RESUME_PROMPT if resuming else self._build_persona_prompt()
+        prompt = build_resume_prompt() if resuming else self._build_persona_prompt()
         emotion, reply = self.send_message(prompt, include_time=True, include_memory=resuming)
         self._save_chat_url()
         return emotion, reply
 
-    def _build_context_hints(self, text: str, include_full_card: bool) -> str:
-        low = text.lower()
-        hints: list[str] = []
+    def reset_memory(self, archive_facts: bool = True) -> tuple[str, str]:
+        """Сбрасывает чат и (по умолчанию) архивирует memory.json в memory_old.json."""
+        if archive_facts:
+            archive_and_reset_memory()
 
-        if any(k in low for k in _VISION_TRIGGERS):
-            hints.append(
-                "Ты УМЕЕШЬ видеть экран! Если спрашивают, можешь ли видеть — отвечай «да» "
-                "и сразу ставь [SYS_CMD: look_screen]."
-            )
-        if self.tg_enabled and any(k in low for k in _TG_TRIGGERS):
-            tg_hint = "ТГ: [TG_READ: Чат | кол-во], [TG_CHAT_START: Чат | мин]"
-            if self.tg_auto:
-                tg_hint += ", [TG_SEND: Чат | текст]"
-            hints.append(tg_hint)
-        if any(k in low for k in _MEDIA_TRIGGERS):
-            hints.append("Медиа/ПК: [SYS_CMD: music_play/pause/next/prev/stop | yt_play | запрос | open_vscode]")
-
-        if include_full_card and not hints:
-            hints.append(
-                "Твои навыки: зрение [SYS_CMD: look_screen], повторный шаг [SYS_CMD: next], "
-                "музыка/YouTube [SYS_CMD: music_* / yt_play | запрос], ТГ [TG_READ/TG_SEND/TG_CHAT_START]."
-            )
-
-        return f"[Навыки: {' | '.join(hints)}]" if hints else ""
-
-    def reset_memory(self) -> tuple[str, str]:
         if CHAT_URL_FILE.exists():
             CHAT_URL_FILE.unlink()
 
@@ -529,10 +600,11 @@ class DeepSeekClient:
         self._wait_textarea(60.0)
         time.sleep(1.0)
 
-        self._disable_thinking_and_search()
+        self._disable_thinking_and_search(self._page)
         self._msg_counter = 0
         self._tg_msg_counter = 0
         self._tg_rules_chat = None
+        self._second_brain.reset_buffer()
 
         emotion, reply = self.send_message(
             self._build_persona_prompt(),
@@ -542,7 +614,8 @@ class DeepSeekClient:
         self._save_chat_url()
         return emotion, reply
 
-    def _disable_thinking_and_search(self) -> None:
+    def _disable_thinking_and_search(self, page=None) -> None:
+        target_page = page or self._page
         keywords = (
             "DeepThink",
             "Глубокое мышление",
@@ -553,7 +626,7 @@ class DeepSeekClient:
         )
         for kw in keywords:
             try:
-                loc = self._page.locator("div[role='button'], button").filter(has_text=kw)
+                loc = target_page.locator("div[role='button'], button").filter(has_text=kw)
                 for i in range(loc.count()):
                     btn = loc.nth(i)
                     if btn.is_visible() and btn.evaluate(_JS_BTN_IS_ACTIVE):
@@ -583,32 +656,144 @@ class DeepSeekClient:
             fc_info.value.set_files(path)
         time.sleep(random.uniform(1.8, 2.6))
 
-    # --- Обработка ответов и команд ---
+    # --- Второй мозг (запрос на отдельной вкладке DeepSeek) ---
+
+    def _ask_on_page(self, page, prompt: str) -> str:
+        """Отправляет промпт на указанную вкладку DeepSeek и ждёт готовый текст ответа."""
+        if not self._wait_textarea_on(page, timeout_sec=60.0):
+            return ""
+        time.sleep(0.8)
+        self._disable_thinking_and_search(page)
+
+        before_count, before_last = self._get_page_response_state(page)
+        textarea = page.locator("textarea").first
+        textarea.click()
+        textarea.fill(prompt)
+        time.sleep(0.4)
+        textarea.press("Enter")
+
+        deadline = time.time() + 90.0
+        last_text = ""
+        stable_ticks = 0
+        while time.time() < deadline and not self._aborted and not self._cancel_current:
+            cur_count, current = self._get_page_response_state(page)
+            has_new = (cur_count > before_count) or (bool(current) and current != before_last)
+            if has_new:
+                if current and current == last_text:
+                    stable_ticks += 1
+                    if stable_ticks >= 3:
+                        return current
+                else:
+                    last_text = current
+                    stable_ticks = 0
+            time.sleep(0.5)
+        return last_text
+
+    def maybe_run_second_brain(self) -> tuple[bool, int]:
+        """Если пора — запускает Второй мозг, переносит факты в memory.json и открывает чистый чат."""
+        if not self._second_brain.should_trigger() or self._aborted or self._cancel_current:
+            return False, 0
+
+        ok, summary, added = self._second_brain.run_optimization(self._context, self._ask_on_page)
+        if not ok or not summary or self._aborted:
+            return False, added
+
+        # Перезапускаем первый мозг с чистым чатом и сжатой выжимкой
+        if CHAT_URL_FILE.exists():
+            CHAT_URL_FILE.unlink()
+        self._page.bring_to_front()
+        self._goto_with_retry(DEEPSEEK_URL)
+        self._wait_textarea(60.0)
+        time.sleep(1.0)
+        self._disable_thinking_and_search(self._page)
+        self._msg_counter = 0
+
+        seed_prompt = (
+            f"{self._build_persona_prompt()}\n\n"
+            "[СИСТЕМА — Выжимка из прошлого длинного диалога от Второго мозга. "
+            "Продолжай общение естественно, ничего не переспрашивай]:\n"
+            f"{summary}\n\n"
+            "Коротко подтверди, что всё помнишь (1 фраза)."
+        )
+        self.send_message(seed_prompt, include_time=True, raw_mode=True, include_memory=False)
+        self._save_chat_url()
+        return True, added
+
+    # --- Применение команд памяти, настроек, таймеров, заметок и ПК ---
 
     def _capture_screen(self) -> Path | None:
         if not self._screen_capturer:
             print("[Screen] screen_capturer не подключён в BrainWorker!")
             return None
         try:
-            path = self._screen_capturer()
-            if not path:
-                print("[Screen] Захват экрана вернул None.")
-            return path
+            return self._screen_capturer()
         except Exception as e:
             print(f"[Screen] Ошибка захвата экрана: {e}")
             return None
 
-    def _run_sys_commands(self, sys_cmds: list[str]) -> tuple[list[tuple[bool, str]], bool, str | None]:
+    def _apply_memory_ops(self, text: str) -> str:
+        clean, adds, edits, dels = extract_memory_ops(text)
+        if self.memory_enabled:
+            for idx, val in edits:
+                edit_fact(idx, val)
+            if dels:
+                delete_facts(dels)
+            for fact in adds:
+                add_fact(fact)
+        return clean
+
+    def _apply_setting_ops(self, text: str) -> tuple[str, list[tuple[bool, str]]]:
+        clean, opts = extract_set_opts(text)
+        results: list[tuple[bool, str]] = []
+        for k, v in opts:
+            ok, msg, saved_key, saved_val = apply_agent_setting(k, v)
+            results.append((ok, msg))
+            if ok and saved_key is not None:
+                self._sync_local_setting(saved_key, saved_val)
+                if self._setting_changed_cb:
+                    try:
+                        self._setting_changed_cb(saved_key, saved_val)
+                    except Exception:
+                        pass
+        return clean, results
+
+    def _apply_timers_notes_ops(self, text: str) -> tuple[str, list[tuple[bool, str]], bool]:
+        clean, timers, note_adds, note_dones, note_dels, wants_list = extract_timers_notes_ops(text)
+        if not is_module_enabled("timers_notes"):
+            return clean, [], False
+
+        results: list[tuple[bool, str]] = []
+        for dur, lbl in timers:
+            results.append(add_timer(dur, lbl))
+        for n in note_adds:
+            results.append(add_note(n))
+        for idx in note_dones:
+            results.append(complete_note(idx))
+        for idx in sorted(set(note_dels), reverse=True):
+            results.append(delete_note(idx))
+        return clean, results, wants_list
+
+    def _run_sys_commands(
+        self, sys_cmds: list[str]
+    ) -> tuple[list[tuple[bool, str]], bool, bool, str | None]:
+        """Возвращает (results, wants_screen, wants_grid, next_hint)."""
         results: list[tuple[bool, str]] = []
         wants_screen = False
+        wants_grid = False
         next_hint: str | None = None
+
         for cmd in sys_cmds:
             parts = [p.strip() for p in cmd.split("|", 1)]
             action = parts[0].lower()
             arg = parts[1] if len(parts) > 1 else ""
+
             if action == "look_screen":
                 wants_screen = True
                 print("[System] look_screen -> Запрошен просмотр экрана")
+                continue
+            if action == "screen_grid":
+                wants_grid = True
+                print("[System] screen_grid -> Запрошен скриншот с сеткой A1..L8")
                 continue
             if action == "next":
                 next_hint = arg
@@ -617,31 +802,43 @@ class DeepSeekClient:
             if action in ("app_exit", "exit", "shutdown"):
                 self.pending_shutdown = True
                 self.stop_tg_chat_mode()
-                print("[System] app_exit -> Запрошено выключение Ауры")
                 results.append((True, "Выключаюсь..."))
                 continue
             if action in ("tg_chat_stop", "tg_stop", "stop_tg", "stop_chat", "chat_stop"):
                 self.pending_stop_tg = True
                 self.stop_tg_chat_mode()
-                print("[System] tg_chat_stop -> Остановка режима общения в Telegram")
                 results.append((True, "Вышла из режима общения в Telegram."))
                 continue
+            if action in ("mouse_click", "mouse_double", "mouse_right", "type_text", "key_press"):
+                if not (is_module_enabled("screen_control") and is_tool_available("screen_click")):
+                    results.append((False, "Модуль управления мышью выключен или не установлен pyautogui."))
+                    continue
+                if action == "mouse_click":
+                    results.append(self._screen_ctrl.click(arg, button="left", clicks=1))
+                elif action == "mouse_double":
+                    results.append(self._screen_ctrl.click(arg, button="left", clicks=2))
+                elif action == "mouse_right":
+                    results.append(self._screen_ctrl.click(arg, button="right", clicks=1))
+                elif action == "type_text":
+                    results.append(self._screen_ctrl.type_text(arg))
+                elif action == "key_press":
+                    results.append(self._screen_ctrl.press_key(arg))
+                continue
+
+            if action == "sc_play" and not is_module_enabled("soundcloud"):
+                results.append((False, "Модуль SoundCloud выключен в настройках."))
+                continue
+            if action == "open_vscode" and not is_tool_available("vscode"):
+                results.append((False, "VS Code отключён в настройках ПК."))
+                continue
+
             ok, msg = self._sys.execute(cmd)
             print(f"[System] {cmd} -> {msg}")
             results.append((ok, msg))
-        return results, wants_screen, next_hint
 
-    def _apply_memory_ops(self, text: str) -> str:
-        clean, adds, edits, dels = extract_memory_ops(text)
-        if self.memory_enabled:
-            # Порядок важен: сначала EDIT, потом DEL (с конца), потом ADD — индексы не съедут
-            for idx, val in edits:
-                edit_fact(idx, val)
-            if dels:
-                delete_facts(dels)
-            for fact in adds:
-                add_fact(fact)
-        return clean
+        return results, wants_screen, wants_grid, next_hint
+
+    # --- Основная обработка ответов ---
 
     def _handle_reply(
         self,
@@ -651,13 +848,47 @@ class DeepSeekClient:
     ) -> tuple[str, str]:
         emotion, clean_text = parse_emotion(raw_text)
 
-        # 1. Операции с памятью (ADD / EDIT / DEL)
+        # 1. Память, настройки, таймеры и заметки
         clean_text = self._apply_memory_ops(clean_text)
+        clean_text, opt_results = self._apply_setting_ops(clean_text)
+        clean_text, tn_results, wants_note_list = self._apply_timers_notes_ops(clean_text)
 
-        # 2. Системные команды (экран, музыка, ПК, next, выключение)
+        # 2. Системные команды (экран, сетка, мышь, музыка, SoundCloud, ПК, next, выход)
         clean_text, sys_cmds = extract_sys_commands(clean_text)
-        sys_results, wants_screen, next_hint = self._run_sys_commands(sys_cmds)
+        sys_results, wants_screen, wants_grid, next_hint = self._run_sys_commands(sys_cmds)
 
+        all_results = opt_results + tn_results + sys_results
+
+        # Запрос списка заметок -> возвращаем актуальные дела модели
+        if wants_note_list and steps_left > 0:
+            notes_block = format_notes_block(only_active=False)
+            return self.send_message(
+                f"[СИСТЕМА — Актуальные заметки]:\n{notes_block}\nОтветь пользователю по этому списку.",
+                include_time=False,
+                steps_left=steps_left - 1,
+                include_memory=False,
+            )
+
+        # Запрос координатной сетки (для кликов мышью)
+        if wants_grid and steps_left > 0:
+            interim = _RE_CLEAN_TAGS.sub("", clean_text).strip()
+            if interim and self._interim_cb:
+                self._interim_cb(emotion, interim)
+            raw_img = self._capture_screen()
+            grid_img = self._screen_ctrl.draw_grid_on_image(raw_img) if raw_img else None
+            if not grid_img:
+                return "sad", "Не получилось сделать скриншот с сеткой..."
+            return self.send_message(
+                "[СИСТЕМА: Скриншот с координатной сеткой A1..L8 прикреплён. "
+                "Выбери нужную ячейку и выполни [SYS_CMD: mouse_click | ячейка] (или mouse_double/mouse_right). "
+                "После клика проверь результат через [SYS_CMD: look_screen].]",
+                include_time=False,
+                image_path=str(grid_img),
+                steps_left=steps_left - 1,
+                include_memory=False,
+            )
+
+        # Обычный просмотр экрана
         if wants_screen and steps_left > 0:
             interim = _RE_CLEAN_TAGS.sub("", clean_text).strip()
             if interim and self._interim_cb:
@@ -666,7 +897,7 @@ class DeepSeekClient:
             if not img_path:
                 return "sad", "Не получилось сделать скриншот экрана..."
             return self.send_message(
-                "[СИСТЕМА: Скриншот прикреплён. Посмотри и выполни просьбу.]",
+                "[СИСТЕМА: Скриншот прикреплён. Посмотри, проверь результат и ответь пользователю.]",
                 include_time=False,
                 image_path=str(img_path),
                 steps_left=steps_left - 1,
@@ -695,8 +926,8 @@ class DeepSeekClient:
 
         if tg_read and steps_left > 0:
             chat_name, limit = tg_read
-            if not self.tg_enabled:
-                return "shy", "У меня сейчас выключен доступ к Telegram — поставь галочку в настройках!"
+            if not (self.tg_enabled and is_module_enabled("telegram")):
+                return "shy", "У меня сейчас выключен модуль Telegram — включи его в настройках!"
             if self._tg and not self._aborted and not self._cancel_current:
                 ok, err, lines = self._tg.read_chat_messages(chat_name, limit=limit)
                 if not ok:
@@ -713,7 +944,7 @@ class DeepSeekClient:
                     include_memory=False,
                 )
 
-        for ok, msg in sys_results:
+        for ok, msg in all_results:
             if not ok:
                 clean_text = f"{clean_text}\n({msg})" if clean_text else msg
             elif not clean_text:
@@ -724,12 +955,12 @@ class DeepSeekClient:
         if chat_start:
             self.pending_chat_start = chat_start
 
-        # 5. Разовая отправка
+        # 5. Разовая отправка в Telegram
         clean_text, tg_cmd = extract_tg_command(clean_text)
         if tg_cmd and not chat_start:
             chat_name, msg_text = tg_cmd
-            if not self.tg_enabled:
-                return "shy", "У меня сейчас выключен доступ к Telegram — поставь галочку в настройках!"
+            if not (self.tg_enabled and is_module_enabled("telegram")):
+                return "shy", "У меня сейчас выключен модуль Telegram — включи его в настройках!"
             if self._tg:
                 outgoing = self._format_tg_text(msg_text)
                 ok, status_msg = self._tg.send_message(chat_name, outgoing)
@@ -751,7 +982,7 @@ class DeepSeekClient:
             next_prompt = (
                 f"[Следующий шаг: {next_hint}]"
                 if next_hint
-                else "[Следующий шаг: продолжи мысль, дай другой вариант или выполни действие.]"
+                else "[Следующий шаг: продолжи мысль, проверь результат или выполни действие.]"
             )
             return self.send_message(
                 next_prompt,
@@ -761,6 +992,8 @@ class DeepSeekClient:
             )
 
         return emotion, clean_text
+
+    # --- Режим общения в Telegram (строго через команды [TG_SAY] и [TG_INLINE]) ---
 
     def reply_in_tg_chat(
         self,
@@ -779,7 +1012,6 @@ class DeepSeekClient:
         if history_override is not None:
             history = history_override
         elif self._tg:
-            # При входе в чат берём до 10 сообщений, дальше — только 4 последних (экономим контекст)
             lim = min(10, self.tg_history_limit) if is_first_in_chat else 4
             history = self._tg.get_recent_history(limit=lim)
         else:
@@ -788,29 +1020,32 @@ class DeepSeekClient:
         history_block = "\n".join(history) if history else "(пусто)"
         focus = f"Новое: «{' / '.join(incoming_messages)}»." if incoming_messages else ""
 
+        suggest_inline = False
+        send_full_rules = is_first_in_chat
         if is_top_call:
             if is_first_in_chat:
                 self._tg_rules_chat = chat_name
                 self._tg_msg_counter = 1
             else:
                 self._tg_msg_counter += 1
+                if self._tg_msg_counter % max(2, self.remind_every) == 0:
+                    send_full_rules = True
 
-        extra_block = f"\n[Данные шага]:\n{extra_context}\n" if extra_context else ""
+            self._tg_inline_countdown -= 1
+            if self._tg_inline_countdown <= 0:
+                suggest_inline = True
+                self._tg_inline_countdown = random.randint(TG_INLINE_MIN_MSGS, TG_INLINE_MAX_MSGS)
 
-        if image_path:
-            prompt = f"[ТГ «{chat_name}» — скриншот прикреплён]{extra_block}\nОцени скриншот и ответь в чат."
-        elif is_first_in_chat:
-            prompt = (
-                f"[Режим ТГ: «{chat_name}»] Ты с пользователем на одном аккаунте "
-                "(«Аура (ты):» — ты, «Пользователь:» — он, отвечай ему тоже).\n"
-                f"{history_block}\n{focus}\n"
-                "Пиши текст ответа прямо в чат, или [SKIP]. "
-                "Команды в конце при необходимости: [TG_READ: Чат | 15], [TG_SEND: Другой чат | текст], "
-                "[SYS_CMD: look_screen / next / music_* / yt_play | запрос / tg_chat_stop / app_exit], "
-                "[MEM_ADD: факт], [MEM_EDIT: # | текст], [MEM_DEL: #]."
-            )
-        else:
-            prompt = f"[ТГ «{chat_name}»]\n{history_block}{extra_block}\n{focus}"
+        prompt = build_tg_chat_prompt(
+            chat_name=chat_name,
+            history_block=history_block,
+            focus=focus,
+            extra_context=extra_context,
+            image_path=image_path,
+            send_full_rules=send_full_rules,
+            suggest_inline=suggest_inline,
+            steps_left=steps_left,
+        )
 
         emotion, reply = self.send_message(
             prompt,
@@ -823,28 +1058,58 @@ class DeepSeekClient:
             return "neutral", ""
 
         if _RE_SKIP.match(reply):
-            print(f"[TG Chat] Аура решила не отвечать в «{chat_name}».")
+            print(f"[TG Chat] Решила не отвечать в «{chat_name}».")
             return "neutral", ""
 
-        # 1. Память и системные команды
+        # 1. Память, настройки, таймеры/заметки, системные команды
         clean_reply = self._apply_memory_ops(reply)
+        clean_reply, opt_results = self._apply_setting_ops(clean_reply)
+        clean_reply, tn_results, wants_note_list = self._apply_timers_notes_ops(clean_reply)
         clean_reply, sys_cmds = extract_sys_commands(clean_reply)
-        sys_results, wants_screen, next_hint = self._run_sys_commands(sys_cmds)
+        sys_results, wants_screen, wants_grid, next_hint = self._run_sys_commands(sys_cmds)
 
-        step_notes: list[str] = [f"Команда: {msg}" for _, msg in sys_results]
+        step_notes: list[str] = [f"Команда: {msg}" for _, msg in (opt_results + tn_results + sys_results)]
+        if wants_note_list:
+            step_notes.append(format_notes_block(only_active=False))
 
-        # 2. Отправка в ДРУГОЙ чат
+        # 2. Команды отправки в текущий чат ([TG_SAY]) и inline-боты ([TG_INLINE])
+        clean_reply, tg_says = extract_tg_say(clean_reply)
+        clean_reply, tg_inlines = extract_tg_inline(clean_reply)
+
+        sent_summaries: list[str] = []
+        if tg_says and self._tg and not self._aborted and not self._cancel_current:
+            for say_text in tg_says:
+                time.sleep(random.uniform(1.0, 2.5))
+                ok, err = self._tg.send_to_current_chat(self._format_tg_text(say_text))
+                if ok:
+                    sent_summaries.append(say_text)
+                    step_notes.append(f"Отправлено в чат: «{say_text}».")
+                else:
+                    step_notes.append(f"Ошибка отправки: {err}")
+
+        if tg_inlines and self._tg and not self._aborted and not self._cancel_current:
+            for inline_cmd in tg_inlines:
+                ok, msg = self._tg.send_inline_query(inline_cmd)
+                step_notes.append(msg)
+                if ok:
+                    sent_summaries.append(f"[{inline_cmd}]")
+
+        # 3. Отправка в ДРУГОЙ чат ([TG_SEND])
         clean_reply, tg_send = extract_tg_command(clean_reply)
         if tg_send and self._tg:
             target_send, msg_text = tg_send
             if target_send.lower() != chat_name.lower():
-                outgoing_other = self._format_tg_text(msg_text)
-                ok, status_msg = self._tg.send_message(target_send, outgoing_other, return_to=chat_name)
+                ok, status_msg = self._tg.send_message(
+                    target_send, self._format_tg_text(msg_text), return_to=chat_name
+                )
                 print(f"[Telegram] {status_msg}")
                 step_notes.append(f"Отправка в «{target_send}»: {status_msg}")
-            elif not clean_reply:
-                clean_reply = msg_text
+            else:
+                ok, _ = self._tg.send_to_current_chat(self._format_tg_text(msg_text))
+                if ok:
+                    sent_summaries.append(msg_text)
 
+        # 4. Чтение текущего или другого чата
         clean_reply, tg_read = extract_tg_read(clean_reply)
         if not tg_read:
             more_m = _RE_TG_MORE.search(clean_reply)
@@ -852,24 +1117,14 @@ class DeepSeekClient:
                 clean_reply = (clean_reply[:more_m.start()] + clean_reply[more_m.end():]).strip()
                 tg_read = (chat_name, max(10, min(30, int(more_m.group(1)))))
 
-        interim_text = _RE_CLEAN_TAGS.sub("", clean_reply).strip()
         stopping = self.pending_stop_tg or self.pending_shutdown
-        has_next_step = (not stopping) and steps_left > 0 and (
-            wants_screen
-            or (tg_read is not None and self._tg is not None)
-            or (next_hint is not None)
-        )
 
-        if has_next_step and interim_text and self._tg and not self._aborted and not self._cancel_current:
-            outgoing_interim = self._format_tg_text(interim_text)
-            ok, _ = self._tg.send_to_current_chat(outgoing_interim)
-            if ok:
-                step_notes.append(f"Отправлено в чат: «{interim_text}».")
-
-        # 3. Просмотр экрана
-        if not stopping and wants_screen and steps_left > 0:
+        # 5. Многошаговые действия: экран / сетка / заметки / чтение чата / next
+        if not stopping and (wants_screen or wants_grid) and steps_left > 0:
             time.sleep(0.3)
             img_path = self._capture_screen()
+            if wants_grid and img_path:
+                img_path = self._screen_ctrl.draw_grid_on_image(img_path)
             if img_path:
                 merged_ctx = "\n".join(p for p in (extra_context, *step_notes) if p).strip()
                 return self.reply_in_tg_chat(
@@ -880,12 +1135,7 @@ class DeepSeekClient:
                     image_path=str(img_path),
                     steps_left=steps_left - 1,
                 )
-            fail_msg = "Не получилось сделать скриншот экрана, прости!"
-            if self._tg and not self._aborted and not self._cancel_current:
-                self._tg.send_to_current_chat(self._format_tg_text(fail_msg))
-            return "sad", f"[{chat_name}] {fail_msg}"
 
-        # 4. Чтение текущего или другого чата
         if not stopping and tg_read and steps_left > 0 and self._tg:
             target_chat, limit = tg_read
             if target_chat.lower() == chat_name.lower():
@@ -915,9 +1165,9 @@ class DeepSeekClient:
                 steps_left=steps_left - 1,
             )
 
-        # 5. Самозапуск следующего шага ([SYS_CMD: next])
-        if not stopping and next_hint is not None and steps_left > 0:
-            step_notes.append(f"Следующий шаг: {next_hint or 'продолжи/дай другой вариант'}.")
+        if not stopping and (next_hint is not None or wants_note_list) and steps_left > 0:
+            if next_hint is not None:
+                step_notes.append(f"Следующий шаг: {next_hint or 'продолжи/дай другой вариант'}.")
             merged_ctx = "\n".join(p for p in (extra_context, *step_notes) if p).strip()
             return self.reply_in_tg_chat(
                 chat_name,
@@ -927,28 +1177,17 @@ class DeepSeekClient:
                 steps_left=steps_left - 1,
             )
 
-        # 6. Финальный ответ в текущий чат
-        final_reply = interim_text
-        if not final_reply and sys_results:
-            final_reply = sys_results[-1][1]
-        if not final_reply:
-            return "neutral", ""
+        # В режиме общения обычный текст вне [TG_SAY] в чат НЕ отправляется
+        if sent_summaries:
+            return emotion, f"[{chat_name}] {' '.join(sent_summaries)}"
+        if step_notes:
+            return emotion, f"[{chat_name}] {step_notes[-1]}"
+        return "neutral", ""
 
-        time.sleep(random.uniform(1.5, 3.5))
-        outgoing = self._format_tg_text(final_reply)
-        if self._tg and not self._aborted and not self._cancel_current:
-            ok, err = self._tg.send_to_current_chat(outgoing)
-            if not ok:
-                return "sad", f"Не смогла отправить в «{chat_name}»: {err}"
-        return emotion, f"[{chat_name}] {final_reply}"
+    # --- Фоновые режимы: наблюдение / стрим / часовой пинг заметок ---
 
-    def comment_screen(self, image_path: str) -> tuple[str, str]:
-        """Режим наблюдения: смотрит скриншот экрана и коротко комментирует или [SKIP]."""
-        prompt = (
-            "[Режим наблюдения: ты сама заглянула на экран пользователя. "
-            "Коротко (1–2 предложения), живо и естественно прокомментируй, чем он сейчас занят. "
-            "Если экран пустой или с прошлого раза ничего не изменилось — ответь строго: [SKIP].]"
-        )
+    def comment_screen(self, image_path: str, stream_mode: bool = False) -> tuple[str, str]:
+        prompt = build_watch_screen_prompt(stream_mode=stream_mode)
         emotion, reply = self.send_message(
             prompt,
             include_time=True,
@@ -961,6 +1200,25 @@ class DeepSeekClient:
         clean = self._apply_memory_ops(reply)
         clean = _RE_CLEAN_TAGS.sub("", clean).strip()
         return emotion, clean
+
+    def ping_notes(self) -> tuple[str, str]:
+        """Раз в час проверяет заметки и мягко напоминает о невыполненных делах."""
+        if not is_module_enabled("timers_notes") or not has_active_notes():
+            return "neutral", ""
+        notes_block = format_notes_block(only_active=True)
+        prompt = build_notes_ping_prompt(notes_block)
+        emotion, reply = self.send_message(
+            prompt,
+            include_time=True,
+            raw_mode=True,
+            include_memory=False,
+        )
+        if not reply or self._aborted or self._cancel_current or _RE_SKIP.match(reply):
+            return "neutral", ""
+        clean = _RE_CLEAN_TAGS.sub("", reply).strip()
+        return emotion, clean
+
+    # --- Отправка сообщения в DeepSeek ---
 
     def send_message(
         self,
@@ -986,18 +1244,23 @@ class DeepSeekClient:
             self._msg_counter += 1
             prefix_parts.append(get_time_context())
 
-        remind_now = include_memory and self._should_remind_memory(text)
-        if remind_now:
+        remind_now = include_memory and self._should_remind_now(text)
+        if remind_now and self.memory_enabled:
             mem_note = format_memory_reminder()
             if mem_note:
                 prefix_parts.append(mem_note)
             mark_memory_synced()
 
         if not raw_mode and include_time:
-            hints_note = self._build_context_hints(text, include_full_card=remind_now)
+            hints_note = build_context_hints(
+                text,
+                include_full_card=remind_now,
+                tg_enabled=self.tg_enabled,
+                tg_auto=self.tg_auto,
+            )
             if hints_note:
                 prefix_parts.append(hints_note)
-                
+
         payload = f"{' '.join(prefix_parts)}\n{text}" if prefix_parts else text
 
         textarea = self._page.locator("textarea").first
@@ -1026,15 +1289,19 @@ class DeepSeekClient:
                     stable_ticks += 1
                     if stable_ticks >= 3:
                         self._save_chat_url()
-                        return (
-                            parse_emotion(current)
-                            if raw_mode
-                            else self._handle_reply(
-                                current,
-                                steps_left=steps_left,
-                                allow_more_retry=allow_more_retry,
-                            )
+                        if raw_mode:
+                            return parse_emotion(current)
+                        if include_time:
+                            self._second_brain.record_turn("Пользователь", text)
+                        emo, final = self._handle_reply(
+                            current,
+                            steps_left=steps_left,
+                            allow_more_retry=allow_more_retry,
                         )
+                        if include_time and final:
+                            self._second_brain.record_turn(get_assistant_name(), final)
+                            self.maybe_run_second_brain()
+                        return emo, final
                 else:
                     last_text = current
                     stable_ticks = 0
@@ -1045,14 +1312,12 @@ class DeepSeekClient:
 
         self._save_chat_url()
         fallback = last_text or "[NEUTRAL] Хм, я что-то задумалась, напиши ещё разок..."
-        return (
-            parse_emotion(fallback)
-            if raw_mode
-            else self._handle_reply(
-                fallback,
-                steps_left=steps_left,
-                allow_more_retry=allow_more_retry,
-            )
+        if raw_mode:
+            return parse_emotion(fallback)
+        return self._handle_reply(
+            fallback,
+            steps_left=steps_left,
+            allow_more_retry=allow_more_retry,
         )
 
     def _close_browser(self) -> None:

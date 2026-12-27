@@ -7,6 +7,7 @@ except ImportError:
     from playwright.sync_api import BrowserContext, Page
 
 from config import TELEGRAM_WEB_URL, TG_CHAT_HISTORY_LIMIT, TG_PREFIX_STYLES, TG_PREFIX_TEXT
+from core.module_manager import get_assistant_name
 from core.settings import load_settings
 
 _MSG_BOX_SELECTORS = (
@@ -14,6 +15,17 @@ _MSG_BOX_SELECTORS = (
     ".input-message-container .input-message-input[contenteditable='true']:not(.input-field-input-fake)",
     ".input-message-container [contenteditable='true']",
     "div.input-message-input[contenteditable='true']",
+)
+
+_ALLOWED_INLINE_BOTS = ("@gif", "@pic", "@vid", "@sticker", "@wiki")
+
+_INLINE_RESULT_SELECTORS = (
+    ".inline-helper .inline-helper-result",
+    ".inline-helper .media-sticker-wrapper",
+    ".inline-helper .gif-item",
+    ".autocomplete-helper .inline-helper-result",
+    ".autocomplete-helper .autocomplete-peer-helper-list-element",
+    ".autocomplete-helper .super-sticker",
 )
 
 _JS_READ_HISTORY = """
@@ -75,15 +87,16 @@ class TelegramWebClient:
             return TG_CHAT_HISTORY_LIMIT
 
     def _is_aura_message(self, raw_text: str) -> bool:
-        """Определяет по верхней подписи, что сообщение отправила сама Аура."""
+        """Определяет по верхней подписи, что сообщение отправила сама помощница."""
         first_line = raw_text.splitlines()[0].strip() if raw_text else ""
         if not first_line:
             return False
 
+        name_low = get_assistant_name().lower()
         saved_prefix = str(load_settings().get("tg_prefix_text", TG_PREFIX_TEXT)).strip()
         prefixes = {saved_prefix, TG_PREFIX_TEXT, *TG_PREFIX_STYLES}
 
-        if first_line.lower().startswith("аура:"):
+        if first_line.lower().startswith(("аура:", f"{name_low}:")):
             return True
         for p in prefixes:
             if p and (first_line == p or first_line.startswith(p)):
@@ -229,18 +242,26 @@ class TelegramWebClient:
         except Exception:
             return []
 
+        bot_name = get_assistant_name()
         result: list[tuple[int, str, str]] = []
         for mid, side, sender, raw_text in items:
             mid_int = int(mid)
             txt = str(raw_text).strip()
             if side == "out":
                 if mid_int in self._aura_mids or self._is_aura_message(txt):
-                    result.append((mid_int, "aura", f"Аура (ты): {txt}"))
+                    result.append((mid_int, "aura", f"{bot_name} (ты): {txt}"))
                 else:
                     result.append((mid_int, "user", f"Пользователь: {txt}"))
             else:
                 result.append((mid_int, "in", f"{sender}: {txt}"))
         return result
+
+    def _mark_latest_as_aura(self, page: Page) -> None:
+        history = self._read_history_dom(page, limit=5)
+        if history:
+            latest_mid = max(mid for mid, _, _ in history)
+            self._aura_mids.add(latest_mid)
+            self._last_seen_mid = max(self._last_seen_mid, latest_mid)
 
     def get_recent_history(self, limit: int | None = None) -> list[str]:
         if not self._page or self._page.is_closed():
@@ -297,7 +318,7 @@ class TelegramWebClient:
         return True, f"Открыла «{chat_name}», читаю переписку.", lines, last_needs_reply
 
     def poll_new_messages(self) -> list[str]:
-        """Возвращает новые сообщения от собеседников и пользователя (игнорируя сообщения самой Ауры)."""
+        """Возвращает новые сообщения от собеседников и пользователя (игнорируя сообщения самой помощницы)."""
         if not self._page or self._page.is_closed() or not self._active_chat:
             return []
         history = self._read_history_dom(self._page, limit=self._default_limit())
@@ -340,13 +361,72 @@ class TelegramWebClient:
         page.keyboard.press("Enter")
         time.sleep(0.6)
 
-        history = self._read_history_dom(page, limit=5)
-        if history:
-            latest_mid = max(mid for mid, _, _ in history)
-            self._aura_mids.add(latest_mid)
-            self._last_seen_mid = max(self._last_seen_mid, latest_mid)
-
+        self._mark_latest_as_aura(page)
         return True, "OK"
+
+    def send_inline_query(self, inline_cmd: str) -> tuple[bool, str]:
+        """
+        Отправляет результат inline-бота в текущий открытый чат Telegram:
+        @gif, @pic, @vid, @sticker, @wiki.
+        """
+        clean = " ".join(inline_cmd.strip().split())
+        parts = clean.split(" ", 1)
+        bot_tag = parts[0].lower() if parts else ""
+        query = parts[1].strip() if len(parts) > 1 else ""
+
+        if bot_tag not in _ALLOWED_INLINE_BOTS or not query:
+            return False, f"Поддерживаются только inline-запросы {', '.join(_ALLOWED_INLINE_BOTS)} с текстом."
+
+        page = self._ensure_page()
+        msg_box = self._find_visible_msg_box(page)
+        if msg_box is None:
+            return False, "Поле ввода в Telegram недоступно."
+
+        try:
+            msg_box.click()
+            page.keyboard.press("Control+A")
+            page.keyboard.press("Backspace")
+            time.sleep(0.15)
+
+            page.keyboard.insert_text(f"{bot_tag} {query}")
+            time.sleep(0.4)
+
+            # Ждём появления выдачи inline-бота (до 5.5 сек)
+            deadline = time.time() + 5.5
+            chosen = None
+            while time.time() < deadline and chosen is None:
+                for sel in _INLINE_RESULT_SELECTORS:
+                    loc = page.locator(sel)
+                    cnt = loc.count()
+                    if cnt > 0:
+                        visible_indices: list[int] = []
+                        for idx in range(min(cnt, 6)):
+                            try:
+                                if loc.nth(idx).is_visible():
+                                    visible_indices.append(idx)
+                            except Exception:
+                                pass
+                        if visible_indices:
+                            chosen = loc.nth(random.choice(visible_indices))
+                            break
+                if chosen is None:
+                    time.sleep(0.3)
+
+            if chosen is None:
+                # Очищаем поле, чтобы не оставить мусорный текст
+                msg_box.click()
+                page.keyboard.press("Control+A")
+                page.keyboard.press("Backspace")
+                return False, f"Бот {bot_tag} не вернул результатов по запросу «{query}»."
+
+            chosen.click()
+            time.sleep(0.8)
+            self._mark_latest_as_aura(page)
+            print(f"[Telegram Inline] Отправлено через {bot_tag} «{query}»")
+            return True, f"Отправила через {bot_tag} ({query})."
+        except Exception as e:
+            print(f"[Telegram Inline] Ошибка ({bot_tag}): {e}")
+            return False, f"Не удалось отправить через {bot_tag}: {e}"
 
     def send_message(
         self,

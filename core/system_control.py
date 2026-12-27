@@ -403,6 +403,69 @@ class SystemController:
 
         return None
 
+    def _play_soundcloud(self, query: str) -> tuple[bool, str]:
+        from modules.soundcloud import build_search_url, search_soundcloud
+
+        q = query.strip()
+        if not q:
+            return False, "Не указан запрос для SoundCloud."
+
+        title, webpage_url, stream_url = search_soundcloud(q)
+        if not webpage_url:
+            self._open_url(build_search_url(q))
+            return True, f"Открыла поиск SoundCloud: {q}"
+
+        title = title or q
+        if not self._ffplay:
+            self._ffplay = _find_binary("ffplay")
+        if not self._mpv:
+            self._mpv = _find_binary("mpv")
+
+        if not stream_url or not (self._ffplay or self._mpv):
+            self._open_url(webpage_url)
+            return True, f"Включила SoundCloud в браузере: {title}"
+
+        use_mpv = (self.yt_player == "mpv" and self._mpv) or (not self._ffplay and self._mpv)
+        if use_mpv:
+            player_cmd = [
+                self._mpv,
+                "--no-video",
+                "--no-terminal",
+                f"--volume={self.volume}",
+                f"--force-media-title=AURA SC — {title}",
+                stream_url,
+            ]
+        else:
+            player_cmd = [
+                self._ffplay,
+                "-nodisp",
+                "-autoexit",
+                "-loglevel",
+                "error",
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "5",
+                "-volume",
+                str(self.volume),
+                stream_url,
+            ]
+
+        with self._lock:
+            self._manual_stop = True
+            self._kill_proc_locked()
+            self._manual_stop = False
+            self._proc = subprocess.Popen(
+                player_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **_popen_kwargs(hide_window=True),
+            )
+
+        return True, f"Включила на SoundCloud: {title}"
+    
     def _play_youtube(self, query: str) -> tuple[bool, str]:
         q = query.strip()
         if not q:
@@ -506,7 +569,9 @@ class SystemController:
 
         if action == "yt_play":
             return self._play_youtube(arg)
-
+        if action == "sc_play":
+            return self._play_soundcloud(arg)
+        
         if action == "open_vscode":
             code_bin = self._find_vscode()
             if not code_bin:

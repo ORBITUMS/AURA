@@ -1,10 +1,16 @@
 import json
+import re
 import threading
-from typing import Any
+from typing import Any, Callable
 
 from config import SETTINGS_FILE
 
 _lock = threading.Lock()
+_RE_INT = re.compile(r"-?\d+")
+_RE_WIN_SIZE = re.compile(r"^\s*(\d{3,4})\s*[xх×]\s*(\d{3,4})\s*$", flags=re.IGNORECASE)
+
+_BOOL_TRUE = {"true", "1", "yes", "да", "on", "вкл", "включить", "включено"}
+_BOOL_FALSE = {"false", "0", "no", "нет", "off", "выкл", "выключить", "выключено"}
 
 
 def _read_unlocked() -> dict[str, Any]:
@@ -23,6 +29,10 @@ def load_settings() -> dict[str, Any]:
         return _read_unlocked()
 
 
+def get_setting(key: str, default: Any = None) -> Any:
+    return load_settings().get(key, default)
+
+
 def update_settings(**kwargs: Any) -> dict[str, Any]:
     with _lock:
         data = _read_unlocked()
@@ -35,3 +45,204 @@ def update_settings(**kwargs: Any) -> dict[str, Any]:
         except Exception as e:
             print(f"[Settings] Не удалось сохранить settings.json: {e}")
         return data
+
+
+# --- Парсеры для безопасного самоизменения настроек ([SET_OPT: ключ | значение]) ---
+
+def _parse_bool(raw: str) -> bool:
+    low = raw.strip().lower()
+    if low in _BOOL_TRUE:
+        return True
+    if low in _BOOL_FALSE:
+        return False
+    raise ValueError("ожидается вкл/выкл (true/false)")
+
+
+def _make_int_range(lo: int, hi: int) -> Callable[[str], int]:
+    def _parse(raw: str) -> int:
+        m = _RE_INT.search(raw)
+        if not m:
+            raise ValueError(f"ожидается число от {lo} до {hi}")
+        return max(lo, min(hi, int(m.group())))
+
+    return _parse
+
+
+def _make_int_enum(*allowed: int) -> Callable[[str], int]:
+    allowed_set = set(allowed)
+
+    def _parse(raw: str) -> int:
+        m = _RE_INT.search(raw)
+        if not m:
+            raise ValueError(f"допустимые значения: {', '.join(map(str, allowed))}")
+        val = int(m.group())
+        if val not in allowed_set:
+            raise ValueError(f"допустимые значения: {', '.join(map(str, allowed))}")
+        return val
+
+    return _parse
+
+
+def _parse_name(raw: str) -> str:
+    clean = raw.strip().strip("«»\"'").strip()
+    if not (1 <= len(clean) <= 30):
+        raise ValueError("имя должно быть от 1 до 30 символов")
+    return clean
+
+
+def _parse_prefix_text(raw: str) -> str:
+    clean = raw.strip()
+    if not (1 <= len(clean) <= 40):
+        raise ValueError("подпись должна быть от 1 до 40 символов")
+    return clean
+
+
+def _parse_yt_player(raw: str) -> str:
+    low = raw.strip().lower()
+    if low in ("browser", "браузер"):
+        return "browser"
+    if low in ("ffplay", "mpv"):
+        return low
+    raise ValueError("допустимо: browser, ffplay, mpv")
+
+
+def _parse_cookies_browser(raw: str) -> str:
+    low = raw.strip().lower()
+    if low in ("", "off", "none", "нет", "выкл", "выключено"):
+        return ""
+    if low in ("firefox", "chrome", "edge", "chromium", "opera", "brave"):
+        return low
+    raise ValueError("допустимо: firefox, chrome, edge, chromium, opera, brave или выкл")
+
+
+def _parse_win_size(raw: str) -> str:
+    m = _RE_WIN_SIZE.match(raw)
+    if not m:
+        raise ValueError("формат: ШxВ, например 640x360")
+    w = max(320, min(1920, int(m.group(1))))
+    h = max(180, min(1080, int(m.group(2))))
+    return f"{w}x{h}"
+
+
+def _parse_side(raw: str) -> str:
+    low = raw.strip().lower()
+    if low in ("left", "слева", "лево"):
+        return "left"
+    if low in ("right", "справа", "право"):
+        return "right"
+    raise ValueError("допустимо: left (слева) или right (справа)")
+
+
+AGENT_SETTING_SPECS: dict[str, dict[str, Any]] = {
+    "assistant_name": {"label": "Имя помощницы", "parser": _parse_name, "hint": "текст"},
+    "voice_volume": {"label": "Громкость голоса", "parser": _make_int_range(0, 100), "hint": "0..100"},
+    "muted": {"label": "Режим без звука", "parser": _parse_bool, "hint": "вкл/выкл"},
+    "rvc_pitch": {"label": "Тон RVC", "parser": _make_int_range(-12, 12), "hint": "-12..12"},
+    "emotion_fx": {"label": "Аудио-эффекты эмоций", "parser": _parse_bool, "hint": "вкл/выкл"},
+    "wake_word_enabled": {"label": "Отклик по имени", "parser": _parse_bool, "hint": "вкл/выкл"},
+    "music_volume": {"label": "Громкость музыки", "parser": _make_int_range(0, 100), "hint": "0..100"},
+    "yt_player": {"label": "Плеер YouTube", "parser": _parse_yt_player, "hint": "browser/ffplay/mpv"},
+    "yt_audio_only": {"label": "YouTube только звук", "parser": _parse_bool, "hint": "вкл/выкл"},
+    "yt_window_size": {"label": "Размер окна YouTube", "parser": _parse_win_size, "hint": "640x360"},
+    "yt_cookies_browser": {"label": "Куки yt-dlp", "parser": _parse_cookies_browser, "hint": "firefox/chrome/выкл"},
+    "tg_enabled": {"label": "Доступ к Telegram", "parser": _parse_bool, "hint": "вкл/выкл"},
+    "tg_auto": {"label": "Автономная отправка в ТГ", "parser": _parse_bool, "hint": "вкл/выкл"},
+    "tg_prefix": {"label": "Подпись в ТГ", "parser": _parse_bool, "hint": "вкл/выкл"},
+    "tg_prefix_text": {"label": "Текст подписи в ТГ", "parser": _parse_prefix_text, "hint": "текст"},
+    "tg_history_limit": {"label": "Лимит истории ТГ", "parser": _make_int_range(5, 30), "hint": "5..30"},
+    "chat_duration_min": {"label": "Длительность чата ТГ (мин)", "parser": _make_int_range(2, 30), "hint": "2..30"},
+    "memory_enabled": {"label": "Долгосрочная память", "parser": _parse_bool, "hint": "вкл/выкл"},
+    "remind_every": {"label": "Интервал напоминаний (сообщ.)", "parser": _make_int_range(2, 10), "hint": "2..10"},
+    "second_brain_every": {"label": "Интервал второго мозга", "parser": _make_int_enum(50, 75, 100), "hint": "50/75/100"},
+    "delayed_screen_sec": {"label": "Задержка красного глазика (сек)", "parser": _make_int_range(1, 10), "hint": "1..10"},
+    "watch_mode": {"label": "Режим наблюдения", "parser": _parse_bool, "hint": "вкл/выкл"},
+    "watch_interval_min": {"label": "Интервал наблюдения (мин)", "parser": _make_int_range(1, 60), "hint": "1..60"},
+    "idle_timeout_min": {"label": "Таймаут бездействия (мин)", "parser": _make_int_range(1, 120), "hint": "1..120"},
+    "notes_ping_minutes": {"label": "Пинг заметок (мин)", "parser": _make_int_range(5, 180), "hint": "5..180"},
+    "long_text_side": {"label": "Сторона бокового окна", "parser": _parse_side, "hint": "left/right"},
+    "show_browser": {"label": "Показывать браузер", "parser": _parse_bool, "hint": "вкл/выкл"},
+    "bubble_autohide_sec": {
+        "label": "Автоскрытие баббла (сек)",
+        "parser": _make_int_range(0, 300),
+        "target_key": "bubble_autohide_ms",
+        "transform": lambda sec: sec * 1000,
+        "hint": "0..300",
+    },
+}
+
+_KEY_ALIASES: dict[str, str] = {
+    "имя": "assistant_name",
+    "name": "assistant_name",
+    "громкость_голоса": "voice_volume",
+    "без_звука": "muted",
+    "тон": "rvc_pitch",
+    "громкость": "music_volume",
+    "громкость_музыки": "music_volume",
+    "плеер": "yt_player",
+    "только_звук": "yt_audio_only",
+    "наблюдение": "watch_mode",
+    "задержка_скрина": "delayed_screen_sec",
+    "память": "memory_enabled",
+    "напоминание_каждые": "remind_every",
+    "второй_мозг": "second_brain_every",
+    "браузер": "show_browser",
+    "сторона_окна": "long_text_side",
+    "автоскрытие": "bubble_autohide_sec",
+    "отклик_по_имени": "wake_word_enabled",
+}
+
+
+def apply_agent_setting(raw_key: str, raw_value: str) -> tuple[bool, str, str | None, Any]:
+    """Безопасно применяет настройку по команде модели. Возвращает (ok, текст, ключ, значение)."""
+    norm = raw_key.strip().lower().replace("-", "_").replace(" ", "_")
+    norm = _KEY_ALIASES.get(norm, norm)
+
+    if norm.startswith("module_"):
+        mod_id = norm.removeprefix("module_")
+        from core.module_manager import MODULES_BY_ID, set_module_enabled
+
+        spec = MODULES_BY_ID.get(mod_id)
+        if not spec or spec.category != "extra":
+            return False, f"Неизвестный или системный модуль: {mod_id}.", None, None
+        try:
+            enabled = _parse_bool(raw_value)
+        except ValueError as e:
+            return False, f"Неверное значение для {mod_id}: {e}.", None, None
+        set_module_enabled(mod_id, enabled)
+        state = "включён" if enabled else "выключен"
+        return True, f"Модуль «{spec.title}» {state}.", norm, enabled
+
+    spec = AGENT_SETTING_SPECS.get(norm)
+    if not spec:
+        return False, f"Неизвестная настройка: {raw_key}.", None, None
+
+    try:
+        parsed = spec["parser"](raw_value)
+    except ValueError as e:
+        return False, f"Ошибка значения для {norm}: {e}.", None, None
+
+    target_key = spec.get("target_key", norm)
+    final_val = spec["transform"](parsed) if "transform" in spec else parsed
+    update_settings(**{target_key: final_val})
+
+    shown = f"{parsed} сек" if norm == "bubble_autohide_sec" else (
+        ("вкл" if parsed else "выкл") if isinstance(parsed, bool) else str(parsed)
+    )
+    print(f"[Settings] Агент изменил {target_key} -> {final_val!r}")
+    return True, f"{spec['label']}: {shown}.", target_key, final_val
+
+
+def format_agent_settings_spec() -> str:
+    """Компактная шпаргалка доступных ключей и текущих значений для промпта."""
+    data = load_settings()
+    parts: list[str] = []
+    for key, spec in AGENT_SETTING_SPECS.items():
+        target = spec.get("target_key", key)
+        if target in data:
+            val = data[target]
+            if key == "bubble_autohide_sec" and isinstance(val, int):
+                val = val // 1000
+            parts.append(f"{key}={val}({spec['hint']})")
+        else:
+            parts.append(f"{key}({spec['hint']})")
+    return ", ".join(parts)

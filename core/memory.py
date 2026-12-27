@@ -1,7 +1,10 @@
+from datetime import datetime
 import json
+from pathlib import Path
 import threading
+from typing import Any
 
-from config import MEMORY_FILE
+from config import MEMORY_FILE, MEMORY_OLD_FILE
 
 _lock = threading.Lock()
 _last_synced_mtime: float = -1.0
@@ -23,12 +26,16 @@ def _get_mtime() -> float:
     return MEMORY_FILE.stat().st_mtime if MEMORY_FILE.exists() else 0.0
 
 
+def _write_json_atomic(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
 def _write_atomic(data: list[str]) -> None:
     global _last_synced_mtime
-    MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = MEMORY_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(MEMORY_FILE)
+    _write_json_atomic(MEMORY_FILE, data)
     _last_synced_mtime = _get_mtime()
 
 
@@ -42,6 +49,32 @@ def _read_list_unlocked() -> list[str]:
     except Exception as e:
         print(f"[Memory] Ошибка чтения memory.json: {e}")
     return []
+
+
+def _read_archives_unlocked() -> list[dict[str, Any]]:
+    if not MEMORY_OLD_FILE.exists():
+        return []
+    try:
+        raw = json.loads(MEMORY_OLD_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return []
+        if raw and all(isinstance(x, str) for x in raw):
+            return [{"archived_at": "legacy", "facts": [x.strip() for x in raw if x.strip()]}]
+        snapshots: list[dict[str, Any]] = []
+        for entry in raw:
+            if isinstance(entry, dict) and isinstance(entry.get("facts"), list):
+                facts = [str(x).strip() for x in entry["facts"] if str(x).strip()]
+                if facts:
+                    snapshots.append(
+                        {
+                            "archived_at": str(entry.get("archived_at", "unknown")),
+                            "facts": facts,
+                        }
+                    )
+        return snapshots
+    except Exception as e:
+        print(f"[Memory] Ошибка чтения memory_old.json: {e}")
+        return []
 
 
 def _ensure_unlocked() -> list[str]:
@@ -62,6 +95,11 @@ def load_facts() -> list[str]:
         return _ensure_unlocked()
 
 
+def load_archives() -> list[dict[str, Any]]:
+    with _lock:
+        return _read_archives_unlocked()
+
+
 def mark_memory_synced() -> None:
     global _last_synced_mtime
     _last_synced_mtime = _get_mtime()
@@ -74,6 +112,15 @@ def was_modified_externally() -> bool:
     return abs(_get_mtime() - _last_synced_mtime) > 1e-6
 
 
+def _trim_to_limit(data: list[str]) -> list[str]:
+    if len(data) <= MAX_FACTS:
+        return data
+    pinned = [x for x in data if x in DEFAULT_TEMPLATE]
+    others = [x for x in data if x not in DEFAULT_TEMPLATE]
+    keep_others = max(0, MAX_FACTS - len(pinned))
+    return pinned + others[-keep_others:]
+
+
 def add_fact(fact: str) -> bool:
     clean = fact.strip()
     if not clean:
@@ -83,16 +130,30 @@ def add_fact(fact: str) -> bool:
         if any(x.lower() == clean.lower() for x in data):
             return False
 
-        data.append(clean)
-        if len(data) > MAX_FACTS:
-            pinned = [x for x in data if x in DEFAULT_TEMPLATE]
-            others = [x for x in data if x not in DEFAULT_TEMPLATE]
-            keep_others = max(0, MAX_FACTS - len(pinned))
-            data = pinned + others[-keep_others:]
-
+        data = _trim_to_limit(data + [clean])
         _write_atomic(data)
         print(f"[Memory] + Добавила (#{len(data)}): {clean}")
         return True
+
+
+def merge_facts(new_facts: list[str]) -> int:
+    """Пакетно добавляет новые факты без дублей (для модуля «Второй мозг»)."""
+    with _lock:
+        data = _ensure_unlocked()
+        existing_low = {x.lower() for x in data}
+        added = 0
+        for raw in new_facts:
+            clean = str(raw).strip()
+            if not clean or clean.lower() in existing_low:
+                continue
+            data.append(clean)
+            existing_low.add(clean.lower())
+            added += 1
+        if added:
+            data = _trim_to_limit(data)
+            _write_atomic(data)
+            print(f"[Memory] + Пакетно добавлено фактов: {added}")
+        return added
 
 
 def edit_fact(index: int, new_fact: str) -> bool:
@@ -131,6 +192,44 @@ def delete_facts(indices: list[int]) -> int:
         if removed:
             _write_atomic(data)
         return removed
+
+
+def archive_and_reset_memory() -> tuple[int, int]:
+    """Сохраняет текущий memory.json в memory_old.json и создаёт новый memory.json из шаблона."""
+    with _lock:
+        current = _read_list_unlocked()
+        archived_count = 0
+
+        if current and current != DEFAULT_TEMPLATE:
+            archives = _read_archives_unlocked()
+            if not archives or archives[-1]["facts"] != current:
+                snapshot = {
+                    "archived_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "facts": list(current),
+                }
+                archives.append(snapshot)
+                _write_json_atomic(MEMORY_OLD_FILE, archives)
+                archived_count = len(current)
+                print(f"[Memory] Архив обновлён: сохранено {archived_count} записей в {MEMORY_OLD_FILE.name}")
+            else:
+                print(f"[Memory] Такой снимок уже есть в {MEMORY_OLD_FILE.name} — пропуск дубля.")
+
+        fresh = list(DEFAULT_TEMPLATE)
+        _write_atomic(fresh)
+        print(f"[Memory] Создан новый memory.json ({len(fresh)} базовых записей).")
+        return archived_count, len(fresh)
+
+
+def restore_last_archive() -> int:
+    """Восстанавливает последний снимок из memory_old.json в memory.json."""
+    with _lock:
+        archives = _read_archives_unlocked()
+        if not archives:
+            return 0
+        restored = _trim_to_limit(list(archives[-1]["facts"]))
+        _write_atomic(restored)
+        print(f"[Memory] Восстановлено {len(restored)} записей из архива ({archives[-1]['archived_at']}).")
+        return len(restored)
 
 
 def format_memory_reminder() -> str:

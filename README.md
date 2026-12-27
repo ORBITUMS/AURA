@@ -1,9 +1,10 @@
 <div align="center">
 
-# AURA
+# AURA 5.0
 
-**Cross-Platform Desktop AI Overlay, Vision, Telegram Automation & Local Voice Pipeline**
+**Cross-Platform Modular Desktop AI Overlay, Vision, Automation & Local Voice Pipeline**
 
+![Version](https://img.shields.io/badge/version-5.0-111111?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-111111?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.12+-111111?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-PyQt6-111111?style=flat-square)
@@ -16,20 +17,24 @@
 
 ## Обзор
 
-**AURA** — кроссплатформенный (Linux и Windows) прозрачный аниме-оверлей поверх всех окон, объединяющий веб-автоматизацию DeepSeek, компьютерное зрение, полноценную работу с Telegram Web, управление музыкой/YouTube, долгосрочную память и локальный синтез речи. Приложение работает без платных LLM API-ключей, сохраняет контекст и настройки между перезапусками и подходит для любого пользователя (без зашитых имён и личных данных).
+**AURA 5.0** — кроссплатформенный (Linux и Windows) модульный аниме-оверлей поверх всех окон, объединяющий веб-автоматизацию DeepSeek, компьютерное зрение, управление мышью по координатной сетке, работу с Telegram Web, музыку (локальные файлы, YouTube, SoundCloud), локальные таймеры/заметки, двойную долгосрочную память, «Второй мозг» и офлайн-озвучку.
 
 ---
 
-## Возможности
+## Возможности AURA 5.0
 
-- **Frameless Overlay (PyQt6)** — прозрачное окно без рамок поверх всех окон, перетаскивание с запоминанием позиции, плавное автоскрытие реплик, 8 эмоциональных спрайтов и анимация сердечка.
-- **DeepSeek Session Engine & Multi-Step Actions** — постоянный профиль Chromium (`Patchright` / `Playwright`) с автоподбором User-Agent под ОС, автоотключением `DeepThink` / `Search`, инъекцией локального времени суток, сетевыми ретраями и восстановлением чата. Поддерживает цепочки до **4 действий подряд** (чтение других чатов, просмотр экрана, самозапуск следующего шага через `[SYS_CMD: next]`).
-- **Active Monitor Vision** — захват именно того монитора, на котором находится оверлей (нативный Qt-захват на Windows и Linux X11, автоматический фоллбек через `gnome-screenshot` / `spectacle` / `grim` с учётом HiDPI на Wayland). Работает как по кнопке глаза, так и **автономно** по просьбе пользователя (`[SYS_CMD: look_screen]`) — в том числе из Telegram.
-- **Telegram Web Automation & Chat Mode** — чтение истории любых чатов (`[TG_READ]`), разовая отправка (`[TG_SEND]`) и полноценный интерактивный **режим общения** (`[TG_CHAT_START]` / `[TG_CHAT_STOP]`). Аура умеет работать с одного аккаунта вместе с пользователем: отличает свои подписанные сообщения от сообщений пользователя и собеседников, отвечает всем, может сбегать в другой чат за информацией и вернуться обратно, а также выполнять системные команды прямо из Telegram.
-- **Structured Long-Term Memory (`memory.json`)** — нумерованная долгосрочная память с поддержкой добавления, редактирования и удаления записей самой моделью (`[MEM_ADD]`, `[MEM_EDIT]`, `[MEM_DEL]`). Оптимизирована по контексту: напоминания отправляются периодически (раз в 8 сообщений) или мгновенно при ручном редактировании файла / вызове команд.
-- **Пользовательские команды (`//` и `..`)** — инструкции для команд хранятся в `memory.json` и легко расширяются пользователем. Встроены по умолчанию: `//выкл` (самовыключение), `//стоп` (остановка музыки и режима общения в ТГ), `//статистика`, `//стабильность` и игривая пасхалка на команды с `..`.
-- **Music, YouTube & PC Control** — локальный плеер (`assets/music/`), поиск и воспроизведение с YouTube через `yt-dlp` + `ffplay` / `mpv` (мини-окно с видео или режим «только звук», поддержка куки браузера), управление системными плеерами (медиа-клавиши на Windows, `playerctl` на Linux) и запуск VS Code.
-- **Local Audio & Voice Conversion** — офлайн-озвучка через `Silero TTS v4` (`CPU`) с нормализацией чисел (`num2words`), динамическим подключением `RVC v2` моделей (`.pth` / `.index`), настройкой громкости и тона (pitch), эмоциональными `ffmpeg`-эффектами и опциональной поддержкой `ElevenLabs` / `Fish Audio`.
+- **Мастер первого запуска (`SetupWizard`)** — автоматическое сканирование программ на ПК (`VS Code`, `FFmpeg`, `MPV`, `yt-dlp`, микрофон, `pyautogui`), выбор имени помощницы и подключение нужных модулей. В промпт попадают только команды, реально работающие на текущей системе.
+- **Модульная архитектура (`core/module_manager.py`)**:
+  - *Базовые (взаимоисключающие):* `DeepSeek Web (Chromium)` или `Своя LLM + свой API голоса` (заглушка).
+  - *Дополнительные:* `Telegram Web`, `Режим стрима (1 мин)`, `Второй мозг`, `Голосовой ввод + отклик по имени`, `Таймеры и заметки`, `Реакция на бездействие`, `SoundCloud`, `Управление мышью по экрану`, `Мониторинг ресурсов ПК`.
+  - *Расширенные:* `UNO` (заглушка).
+- **Стабильный PyQt6-оверлей + боковое окно (`LongTextPanel`)** — фиксированный слот баббла (спрайт не прыгает при длинных ответах и не моргает на Windows), 9 спрайтов эмоций (включая `explain.png`), отдельная выдвижная панель слева/справа для больших ответов с копированием, кнопка мгновенного скриншота и «красный глазик» с настраиваемой задержкой (1–10 сек).
+- **Второй мозг (`modules/second_brain.py`)** — раз в `50 / 75 / 100` ответов открывает вторую вкладку DeepSeek, сжимает историю диалога, переносит новые факты в `memory.json` и запускает чистый чат с сохранением контекста.
+- **Двойная память и самонастройка** — при сбросе чата текущая `memory.json` архивируется в `memory_old.json` с отметкой времени (можно восстановить из меню). Помощница сама меняет свои настройки и модули по просьбе пользователя через `[SET_OPT]`.
+- **Telegram Web (командный режим + inline-боты)** — в режиме общения отправка идёт строго через `[TG_SAY]`, чтение до 30 сообщений (`[TG_READ]`), а раз в 3–10 сообщений модель может разбавлять чат через `@gif`, `@pic`, `@vid`, `@sticker` и `@wiki`.
+- **Таймеры, заметки и бездействие** — локальные таймеры срабатывают без обращения к DeepSeek (3 случайные реплики), заметки хранятся в `notes.json` с ежечасной проверкой, а через 10 минут тишины помощница отправляет случайную реплику.
+- **Управление экраном (`modules/screen_control.py`)** — координатная сетка `A1..L8` поверх скриншота, клики мышкой, ввод текста, горячие клавиши и самопроверка результата через повторный скриншот.
+- **Голосовой ввод, TTS / RVC и медиа** — ввод с микрофона, фоновый отклик на текущее имя, локальный `Silero TTS v4` + `RVC v2`, YouTube (`browser` / `ffplay` / `mpv`), SoundCloud (`sc_play`) и мониторинг `CPU / RAM / GPU` прямо в меню настроек.
 
 ---
 
@@ -37,35 +42,50 @@
 
 ```text
 .
-├── main.py                  # Точка входа, инициализация QApplication и обработка Ctrl+C
-├── config.py                # Пути, системный промпт, параметры TTS/RVC, Telegram, YouTube и UI
-├── requirements.txt         # Зависимости Python
+├── main.py                      # Точка входа: SetupWizard при первом запуске -> WaifuOverlay
+├── config.py                    # Пути и значения по умолчанию
+├── requirements.txt             # Зависимости Python
+├── AGENTS.md                    # Техническая карта проекта для ИИ-ассистентов
 ├── core/
-│   ├── deepseek_client.py   # Клиент DeepSeek, парсинг эмоций/тегов, многошаговая логика и память
-│   ├── telegram_web.py      # Автоматизация Telegram Web K (поиск, чтение, отправка, режим чата)
-│   ├── memory.py            # Потокобезопасная работа с memory.json (CRUD, шаблон команд, синхронизация)
-│   ├── system_control.py    # Кроссплатформенное управление ПК, музыкой и YouTube (yt-dlp + ffplay/mpv)
-│   ├── settings.py          # Потокобезопасное хранение настроек в browser_profile/settings.json
-│   └── tts.py               # VoiceEngine: Silero TTS, RVC v2, эмоциональные FX, облачные TTS
+│   ├── module_manager.py        # Реестр модулей, автопроверка ПК, имя помощницы
+│   ├── prompts.py               # Динамический системный промпт, триггеры, случайные реплики
+│   ├── settings.py              # Потокобезопасные настройки + парсер [SET_OPT]
+│   ├── memory.py                # Двойная память: memory.json + архив memory_old.json
+│   ├── deepseek_client.py       # Ядро DeepSeek, маршрутизация команд, Второй мозг
+│   ├── telegram_web.py          # Telegram Web K: чтение, отправка, inline-боты (@gif/@sticker/...)
+│   ├── system_control.py        # Кроссплатформенное управление ПК, музыкой, YouTube и SoundCloud
+│   └── tts.py                   # VoiceEngine: Silero TTS, RVC v2, эмоциональные FX
+├── modules/
+│   ├── api_llm.py               # [Базовый, заглушка] Своя LLM + свой API голоса
+│   ├── second_brain.py          # Сжатие диалога во 2-й вкладке и перенос фактов в память
+│   ├── voice_input.py           # Микрофон (STT) и фоновый отклик по имени (wake-word)
+│   ├── timers_notes.py          # Локальные таймеры и список дел/заметок
+│   ├── idle_chat.py             # Реакция на бездействие пользователя
+│   ├── soundcloud.py            # Поиск и воспроизведение треков SoundCloud
+│   ├── screen_control.py        # Координатная сетка A1..L8 и управление мышью/клавиатурой
+│   ├── resource_monitor.py      # Мониторинг CPU / RAM / GPU
+│   └── uno_pro.py               # [Платный, заглушка] UNO
 ├── ui/
-│   └── overlay.py           # PyQt6-оверлей, BrainWorker, захват экрана, структурированное меню настроек
+│   ├── overlay.py               # Основной PyQt6-оверлей, BrainWorker и меню настроек
+│   ├── setup_wizard.py          # Стартовое окно настройки ПК, модулей и титров (Apex • Nightshot)
+│   └── long_text_panel.py       # Боковая панель (слева/справа) для больших ответов
 ├── assets/
-│   ├── sprites/             # PNG-спрайты эмоций (neutral, happy, sad, shy, angry, love, surprised, wink, heart)
-│   ├── rvc/                 # Локальные модели RVC v2 (.pth / .index) — не включены в репозиторий
-│   ├── music/               # Локальные аудиофайлы для плеера — не включены в репозиторий
-│   └── models/              # Кэш весов Silero (v4_ru.pt) — загружается автоматически
-└── browser_profile/         # Профиль Chromium, settings.json, memory.json, last_chat_url.txt (в .gitignore)
+│   ├── sprites/                 # neutral, happy, sad, shy, angry, love, surprised, wink, explain, heart (.png)
+│   ├── rvc/                     # Локальные модели RVC v2 (.pth / .index) — не в репозитории
+│   ├── music/                   # Локальные аудиофайлы — не в репозитории
+│   └── models/                  # Кэш Silero (v4_ru.pt) — загружается автоматически
+└── browser_profile/             # Профиль Chromium, settings.json, memory.json, memory_old.json, notes.json, timers.json
 ```
 
 ---
 
 ## Требования
 
-- **ОС:** Linux (X11 / Wayland, протестировано на Ubuntu 24.04 LTS) или Windows 10 / 11
+- **ОС:** Linux (X11 / Wayland, Ubuntu 24.04 LTS) или Windows 10 / 11
 - **Python:** `3.12+`
 - **Системные утилиты:**
-  - **Общие:** `ffmpeg` (включая `ffplay`, должен быть в `PATH`), `mpv` (опционально, для YouTube)
-  - **Только Linux:** `gnome-screenshot` (или `spectacle` / `grim` для Wayland), `playerctl` (опционально, для управления системными плеерами)
+  - **Общие:** `ffmpeg` (`ffplay` в `PATH`), `mpv` (опционально)
+  - **Только Linux:** `gnome-screenshot` (или `spectacle` / `grim` для Wayland), `playerctl` (опционально), `portaudio19-dev` (если нужен голосовой ввод `PyAudio`)
 
 ---
 
@@ -74,14 +94,11 @@
 ### Linux (Ubuntu / Debian)
 
 ```bash
-# 1. Клонирование репозитория
 git clone https://github.com/ORBITUMS/AURA.git
 cd AURA
 
-# 2. Системные зависимости
 sudo apt update && sudo apt install -y ffmpeg gnome-screenshot mpv playerctl
 
-# 3. Виртуальное окружение и зависимости Python
 python3 -m venv .venv
 source .venv/bin/activate
 
@@ -90,22 +107,23 @@ pip install -r requirements.txt
 pip install --force-reinstall --no-deps torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
 patchright install chromium
 
-# 4. Запуск
+# Опционально для голосового ввода (микрофон):
+# sudo apt install -y portaudio19-dev && pip install PyAudio
+
 python main.py
 ```
 
 ### Windows 10 / 11 (PowerShell)
 
 ```powershell
-# 1. Клонирование репозитория
 git clone https://github.com/ORBITUMS/AURA.git
 cd AURA
 
-# 2. Установка ffmpeg (после установки перезапустите терминал, чтобы обновился PATH)
+# Установка ffmpeg (после установки перезапустите терминал)
 winget install Gyan.FFmpeg
 
-# 3. Виртуальное окружение и зависимости Python
 py -3.12 -m venv .venv
+# Если PowerShell блокирует скрипты: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 .\.venv\Scripts\Activate.ps1
 
 pip install --upgrade "pip>=24" "setuptools<=80.6.0"
@@ -113,55 +131,78 @@ pip install -r requirements.txt
 pip install --force-reinstall --no-deps torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
 patchright install chromium
 
-# 4. Запуск (с консолью для логов или без окна консоли)
+# Опционально для голосового ввода:
+# pip install PyAudio
+
+# Запуск (с консолью или в фоне без консоли):
 python main.py
 # или:
 pythonw main.py
 ```
 
-> При первом запуске Chromium откроется в видимом режиме с вкладками **DeepSeek** и **Telegram Web** для авторизации. После входа снимите галочку **ПКМ → Настройки → Показывать браузер (Chromium)**, чтобы перевести браузер в фоновый режим.
->
-> **Важно:** папка `browser_profile/` содержит ваши куки, настройки и `memory.json` — убедитесь, что она добавлена в `.gitignore` перед публикацией форка.
+> **Совет для Windows (если `pyworld` требует C++ Build Tools):** установите готовый wheel без компилятора:
+> ```powershell
+> pip install pyworld-prebuilt soundfile "transformers<5" av faiss-cpu librosa praat-parselmouth scipy tqdm ffmpeg-python torchcrepe torchfcpe resampy pydub einops local-attention typeguard==4.2.0
+> pip install --no-deps infer_rvc_python
+> ```
 
 ---
 
-## Конфигурация
+## Автозапуск при старте системы
 
-Большинство параметров переключается прямо из контекстного меню (**ПКМ → Настройки**), а значения по умолчанию задаются в `config.py`:
+### Linux (XDG Autostart — Ubuntu / GNOME / KDE)
 
-| Параметр                             | Описание                                                                             |
-| :----------------------------------- | :----------------------------------------------------------------------------------- |
-| `HEADLESS`                           | Режим браузера по умолчанию (`True` — скрытый, `False` — видимый)                    |
-| `MEMORY_REMIND_EVERY`                | Интервал напоминания памяти в сообщениях (по умолчанию `8`)                          |
-| `TG_CHAT_DEFAULT_MINUTES`            | Длительность режима общения в Telegram по умолчанию (`10` мин)                       |
-| `TG_CHAT_HISTORY_LIMIT`              | Глубина чтения истории чата Telegram (`15` сообщений)                                |
-| `TG_PREFIX_TEXT`                     | Подпись Ауры в Telegram (5 пресетов + свой вариант в меню)                           |
-| `YT_PLAYER` / `YT_AUDIO_ONLY`        | Плеер YouTube (`"ffplay"` или `"mpv"`) и режим «только звук»                         |
-| `YT_COOKIES_BROWSER`                 | Браузер для куки `yt-dlp` (`"firefox"`, `"chrome"`, `"edge"`, `"chromium"` или `""`) |
-| `TTS_BACKEND`                        | Движок озвучки: `"silero"` (локально + RVC), `"elevenlabs"` или `"fish"`             |
-| `RVC_PITCH_SHIFT` / `RVC_INDEX_RATE` | Сдвиг тона RVC в полутонах и влияние `.index`-файла                                  |
-| `BUBBLE_AUTOHIDE_MS`                 | Таймер автоскрытия баббла реплик (`20_000` мс; `0` — не скрывать)                    |
+Создайте файл `~/.config/autostart/aura.desktop` (замените `/home/USER/AURA` на свой путь к папке проекта):
 
-### Подключение RVC-моделей и музыки
+```bash
+mkdir -p ~/.config/autostart
+cat << 'EOF' > ~/.config/autostart/aura.desktop
+[Desktop Entry]
+Type=Application
+Name=AURA
+Comment=Desktop AI Overlay
+Exec=/home/USER/AURA/.venv/bin/python /home/USER/AURA/main.py
+Path=/home/USER/AURA
+Terminal=false
+X-GNOME-Autostart-enabled=true
+EOF
+```
 
-- **Голоса RVC:** поместите файлы `.pth` (и опционально `.index`) в `assets/rvc/` или в подпапки `assets/rvc/<ModelName>/`. Они автоматически появятся в **ПКМ → Настройки → Голос (TTS / RVC) → Пресет голоса**.
-- **Локальная музыка:** положите `.mp3` / `.wav` / `.ogg` файлы в `assets/music/`.
+Чтобы отключить автозапуск, просто удалите `~/.config/autostart/aura.desktop`.
+
+### Windows 10 / 11 (папка «Автозагрузка» без чёрного окна консоли)
+
+1. Нажмите `Win + R`, введите `shell:startup` и нажмите **Enter** — откроется папка автозагрузки.
+2. Создайте внутри неё файл `start_aura.vbs` (укажите свой путь к папке `AURA`):
+
+```vbscript
+Set WshShell = CreateObject("WScript.Shell")
+WshShell.CurrentDirectory = "C:\Path\To\AURA"
+WshShell.Run """C:\Path\To\AURA\.venv\Scripts\pythonw.exe"" ""C:\Path\To\AURA\main.py""", 0, False
+```
+
+3. Перезагрузите ПК (или дважды кликните `start_aura.vbs` для проверки) — AURA запустится автоматически в фоне без окна консоли.
+
+*(Альтернатива: Планировщик заданий Windows → Создать задачу → Триггер «При входе в систему» → Действие: `pythonw.exe`, аргумент `main.py`, рабочая папка `C:\Path\To\AURA`.)*
 
 ---
 
-## Управление и команды
+## Подключение голосов RVC и музыки
 
-- **ЛКМ + перетаскивание** — перемещение оверлея по экрану (позиция сохраняется автоматически).
-- **Enter** — отправка текстового сообщения.
-- **Кнопка глаза** — ручной скриншот текущего монитора и отправка вместе с текстом.
-- **Команды в чате и Telegram:**
-  - `//выкл` — попрощаться и закрыть приложение.
-  - `//стоп` — остановить музыку и выйти из режима общения в Telegram.
-  - `//статистика` — развёрнутый итог и мысли по текущему диалогу.
-  - `//стабильность` — честная оценка от 1 до 10, насколько собеседник достал Ауру.
-  - Свои команды с префиксом `//` можно в любой момент дописать в `browser_profile/memory.json`.
-- **ПКМ → Настройки** — 4 раздела:
-  1. **Голос (TTS / RVC)** — вкл/выкл, пресет, громкость, тон RVC, аудио-эффекты эмоций.
-  2. **Музыка и YouTube** — громкость, плеер (`ffplay` / `mpv`), режим «только звук», размер окна, куки браузера.
-  3. **Telegram** — доступ, автономная отправка, подпись и её стиль, длительность режима общения, глубина истории, открытие Telegram Web.
-  4. **Память и интерфейс** — долгосрочная память, открытие `memory.json`, автоскрытие баббла, видимость Chromium, сброс чата и выход.
+- **Голоса RVC:** положите `.pth` (и опционально `.index`) в `assets/rvc/` (можно открыть прямо из **ПКМ → Настройки → Голос → Открыть папку голосов**). Файл `rmvpe.pt` (веса определения тона для RVC) хранится в корне проекта и скачивается автоматически при первом запуске RVC.
+- **Локальная музыка:** положите `.mp3`, `.wav`, `.ogg`, `.flac` в `assets/music/`.
+
+---
+
+## Команды и управление
+
+- **ЛКМ + перетаскивание** — перемещение оверлея (позиция сохраняется автоматически).
+- **Кнопка микрофона** — голосовой ввод (при включённом модуле `Голосовой ввод`).
+- **Белый глазик / Красный глазик** — мгновенный скриншот / скриншот с настраиваемой задержкой (1–10 сек).
+- **Команды в чате и Telegram:** `//выкл`, `//стоп`, `//статистика`, `//стабильность`, а также естественные просьбы («поставь таймер на 5 минут», «запиши дело ...», «включи на SoundCloud ...», «смени громкость голоса на 60», «кликни по кнопке ...»).
+
+---
+
+<div align="center">
+<sub>Powered by Apex • Nightshot</sub>
+</div>
