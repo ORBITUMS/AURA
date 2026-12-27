@@ -1,10 +1,10 @@
 <div align="center">
 
-# AURA 5.0
+# AURA 5.1
 
 **Cross-Platform Modular Desktop AI Overlay, Vision, Automation & Local Voice Pipeline**
 
-![Version](https://img.shields.io/badge/version-5.0-111111?style=flat-square)
+![Version](https://img.shields.io/badge/version-5.1-111111?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-111111?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.12+-111111?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-PyQt6-111111?style=flat-square)
@@ -17,11 +17,11 @@
 
 ## Обзор
 
-**AURA 5.0** — кроссплатформенный (Linux и Windows) модульный аниме-оверлей поверх всех окон, объединяющий веб-автоматизацию DeepSeek, компьютерное зрение, управление мышью по координатной сетке, работу с Telegram Web, музыку (локальные файлы, YouTube, SoundCloud), локальные таймеры/заметки, двойную долгосрочную память, «Второй мозг» и офлайн-озвучку.
+**AURA 5.1** — кроссплатформенный (Linux и Windows) модульный аниме-оверлей поверх всех окон, объединяющий веб-автоматизацию DeepSeek, компьютерное зрение, управление мышью по координатной сетке, работу с Telegram Web, музыку (локальные файлы, YouTube, SoundCloud), локальные таймеры/заметки, двойную долгосрочную память, «Второй мозг» и офлайн-озвучку.
 
 ---
 
-## Возможности AURA 5.0
+## Возможности AURA 5.1
 
 - **Мастер первого запуска (`SetupWizard`)** — автоматическое сканирование программ на ПК (`VS Code`, `FFmpeg`, `MPV`, `yt-dlp`, микрофон, `pyautogui`), выбор имени помощницы и подключение нужных модулей. В промпт попадают только команды, реально работающие на текущей системе.
 - **Модульная архитектура (`core/module_manager.py`)**:
@@ -107,9 +107,13 @@ pip install -r requirements.txt
 pip install --force-reinstall --no-deps torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
 patchright install chromium
 
-# Опционально для голосового ввода (микрофон):
-# sudo apt install -y portaudio19-dev && pip install PyAudio
+# Полная установка ВСЕХ зависимостей (включая микрофон, мышь и мониторинг):
+sudo apt install -y portaudio19-dev python3-dev x11-xserver-utils
+pip install PyAudio
+# Разрешить управление мышью (pyautogui) в текущей X11-сессии:
+xhost +local: || true
 
+python -c "print('[HAPPY] Хи-хи, все зависимости AURA 5.1 установлены — OK! <3')"
 python main.py
 ```
 
@@ -131,8 +135,10 @@ pip install -r requirements.txt
 pip install --force-reinstall --no-deps torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
 patchright install chromium
 
-# Опционально для голосового ввода:
-# pip install PyAudio
+# Полная установка для микрофона и всех модулей:
+pip install PyAudio
+
+python -c "print('[HAPPY] Хи-хи, все зависимости AURA 5.1 установлены — OK! <3')"
 
 # Запуск (с консолью или в фоне без консоли):
 python main.py

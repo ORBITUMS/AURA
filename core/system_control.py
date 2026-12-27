@@ -1,7 +1,10 @@
+import json
 import os
 import re
 import shutil
 import signal
+import socket
+import tempfile
 import subprocess
 import sys
 import threading
@@ -117,6 +120,7 @@ class SystemController:
         self._proc: subprocess.Popen | None = None
         self._yt_proc: subprocess.Popen | None = None
         self._paused: bool = False
+        self._mpv_ipc: str = str(Path(tempfile.gettempdir()) / f'aura_mpv_{os.getpid()}.sock')
         self._manual_stop: bool = False
 
         self._ffplay = _find_binary("ffplay")
@@ -141,11 +145,61 @@ class SystemController:
         except Exception:
             return 40
 
-    # --- Настройки (вызываются из меню) ---
+    # --- Настройки ---
+
+    def _apply_live_volume(self, volume: int) -> None:
+        """Меняет громкость прямо во время воспроизведения (SoundCloud, YouTube, музыка)."""
+        # 1. Живая смена громкости в mpv через Unix IPC-сокет
+        if not IS_WINDOWS and self._mpv_ipc and Path(self._mpv_ipc).exists():
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.5)
+                    s.connect(self._mpv_ipc)
+                    cmd = json.dumps({"command": ["set_property", "volume", int(volume)]}) + "\n"
+                    s.sendall(cmd.encode("utf-8"))
+                    print(f"[Music] Живая громкость (mpv IPC) -> {volume}%")
+                    return
+            except Exception as e:
+                print(f"[Music] mpv IPC недоступен: {e}")
+
+        # 2. Резерв для Linux (PulseAudio / PipeWire-Pulse): ищем поток по PID или имени бинарника ffplay/mpv
+        if sys.platform.startswith("linux") and self._proc and self._proc.poll() is None:
+            pactl = shutil.which("pactl")
+            if pactl:
+                try:
+                    pid_str = str(self._proc.pid)
+                    res = subprocess.run(
+                        [pactl, "list", "sink-inputs"],
+                        capture_output=True,
+                        text=True,
+                        timeout=1.5,
+                        check=False,
+                    )
+                    blocks = res.stdout.split("Sink Input #")[1:]
+                    for blk in blocks:
+                        sid = blk.splitlines()[0].strip()
+                        low_blk = blk.lower()
+                        if (
+                            f'application.process.id = "{pid_str}"' in blk
+                            or 'application.process.binary = "ffplay"' in low_blk
+                            or 'application.process.binary = "mpv"' in low_blk
+                            or 'application.name = "ffplay"' in low_blk
+                        ):
+                            subprocess.run(
+                                [pactl, "set-sink-input-volume", sid, f"{int(volume)}%"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=1.0,
+                                check=False,
+                            )
+                            print(f"[Music] Живая громкость (pactl #{sid}) -> {volume}%")
+                except Exception as e:
+                    print(f"[Music] pactl ошибка: {e}")
 
     def set_volume(self, volume: int) -> None:
         self.volume = self._clamp_volume(volume)
         update_settings(music_volume=self.volume)
+        self._apply_live_volume(self.volume)
         print(f"[Music] Громкость: {self.volume}%")
 
     def set_yt_player(self, player: str) -> None:
@@ -204,6 +258,11 @@ class SystemController:
         self._proc = None
         self._yt_proc = None
         self._paused = False
+        if not IS_WINDOWS and self._mpv_ipc:
+            try:
+                Path(self._mpv_ipc).unlink(missing_ok=True)
+            except Exception:
+                pass
 
     def _pause_running_locked(self, suspend: bool) -> None:
         for p in (self._proc, self._yt_proc):
@@ -319,7 +378,6 @@ class SystemController:
         return None, None
 
     def _search_youtube_fast(self, query: str) -> tuple[str | None, str | None]:
-        """Находит ID и название первого видео (HTTP за ~0.5 сек, при неудаче — через yt-dlp)."""
         vid, title = self._search_youtube_http(query)
         if vid:
             return vid, title
@@ -357,121 +415,11 @@ class SystemController:
             print(f"[YouTube] Ошибка поиска: {e}")
         return None, None
 
-    def _resolve_stream_url(self, watch_url: str, fmt: str) -> str | None:
-        """Получает прямую ссылку на поток; если куки браузера не сработали, повторяет без них."""
-        attempts: list[str] = []
-        if self.yt_cookies_browser:
-            attempts.append(self.yt_cookies_browser)
-        attempts.append("")
-
-        for cookies_browser in attempts:
-            cmd = [
-                sys.executable,
-                "-m",
-                "yt_dlp",
-                "--no-playlist",
-                "--no-warnings",
-                "-f",
-                fmt,
-                "-g",
-            ]
-            if self._deno:
-                cmd.extend(["--js-runtimes", "deno"])
-            elif self._node:
-                cmd.extend(["--js-runtimes", "node"])
-            if cookies_browser:
-                cmd.extend(["--cookies-from-browser", cookies_browser])
-            cmd.append(watch_url)
-
-            try:
-                res = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=25,
-                    check=False,
-                    **_popen_kwargs(hide_window=True),
-                )
-                urls = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("http")]
-                if res.returncode == 0 and urls:
-                    return urls[0]
-                if res.stderr.strip():
-                    tag = f"cookies={cookies_browser}" if cookies_browser else "no-cookies"
-                    print(f"[YouTube yt-dlp ({tag})] {res.stderr.strip()}")
-            except Exception as e:
-                print(f"[YouTube yt-dlp] Ошибка получения потока: {e}")
-
-        return None
-
-    def _play_soundcloud(self, query: str) -> tuple[bool, str]:
-        from modules.soundcloud import build_search_url, search_soundcloud
-
-        q = query.strip()
-        if not q:
-            return False, "Не указан запрос для SoundCloud."
-
-        title, webpage_url, stream_url = search_soundcloud(q)
-        if not webpage_url:
-            self._open_url(build_search_url(q))
-            return True, f"Открыла поиск SoundCloud: {q}"
-
-        title = title or q
-        if not self._ffplay:
-            self._ffplay = _find_binary("ffplay")
-        if not self._mpv:
-            self._mpv = _find_binary("mpv")
-
-        if not stream_url or not (self._ffplay or self._mpv):
-            self._open_url(webpage_url)
-            return True, f"Включила SoundCloud в браузере: {title}"
-
-        use_mpv = (self.yt_player == "mpv" and self._mpv) or (not self._ffplay and self._mpv)
-        if use_mpv:
-            player_cmd = [
-                self._mpv,
-                "--no-video",
-                "--no-terminal",
-                f"--volume={self.volume}",
-                f"--force-media-title=AURA SC — {title}",
-                stream_url,
-            ]
-        else:
-            player_cmd = [
-                self._ffplay,
-                "-nodisp",
-                "-autoexit",
-                "-loglevel",
-                "error",
-                "-reconnect",
-                "1",
-                "-reconnect_streamed",
-                "1",
-                "-reconnect_delay_max",
-                "5",
-                "-volume",
-                str(self.volume),
-                stream_url,
-            ]
-
-        with self._lock:
-            self._manual_stop = True
-            self._kill_proc_locked()
-            self._manual_stop = False
-            self._proc = subprocess.Popen(
-                player_cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                **_popen_kwargs(hide_window=True),
-            )
-
-        return True, f"Включила на SoundCloud: {title}"
-    
     def _play_youtube(self, query: str) -> tuple[bool, str]:
         q = query.strip()
         if not q:
             return False, "Не указан запрос для YouTube."
 
-        # Сначала всегда ищем конкретный ролик, чтобы сразу запускать видео, а не поиск
         video_id, title = self._search_youtube_fast(q)
         if not video_id:
             encoded = urllib.parse.quote_plus(q)
@@ -496,15 +444,31 @@ class SystemController:
 
         w, h = self._parse_win_size()
         fmt = (
-            "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
+            "bestaudio[ext=m4a]/bestaudio/best"
             if self.yt_audio_only
-            else "18/best[ext=mp4][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]/best"
+            else "18/best[ext=mp4][height<=720][vcodec!=none][acodec!=none]/best[height<=720]/best"
         )
 
-        stream_url = self._resolve_stream_url(watch_url, fmt)
-        if not stream_url:
-            self._open_url(watch_url)
-            return True, f"Включила в браузере: {title}"
+        # Пайп yt-dlp -> player полностью исключает ошибку 403 Forbidden (YouTube проверяет заголовки/куки)
+        yt_cmd = [
+            sys.executable,
+            "-m",
+            "yt_dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "-q",
+            "-f",
+            fmt,
+            "-o",
+            "-",
+        ]
+        if self._deno:
+            yt_cmd.extend(["--js-runtimes", "deno"])
+        elif self._node:
+            yt_cmd.extend(["--js-runtimes", "node"])
+        if self.yt_cookies_browser:
+            yt_cmd.extend(["--cookies-from-browser", self.yt_cookies_browser])
+        yt_cmd.append(watch_url)
 
         use_mpv = (self.yt_player == "mpv" and self._mpv) or (not self._ffplay and self._mpv)
         if use_mpv:
@@ -514,22 +478,17 @@ class SystemController:
                 f"--autofit={w}x{h}",
                 f"--force-media-title=AURA — {title}",
                 "--no-terminal",
+                *([] if IS_WINDOWS else [f"--input-ipc-server={self._mpv_ipc}"]),
+                "-",
             ]
             if self.yt_audio_only:
-                player_cmd.append("--no-video")
-            player_cmd.append(stream_url)
+                player_cmd.insert(-1, "--no-video")
         else:
             player_cmd = [
                 self._ffplay,
                 "-autoexit",
                 "-loglevel",
                 "error",
-                "-reconnect",
-                "1",
-                "-reconnect_streamed",
-                "1",
-                "-reconnect_delay_max",
-                "5",
                 "-volume",
                 str(self.volume),
             ]
@@ -537,30 +496,149 @@ class SystemController:
                 player_cmd.append("-nodisp")
             else:
                 player_cmd.extend(["-x", str(w), "-y", str(h), "-window_title", f"AURA — {title}"])
-            player_cmd.append(stream_url)
+            player_cmd.extend(["-i", "pipe:0"])
 
         with self._lock:
             self._manual_stop = True
             self._kill_proc_locked()
             self._manual_stop = False
 
+            yt_proc = subprocess.Popen(
+                yt_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **_popen_kwargs(hide_window=True),
+            )
             player_proc = subprocess.Popen(
                 player_cmd,
+                stdin=yt_proc.stdout,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 **_popen_kwargs(hide_window=True),
             )
+            if yt_proc.stdout:
+                yt_proc.stdout.close()
+            self._yt_proc = yt_proc
             self._proc = player_proc
 
-        def _log_stderr(proc: subprocess.Popen) -> None:
-            if not proc.stderr:
-                return
-            err = proc.stderr.read().decode("utf-8", errors="ignore").strip()
-            if err:
-                print(f"[YouTube player] {err}")
+        def _watch_pipe(yp: subprocess.Popen, pp: subprocess.Popen) -> None:
+            pp.wait()
+            err_p = pp.stderr.read().decode("utf-8", errors="ignore").strip() if pp.stderr else ""
+            if yp.poll() is None:
+                try:
+                    yp.terminate()
+                except Exception:
+                    pass
+            err_y = yp.stderr.read().decode("utf-8", errors="ignore").strip() if yp.stderr else ""
+            if err_y:
+                print(f"[YouTube yt-dlp] {err_y}")
+            if err_p:
+                print(f"[YouTube player] {err_p}")
 
-        threading.Thread(target=_log_stderr, args=(player_proc,), daemon=True).start()
+        threading.Thread(target=_watch_pipe, args=(yt_proc, player_proc), daemon=True).start()
         return True, f"Включила: {title}"
+
+    def _play_soundcloud(self, query: str) -> tuple[bool, str]:
+        from modules.soundcloud import build_search_url, search_soundcloud
+
+        q = query.strip()
+        if not q:
+            return False, "Не указан запрос для SoundCloud."
+
+        title, webpage_url, _stream_url = search_soundcloud(q)
+        if not webpage_url:
+            self._open_url(build_search_url(q))
+            return True, f"Открыла поиск SoundCloud: {q}"
+
+        title = title or q
+        if not self._ffplay:
+            self._ffplay = _find_binary("ffplay")
+        if not self._mpv:
+            self._mpv = _find_binary("mpv")
+
+        if not (self._mpv or self._ffplay):
+            self._open_url(webpage_url)
+            return True, f"Включила SoundCloud в браузере: {title}"
+
+        # Пайп yt-dlp -> mpv/ffplay: стабильно играет SoundCloud HLS/MP3 и поддерживает живую громкость
+        yt_cmd = [
+            sys.executable,
+            "-m",
+            "yt_dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "-q",
+            "-f",
+            "bestaudio/best",
+            "-o",
+            "-",
+            webpage_url,
+        ]
+
+        use_mpv = bool(self._mpv)
+        if use_mpv:
+            player_cmd = [
+                self._mpv,
+                "--no-video",
+                "--no-terminal",
+                "--cache=yes",
+                *([] if IS_WINDOWS else [f"--input-ipc-server={self._mpv_ipc}"]),
+                f"--volume={self.volume}",
+                f"--force-media-title=AURA SC — {title}",
+                "-",
+            ]
+        else:
+            player_cmd = [
+                self._ffplay,
+                "-nodisp",
+                "-autoexit",
+                "-loglevel",
+                "error",
+                "-volume",
+                str(self.volume),
+                "-i",
+                "pipe:0",
+            ]
+
+        with self._lock:
+            self._manual_stop = True
+            self._kill_proc_locked()
+            self._manual_stop = False
+
+            yt_proc = subprocess.Popen(
+                yt_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **_popen_kwargs(hide_window=True),
+            )
+            player_proc = subprocess.Popen(
+                player_cmd,
+                stdin=yt_proc.stdout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                **_popen_kwargs(hide_window=True),
+            )
+            if yt_proc.stdout:
+                yt_proc.stdout.close()
+            self._yt_proc = yt_proc
+            self._proc = player_proc
+
+        def _watch_sc(yp: subprocess.Popen, pp: subprocess.Popen) -> None:
+            pp.wait()
+            err_p = pp.stderr.read().decode("utf-8", errors="ignore").strip() if pp.stderr else ""
+            if yp.poll() is None:
+                try:
+                    yp.terminate()
+                except Exception:
+                    pass
+            err_y = yp.stderr.read().decode("utf-8", errors="ignore").strip() if yp.stderr else ""
+            if err_y:
+                print(f"[SoundCloud yt-dlp] {err_y}")
+            if err_p:
+                print(f"[SoundCloud player] {err_p}")
+
+        threading.Thread(target=_watch_sc, args=(yt_proc, player_proc), daemon=True).start()
+        return True, f"Включила на SoundCloud: {title}"
 
     def execute(self, cmd: str) -> tuple[bool, str]:
         parts = [p.strip() for p in cmd.split("|", 1)]
@@ -569,9 +647,10 @@ class SystemController:
 
         if action == "yt_play":
             return self._play_youtube(arg)
+
         if action == "sc_play":
             return self._play_soundcloud(arg)
-        
+
         if action == "open_vscode":
             code_bin = self._find_vscode()
             if not code_bin:

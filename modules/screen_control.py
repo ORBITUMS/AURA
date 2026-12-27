@@ -1,8 +1,12 @@
-"""[Модуль] Координатная сетка и управление мышью/клавиатурой на экране."""
+"""[Модуль] Координатная сетка и управление мышью/клавиатурой (Windows, X11, Wayland/ydotool)."""
 
 import importlib.util
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
 
@@ -15,8 +19,71 @@ GRID_ROWS = 8               # 8 строк (1..8)
 _RE_CELL = re.compile(r"^\s*([A-La-l])\s*([1-8])\s*$")
 _RE_XY = re.compile(r"^\s*(\d{1,4})\s*[,;:\s]\s*(\d{1,4})\s*$")
 
+_IS_LINUX = sys.platform.startswith("linux")
+_IS_WAYLAND = _IS_LINUX and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+
 _pyautogui = None
 _pyautogui_error: str | None = None
+
+
+def _get_ydotool() -> str | None:
+    return shutil.which("ydotool") if _IS_LINUX else None
+
+
+def _ydotool_click(x: int, y: int, button: str = "left", clicks: int = 1) -> tuple[bool, str]:
+    """Кликает через ydotool (работает на Wayland на уровне ядра /dev/uinput)."""
+    ydo = _get_ydotool()
+    if not ydo:
+        return False, "ydotool не установлен."
+
+    # 1. Перемещаем курсор (поддержка нового ydotool 1.x и старого 0.1.8)
+    mv = subprocess.run(
+        [ydo, "mousemove", "--absolute", "-x", str(x), "-y", str(y)],
+        capture_output=True,
+        text=True,
+        timeout=3,
+        check=False,
+    )
+    if mv.returncode != 0:
+        mv = subprocess.run(
+            [ydo, "mousemove", "-a", str(x), str(y)],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    if mv.returncode != 0:
+        err = (mv.stderr or mv.stdout or "").strip()
+        return False, f"ydotool не смог сдвинуть курсор ({err or 'проверь службу ydotoold / права на /dev/uinput'})."
+
+    time.sleep(0.08)
+
+    # 2. Нажимаем кнопку (0xC0 = left, 0xC1 = right в ydotool 1.x; 1/2 в 0.1.8)
+    code_new = "0xC1" if button == "right" else "0xC0"
+    code_old = "2" if button == "right" else "1"
+    for _ in range(max(1, clicks)):
+        clk = subprocess.run(
+            [ydo, "click", code_new],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if clk.returncode != 0:
+            clk = subprocess.run(
+                [ydo, "click", code_old],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+        if clk.returncode != 0:
+            err = (clk.stderr or clk.stdout or "").strip()
+            return False, f"ydotool ошибка клика: {err}"
+        if clicks > 1:
+            time.sleep(0.08)
+
+    return True, "OK"
 
 
 def _get_pyautogui():
@@ -24,6 +91,19 @@ def _get_pyautogui():
     global _pyautogui, _pyautogui_error
     if _pyautogui is not None:
         return _pyautogui, None
+    if _IS_LINUX:
+        xhost = shutil.which("xhost")
+        if xhost:
+            try:
+                subprocess.run(
+                    [xhost, "+local:"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                    check=False,
+                )
+            except Exception:
+                pass
     try:
         import pyautogui as pg
         pg.FAILSAFE = True
@@ -38,8 +118,7 @@ def _get_pyautogui():
         err_text = str(e)
         if "DisplayConnectionError" in type(e).__name__ or "Authorization required" in err_text:
             _pyautogui_error = (
-                "Нет доступа к X11-дисплею для pyautogui (Wayland или Xauthority). "
-                "Попробуй выполнить в терминале: xhost +local:"
+                "Нет доступа к X11-дисплею для pyautogui. Выполни в терминале: xhost +local:"
             )
         else:
             _pyautogui_error = f"Не удалось инициализировать pyautogui: {e}"
@@ -48,6 +127,8 @@ def _get_pyautogui():
 
 
 def is_mouse_available() -> bool:
+    if _get_ydotool():
+        return True
     try:
         return importlib.util.find_spec("pyautogui") is not None
     except Exception:
@@ -115,12 +196,14 @@ class ScreenController:
             return out_path
         return None
 
-    def _resolve_target(self, target: str, pg) -> tuple[int, int] | None:
+    def _resolve_target(self, target: str, pg=None) -> tuple[int, int] | None:
         if self._last_geo:
             gx, gy, gw, gh = self._last_geo
-        else:
+        elif pg is not None:
             sw, sh = pg.size()
             gx, gy, gw, gh = 0, 0, int(sw), int(sh)
+        else:
+            gx, gy, gw, gh = 0, 0, 1920, 1080
 
         m_cell = _RE_CELL.match(target)
         if m_cell:
@@ -143,6 +226,30 @@ class ScreenController:
         return None
 
     def click(self, target: str, button: str = "left", clicks: int = 1) -> tuple[bool, str]:
+        kind = "Двойной клик" if clicks == 2 else ("Правый клик" if button == "right" else "Клик")
+
+        # На Wayland pyautogui (XTest) блокируется системой для браузеров/приложений — используем ydotool!
+        if _IS_WAYLAND:
+            coords = self._resolve_target(target)
+            if not coords:
+                return False, f"Неверные координаты «{target}». Укажи ячейку сетки A1..L8."
+            x, y = coords
+            if _get_ydotool():
+                ok, err = _ydotool_click(x, y, button=button, clicks=clicks)
+                if ok:
+                    print(f"[ScreenControl/ydotool] {kind} -> {target.upper()} ({x}, {y})")
+                    return True, f"{kind} по {target.upper()} ({x}, {y})."
+                print(f"[ScreenControl/ydotool] {err}")
+                return False, (
+                    f"Сессия Wayland: {err} "
+                    "Чтобы клики работали на Wayland, запусти ydotoold с правами на /dev/uinput "
+                    "или войди в Ubuntu в сессию X11 (Ubuntu on Xorg)."
+                )
+            return False, (
+                "На Ubuntu Wayland система блокирует виртуальные клики pyautogui в браузере и окнах. "
+                "Установи ydotool (`sudo apt install ydotool`) либо переключись на X11 (Ubuntu on Xorg) при входе в систему."
+            )
+
         pg, err = _get_pyautogui()
         if not pg:
             return False, err or "pyautogui недоступен."
@@ -153,19 +260,30 @@ class ScreenController:
         try:
             pg.moveTo(x, y, duration=0.18)
             pg.click(x=x, y=y, clicks=clicks, button=button)
-            kind = "Двойной клик" if clicks == 2 else ("Правый клик" if button == "right" else "Клик")
             print(f"[ScreenControl] {kind} -> {target.upper()} ({x}, {y})")
             return True, f"{kind} по {target.upper()} ({x}, {y})."
         except Exception as e:
             return False, f"Ошибка клика: {e}"
 
     def type_text(self, text: str) -> tuple[bool, str]:
-        pg, err = _get_pyautogui()
-        if not pg:
-            return False, err or "pyautogui недоступен."
         clean = text.strip()
         if not clean:
             return False, "Не указан текст для ввода."
+
+        if _IS_WAYLAND and _get_ydotool():
+            res = subprocess.run(
+                [_get_ydotool(), "type", clean],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True, f"Напечатала текст: «{clean[:40]}»."
+
+        pg, err = _get_pyautogui()
+        if not pg:
+            return False, err or "pyautogui недоступен."
         try:
             if all(ord(ch) < 128 for ch in clean):
                 pg.write(clean, interval=0.02)

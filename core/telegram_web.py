@@ -1,3 +1,5 @@
+import base64
+from pathlib import Path
 import random
 import time
 
@@ -391,7 +393,6 @@ class TelegramWebClient:
             page.keyboard.insert_text(f"{bot_tag} {query}")
             time.sleep(0.4)
 
-            # Ждём появления выдачи inline-бота (до 5.5 сек)
             deadline = time.time() + 5.5
             chosen = None
             while time.time() < deadline and chosen is None:
@@ -413,7 +414,6 @@ class TelegramWebClient:
                     time.sleep(0.3)
 
             if chosen is None:
-                # Очищаем поле, чтобы не оставить мусорный текст
                 msg_box.click()
                 page.keyboard.press("Control+A")
                 page.keyboard.press("Backspace")
@@ -445,3 +445,142 @@ class TelegramWebClient:
         if not ok:
             return False, f"Открыла «{chat_name}», но {err.lower()}"
         return True, f"Отправлено в «{chat_name}»."
+
+    def _get_latest_mid(self, page: Page) -> int:
+        history = self._read_history_dom(page, limit=5)
+        return max((mid for mid, _, _ in history), default=0)
+
+    def _drop_file_into_chat(self, page: Page, path: Path) -> bool:
+        """Эмулирует перетаскивание (Drag & Drop) файла прямо в активный чат Telegram Web K."""
+        b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+        return bool(
+            page.evaluate(
+                """
+                ([b64, filename]) => {
+                    const bin = atob(b64);
+                    const bytes = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                    const file = new File([bytes], filename, { type: "audio/mpeg" });
+                    const dt = new DataTransfer();
+                    dt.items.add(file);
+
+                    const target =
+                        document.querySelector(".chat.tabs-tab.active .bubbles") ||
+                        document.querySelector(".chat.active .bubbles") ||
+                        document.querySelector(".chat.active") ||
+                        document.body;
+
+                    for (const evName of ["dragenter", "dragover", "drop"]) {
+                        const ev = new DragEvent(evName, {
+                            bubbles: true,
+                            cancelable: true,
+                            dataTransfer: dt,
+                        });
+                        target.dispatchEvent(ev);
+                    }
+                    return true;
+                }
+                """,
+                [b64, path.name],
+            )
+        )
+
+    def _wait_and_confirm_media_popup(self, page: Page, timeout: float = 5.0) -> bool:
+        """Ждёт появления окна отправки файла в Telegram Web K и нажимает «Отправить»."""
+        popup_btn_selectors = (
+            ".popup-new-media .btn-primary",
+            ".popup-new-media button.btn-color-primary",
+            ".popup-send-photo .btn-primary",
+            ".popup-container .popup-header .btn-primary",
+            ".popup-container .popup-footer .btn-primary",
+            ".popup .btn-primary",
+            "button.btn-primary:has-text('Send')",
+            "button.btn-primary:has-text('Отправить')",
+        )
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for sel in popup_btn_selectors:
+                loc = page.locator(sel)
+                for idx in range(loc.count()):
+                    btn = loc.nth(idx)
+                    try:
+                        if btn.is_visible():
+                            time.sleep(0.25)
+                            btn.click()
+                            return True
+                    except Exception:
+                        pass
+            time.sleep(0.2)
+        return False
+
+    def send_audio_file(
+        self,
+        file_path: Path,
+        chat_name: str | None = None,
+        return_to: str | None = None,
+    ) -> tuple[bool, str]:
+        """Отправляет MP3-файл (голосовое сообщение) в указанный или текущий чат Telegram Web K."""
+        path = Path(file_path).resolve()
+        if not path.is_file():
+            return False, "Аудиофайл не найден."
+
+        page = self._ensure_page()
+        page.bring_to_front()
+
+        if chat_name:
+            ok, err = self._select_chat(page, chat_name)
+            if not ok:
+                return False, err
+
+        before_mid = self._get_latest_mid(page)
+
+        try:
+            # Способ 1: Drag & Drop файла прямо в активный чат (открывает штатное окно отправки Telegram Web K)
+            self._drop_file_into_chat(page, path)
+            confirmed = self._wait_and_confirm_media_popup(page, timeout=4.5)
+
+            # Способ 2 (резервный): через кнопку скрепки и expect_file_chooser
+            if not confirmed:
+                attach_btn = page.locator(
+                    ".chat.active .attach-file, .chat.active .btn-icon.tgico-attach, .chat.active button[class*='attach']"
+                ).first
+                if attach_btn.count() > 0 and attach_btn.is_visible():
+                    attach_btn.click()
+                    time.sleep(0.4)
+                    doc_item = page.locator(
+                        ".btn-menu-item:has-text('Document'), .btn-menu-item:has-text('Файл'), .btn-menu-item:has-text('Документ')"
+                    ).first
+                    if doc_item.count() > 0 and doc_item.is_visible():
+                        with page.expect_file_chooser(timeout=4000) as fc_info:
+                            doc_item.click()
+                        fc_info.value.set_files(str(path))
+                        confirmed = self._wait_and_confirm_media_popup(page, timeout=4.5)
+
+            if not confirmed:
+                return False, "Не появилось окно отправки файла в Telegram Web."
+
+            # Ждём реального появления нового сообщения в чате (до 6 сек)
+            sent_ok = False
+            deadline = time.time() + 6.0
+            while time.time() < deadline:
+                if self._get_latest_mid(page) > before_mid:
+                    sent_ok = True
+                    break
+                time.sleep(0.35)
+
+            if sent_ok:
+                self._mark_latest_as_aura(page)
+
+            if chat_name and return_to and return_to.lower() != chat_name.lower():
+                self._select_chat(page, return_to)
+
+            target_lbl = f"в «{chat_name}»" if chat_name else "в текущий чат"
+            if not sent_ok:
+                print(f"[Telegram Voice] Кнопка нажата, но файл не появился в чате ({path.name}).")
+                return False, f"Файл не появился в чате {target_lbl} — проверь окно Telegram Web."
+
+            print(f"[Telegram Voice] Отправлен MP3 {target_lbl}: {path.name}")
+            return True, f"Отправила голосовое (MP3) {target_lbl}."
+        except Exception as e:
+            print(f"[Telegram Voice] Ошибка отправки MP3: {e}")
+            return False, f"Не удалось отправить MP3 в Telegram: {e}"

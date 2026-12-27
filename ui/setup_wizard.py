@@ -254,7 +254,7 @@ class SetupWizard(QDialog):
         self._tool_switches: dict[str, MacToggleSwitch] = {}
         self._tool_badges: dict[str, QLabel] = {}
 
-        self.setWindowTitle("AURA 5.0 — Настройка ПК")
+        self.setWindowTitle("AURA 5.1 — Настройка ПК")
         self.setMinimumSize(520, 540)
         self.resize(540, 580)
         self.setStyleSheet(_MAC_DIALOG_STYLE)
@@ -289,7 +289,7 @@ class SetupWizard(QDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(14)
 
-        title = QLabel("Добро пожаловать в AURA 5.0")
+        title = QLabel("Добро пожаловать в AURA 5.1")
         title.setObjectName("Title")
         lay.addWidget(title)
 
@@ -304,52 +304,23 @@ class SetupWizard(QDialog):
 
         lay.addSpacing(4)
 
-        # Карточка 1: Вручную (рекомендуется для новичков)
-        manual_card = QFrame()
-        manual_card.setObjectName("ChoiceCard")
-        m_lay = QVBoxLayout(manual_card)
-        m_lay.setContentsMargins(16, 14, 16, 14)
-        m_lay.setSpacing(6)
-
-        m_head = QHBoxLayout()
-        m_title = QLabel("Настроить вручную")
-        m_title.setObjectName("Section")
-        m_rec = QLabel("(для новичков рекомендуется вручную)")
-        m_rec.setObjectName("Recommend")
-        m_head.addWidget(m_title)
-        m_head.addSpacing(6)
-        m_head.addWidget(m_rec)
-        m_head.addStretch()
-        m_lay.addLayout(m_head)
-
-        m_desc = QLabel(
-            "Программа просканирует ПК и расставит переключатели сама, а ты сможешь "
-            "проверить каждый пункт, задать имя помощницы и открыть пошаговую инструкцию."
-        )
-        m_desc.setObjectName("Hint")
-        m_desc.setWordWrap(True)
-        m_lay.addWidget(m_desc)
-
-        m_btn_row = QHBoxLayout()
-        m_btn_row.addStretch()
-        manual_btn = QPushButton("Выбрать вручную")
-        manual_btn.setObjectName("MacPrimary")
-        manual_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        manual_btn.clicked.connect(lambda: self.stack.setCurrentIndex(1))
-        m_btn_row.addWidget(manual_btn)
-        m_lay.addLayout(m_btn_row)
-        lay.addWidget(manual_card)
-
-        # Карточка 2: Автоматически
+        # Карточка 1: Автоматически (рекомендуется для новичков)
         auto_card = QFrame()
         auto_card.setObjectName("ChoiceCard")
         a_lay = QVBoxLayout(auto_card)
         a_lay.setContentsMargins(16, 14, 16, 14)
         a_lay.setSpacing(6)
 
+        a_head = QHBoxLayout()
         a_title = QLabel("Настроить автоматически")
         a_title.setObjectName("Section")
-        a_lay.addWidget(a_title)
+        a_rec = QLabel("(для новичков рекомендуется автоматически)")
+        a_rec.setObjectName("Recommend")
+        a_head.addWidget(a_title)
+        a_head.addSpacing(6)
+        a_head.addWidget(a_rec)
+        a_head.addStretch()
+        a_lay.addLayout(a_head)
 
         a_desc = QLabel(
             "Мгновенная автопроверка системы: AURA сама определит установленные программы "
@@ -362,12 +333,41 @@ class SetupWizard(QDialog):
         a_btn_row = QHBoxLayout()
         a_btn_row.addStretch()
         auto_btn = QPushButton("Проверить и запустить")
-        auto_btn.setObjectName("MacSecondary")
+        auto_btn.setObjectName("MacPrimary")
         auto_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         auto_btn.clicked.connect(self._on_auto_setup)
         a_btn_row.addWidget(auto_btn)
         a_lay.addLayout(a_btn_row)
         lay.addWidget(auto_card)
+
+        # Карточка 2: Вручную
+        manual_card = QFrame()
+        manual_card.setObjectName("ChoiceCard")
+        m_lay = QVBoxLayout(manual_card)
+        m_lay.setContentsMargins(16, 14, 16, 14)
+        m_lay.setSpacing(6)
+
+        m_title = QLabel("Настроить вручную")
+        m_title.setObjectName("Section")
+        m_lay.addWidget(m_title)
+
+        m_desc = QLabel(
+            "Программа просканирует ПК и расставит переключатели сама, а ты сможешь "
+            "проверить каждый пункт и сразу задать своё имя помощницы."
+        )
+        m_desc.setObjectName("Hint")
+        m_desc.setWordWrap(True)
+        m_lay.addWidget(m_desc)
+
+        m_btn_row = QHBoxLayout()
+        m_btn_row.addStretch()
+        manual_btn = QPushButton("Выбрать вручную")
+        manual_btn.setObjectName("MacSecondary")
+        manual_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        manual_btn.clicked.connect(lambda: self.stack.setCurrentIndex(1))
+        m_btn_row.addWidget(manual_btn)
+        m_lay.addLayout(m_btn_row)
+        lay.addWidget(manual_card)
 
         # Переключатель «Открыть пошаговую инструкцию после запуска»
         guide_card = QFrame()

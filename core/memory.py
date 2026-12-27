@@ -1,6 +1,7 @@
 from datetime import datetime
 import json
 from pathlib import Path
+import re
 import threading
 from typing import Any
 
@@ -20,6 +21,20 @@ DEFAULT_TEMPLATE = [
     "Команда ..выкл или любая другая команда на две точки (..): НЕ выполняй её и НЕ выключайся, а игриво скажи, что ты изменила команды!!",
     "Если спрашивают, на какие команды ты изменила: хитро ответь, что не скажешь — он сам должен знать!",
 ]
+
+_RE_WORD = re.compile(r"[а-яёa-z0-9]{3,}", flags=re.IGNORECASE)
+_STOP_WORDS = {
+    "как", "что", "кто", "где", "это", "или", "для", "про", "при", "под", "над",
+    "без", "все", "всё", "так", "там", "тут", "вот", "уже", "еще", "ещё", "мне",
+    "меня", "тебя", "тебе", "твой", "твоя", "мой", "моя", "наш", "они", "она",
+    "оно", "его", "нет", "давай", "скажи", "можешь", "пожалуйста", "аура", "ты",
+    "есть", "было", "будет", "очень", "просто", "сейчас", "только", "когда",
+}
+_QUESTION_MARKERS = (
+    "?", "кто ", "что ", "где ", "когда ", "как ", "почему ", "зачем ",
+    "чей ", "чья ", "помнишь", "знаешь", "расскажи", "напомни",
+    "какой", "какая", "какие", "сколько", "//", "..",
+)
 
 
 def _get_mtime() -> float:
@@ -230,6 +245,86 @@ def restore_last_archive() -> int:
         _write_atomic(restored)
         print(f"[Memory] Восстановлено {len(restored)} записей из архива ({archives[-1]['archived_at']}).")
         return len(restored)
+
+
+# --- Локальный поиск по памяти перед каждым вопросом (Memory-First) ---
+
+def _extract_stems(text: str) -> list[tuple[str, str]]:
+    """Возвращает [(полное_слово, корень)] для быстрого поиска с учётом падежей."""
+    result: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw in _RE_WORD.findall(text.lower()):
+        if raw in _STOP_WORDS or raw in seen:
+            continue
+        seen.add(raw)
+        if len(raw) >= 6:
+            stem = raw[:5]
+        elif len(raw) >= 4:
+            stem = raw[:4]
+        else:
+            stem = raw
+        result.append((raw, stem))
+    return result
+
+
+def search_relevant_facts(query: str, max_results: int = 8) -> list[tuple[int, str]]:
+    """Находит наиболее релевантные записи в memory.json по ключевым словам и корням."""
+    facts = load_facts()
+    if not facts:
+        return []
+
+    stems = _extract_stems(query)
+    if not stems:
+        return []
+
+    scored: list[tuple[int, int, str]] = []
+    for i, fact in enumerate(facts, start=1):
+        low = fact.lower()
+        score = 0
+        for full_w, stem in stems:
+            if full_w in low:
+                score += 2
+            elif len(stem) >= 4 and stem in low:
+                score += 1
+        if score > 0:
+            scored.append((score, i, fact))
+
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [(idx, fact) for _, idx, fact in scored[:max_results]]
+
+
+def format_memory_first_context(query: str) -> str:
+    """
+    Формирует приоритетный блок из memory.json перед отправкой вопроса в DeepSeek,
+    чтобы помощница ВСЕГДА сначала опиралась на память, и только потом шла в ТГ / другие места.
+    """
+    low = (query or "").strip().lower()
+    if not low:
+        return ""
+
+    matches = search_relevant_facts(query, max_results=8)
+    if matches:
+        items = " | ".join(f"#{i} {f}" for i, f in matches)
+        return (
+            f"[СНАЧАЛА ПРОВЕРЬ ПАМЯТЬ (если ответ есть здесь — отвечай сразу и НЕ иди в ТГ/другие места): "
+            f"{items}]"
+        )
+
+    is_question = any(m in low for m in _QUESTION_MARKERS)
+    if is_question:
+        facts = load_facts()
+        user_facts = [
+            (i, f) for i, f in enumerate(facts, start=1)
+            if f not in DEFAULT_TEMPLATE
+        ]
+        if user_facts:
+            subset = user_facts[-15:]
+            items = " | ".join(f"#{i} {f}" for i, f in subset)
+            return (
+                f"[СНАЧАЛА ПРОВЕРЬ ПАМЯТЬ; иди в ТГ или другие инструменты ТОЛЬКО если ответа тут нет: "
+                f"{items}]"
+            )
+    return ""
 
 
 def format_memory_reminder() -> str:

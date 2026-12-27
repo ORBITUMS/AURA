@@ -49,6 +49,13 @@ MODULES: tuple[ModuleSpec, ...] = (
         default_enabled=True,
     ),
     ModuleSpec(
+        id="tg_voice",
+        title="Голосовые в Telegram (MP3)",
+        description="Синтезирует речь текущим голосом (Silero / RVC) в MP3 и отправляет в чаты Telegram.",
+        category="extra",
+        default_enabled=True,
+    ),
+    ModuleSpec(
         id="stream_mode",
         title="Режим стрима (1 мин)",
         description="Скриншот экрана каждую минуту с живым комментарием происходящего.",

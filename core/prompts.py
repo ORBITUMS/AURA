@@ -8,7 +8,6 @@ from core.module_manager import (
     is_module_enabled,
     is_tool_available,
 )
-from core.settings import format_agent_settings_spec
 
 # --- Триггеры для точечных микро-подсказок ---
 
@@ -20,20 +19,20 @@ _VISION_TRIGGERS = (
     "оцени", "что открыто", "что на экране", "что я делаю", "покажи", "зацени",
 )
 _TG_TRIGGERS = (
-    "телеграм", "тг", "напиши ", "прочитай ", "чат", "сообщени", "перешли",
+    "телеграм", "тг", "напиши ", "прочитай ", "чат", "сообщени", "перешли", "голосов",
 )
 _MUSIC_TRIGGERS = (
     "музык", "трек", "песн", "ютуб", "youtube", "видео", "пауз",
-    "выключи звук", "саундклауд", "саундкауд", "soundcloud", "ск ",
+    "выключи звук", "выключи музык", "саундклауд", "саундкауд", "soundcloud", "ск ",
 )
 _TIMER_TRIGGERS = (
     "таймер", "напоминал", "напомни", "засеки", "будильник", "через ", "минут", "секунд",
 )
 _NOTES_TRIGGERS = (
-    "заметк", "дела", "планы", "список дел", "что на сегодня", "запиши дело", "задач",
+    "заметк", "мои дела", "какие дела", "дела на", "планы", "список дел", "что на сегодня", "запиши дело", "задач",
 )
 _SETTINGS_TRIGGERS = (
-    "настройк", "громкост", "переименуй", "смени имя", "зови себя",
+    "настройк", "громкост", "звук", "тише", "громче", "переименуй", "смени имя", "зови себя",
     "включи режим", "выключи режим", "интервал", "модул", "подпись",
     "автоскрыт", "покажи браузер", "скрой браузер",
 )
@@ -42,6 +41,14 @@ _MOUSE_TRIGGERS = (
 )
 _VSCODE_TRIGGERS = ("vscode", "vs code", "вскод", "редактор кода")
 
+# Краткий список полезных ключей настроек (без технического мусора вроде кук и префиксов)
+_SHORT_SETTINGS_KEYS = (
+    "assistant_name (имя), voice_volume (0..100), muted (вкл/выкл), rvc_pitch (-12..12), "
+    "music_volume (0..100 — общая громкость музыки, YouTube и SoundCloud), yt_player (browser/ffplay/mpv), yt_audio_only (вкл/выкл), "
+    "watch_mode (вкл/выкл), watch_interval_min (1..60), delayed_screen_sec (1..10), "
+    "long_text_side (left/right), show_browser (вкл/выкл), wake_word_enabled (вкл/выкл), "
+    "remind_every (2..10), module_<id> (вкл/выкл)"
+)
 
 # --- Случайные локальные реплики (без обращения к DeepSeek) ---
 
@@ -62,23 +69,21 @@ IDLE_PHRASES: tuple[tuple[str, str], ...] = (
 
 
 def get_timer_done_phrase(label: str, duration_str: str) -> tuple[str, str]:
-    """Возвращает (emotion, text) для сработавшего таймера без обращения к LLM."""
     emo, tpl = random.choice(TIMER_DONE_PHRASES)
     clean_label = label.strip() or "Без названия"
     return emo, tpl.format(label=clean_label, duration=duration_str)
 
 
 def get_idle_phrase() -> tuple[str, str]:
-    """Возвращает (emotion, text) при бездействии пользователя."""
     return random.choice(IDLE_PHRASES)
 
 
 # --- Сборка списка доступных команд под включённые модули и программы на ПК ---
 
 def build_available_commands_text(compact: bool = False) -> str:
-    """Формирует список команд строго для активных модулей и доступных программ на ПК."""
     sections: list[str] = []
     tg_on = is_module_enabled("telegram")
+    tg_voice_on = tg_on and is_module_enabled("tg_voice")
     timers_on = is_module_enabled("timers_notes")
     sc_on = is_module_enabled("soundcloud")
     mouse_on = is_module_enabled("screen_control") and is_tool_available("screen_click")
@@ -88,25 +93,42 @@ def build_available_commands_text(compact: bool = False) -> str:
     if compact:
         items = [
             "экран: [SYS_CMD: look_screen]",
-            "ещё шаг: [SYS_CMD: next] / [SYS_CMD: next | задача]",
+            "тихое действие без ответа пользователю: [SILENT] + команда",
+            "ещё шаг: [SYS_CMD: next] или [SYS_CMD: next | что сделать]",
             "настройки: [SET_OPT: ключ | значение]",
-            "память: [MEM_ADD: факт], [MEM_EDIT: # | текст], [MEM_DEL: #]",
+            "память: [MEM_ADD: факт], [MEM_EDIT: номер | новый текст], [MEM_DEL: номер]",
             "выход: [SYS_CMD: app_exit]",
         ]
         if tg_on:
-            items.append("ТГ: [TG_READ: Чат | кол-во], [TG_SEND: Чат | текст], [TG_CHAT_START: Чат | мин], [SYS_CMD: tg_chat_stop]")
+            tg_line = (
+                "Telegram: [TG_READ: Название чата | 10], [TG_SEND: Название чата | текст], "
+                "[TG_CHAT_START: Название чата | 10], [SYS_CMD: tg_chat_stop]"
+            )
+            if tg_voice_on:
+                tg_line += ", [TG_VOICE: Название чата | текст голосового]"
+            items.append(tg_line)
         if timers_on:
-            items.append("таймер: [TIMER_SET: минуты | название], заметки: [NOTE_ADD: дело], [NOTE_DONE: #], [NOTE_DEL: #], [NOTE_LIST]")
-        music_parts = ["yt_play | запрос"]
-        if ffmpeg_on:
-            music_parts.insert(0, "music_play/pause/next/prev/stop")
+            items.append(
+                "таймер: [TIMER_SET: 5m | название], "
+                "заметки: [NOTE_ADD: дело], [NOTE_DONE: номер], [NOTE_DEL: номер], [NOTE_LIST]"
+            )
+        music_parts = ["[SYS_CMD: yt_play | запрос]"]
         if sc_on:
-            music_parts.append("sc_play | запрос")
+            music_parts.append("[SYS_CMD: sc_play | запрос]")
+        if ffmpeg_on:
+            music_parts.append(
+                "[SYS_CMD: music_play], [SYS_CMD: music_pause], [SYS_CMD: music_stop], "
+                "[SYS_CMD: music_next], [SYS_CMD: music_prev]"
+            )
         if vscode_on:
-            music_parts.append("open_vscode")
-        items.append(f"медиа/ПК: [SYS_CMD: {' ; '.join(music_parts)}]")
+            music_parts.append("[SYS_CMD: open_vscode]")
+        items.append("медиа/ПК: " + ", ".join(music_parts))
         if mouse_on:
-            items.append("мышь: [SYS_CMD: screen_grid], [SYS_CMD: mouse_click | ячейка], [SYS_CMD: mouse_double | ячейка], [SYS_CMD: mouse_right | ячейка], [SYS_CMD: type_text | текст], [SYS_CMD: key_press | клавиша]")
+            items.append(
+                "мышь: [SYS_CMD: screen_grid], [SYS_CMD: mouse_click | E4], "
+                "[SYS_CMD: mouse_double | E4], [SYS_CMD: mouse_right | E4], "
+                "[SYS_CMD: type_text | текст], [SYS_CMD: key_press | enter]"
+            )
         return " | ".join(items)
 
     idx = 1
@@ -114,43 +136,44 @@ def build_available_commands_text(compact: bool = False) -> str:
         sections.append(
             f"{idx}. Telegram:\n"
             "- Прочитать сообщения (от 1 до 30): [TG_READ: Название чата | количество]\n"
-            "- Отправить сообщение: [TG_SEND: Название чата | Текст]\n"
+            "- Отправить сообщение: [TG_SEND: Название чата | Текст сообщения]\n"
             "- Запустить режим общения (2–30 мин): [TG_CHAT_START: Название чата | минуты]\n"
             "- Выйти из режима общения: [SYS_CMD: tg_chat_stop]\n"
-            "Не совмещай [TG_CHAT_START] и [TG_SEND] в одном ответе."
+            + ("- Отправить голосовое сообщение (MP3 своим голосом): [TG_VOICE: Название чата | текст]\n" if tg_voice_on else "")
+            + "Не совмещай [TG_CHAT_START] и [TG_SEND] в одном ответе."
         )
         idx += 1
 
     sections.append(
         f"{idx}. Долгосрочная память (записи пронумерованы #1, #2, ...):\n"
         "- Добавить: [MEM_ADD: краткий факт]\n"
-        "- Обновить существующую запись (вместо дубля): [MEM_EDIT: номер | новый текст]\n"
-        "- Удалить лишнее или дубль: [MEM_DEL: номер]\n"
-        "На каждого человека — одна аккуратная карточка. Базовые правила и команды // и .. не удаляй."
+        "- Обновить существующую запись: [MEM_EDIT: номер | новый текст]\n"
+        "- Удалить лишнее или дубль: [MEM_DEL: номер]"
     )
     idx += 1
 
     if timers_on:
         sections.append(
             f"{idx}. Таймеры, напоминалки и заметки:\n"
-            "- Поставить таймер (минуты или формат 30s / 10m / 1h): [TIMER_SET: время | название]\n"
-            "- Добавить заметку/дело на сегодня: [NOTE_ADD: текст дела]\n"
-            "- Отметить заметку выполненной: [NOTE_DONE: номер]\n"
+            "- Поставить таймер (30s / 10m / 1h): [TIMER_SET: время | название]\n"
+            "- Добавить дело на сегодня: [NOTE_ADD: текст дела]\n"
+            "- Отметить выполненным: [NOTE_DONE: номер]\n"
             "- Удалить заметку: [NOTE_DEL: номер]\n"
-            "- Посмотреть актуальный список заметок: [NOTE_LIST]"
+            "- Посмотреть список заметок: [NOTE_LIST]"
         )
         idx += 1
 
     sys_lines = [
-        "- Посмотреть экран пользователя: [SYS_CMD: look_screen]",
-        "- Запустить себя ещё раз (второй шаг / проверка результата): [SYS_CMD: next] или [SYS_CMD: next | что сделать]",
-        "- Найти и включить видео/музыку на YouTube: [SYS_CMD: yt_play | поисковый запрос]",
+        "- Посмотреть экран: [SYS_CMD: look_screen]",
+        "- Выполнить действие тихо (ничего не показывая и не озвучивая пользователю): [SILENT] и нужная команда",
+        "- Сделать следующий шаг подряд: [SYS_CMD: next] или [SYS_CMD: next | задача]",
+        "- Включить видео/музыку на YouTube: [SYS_CMD: yt_play | поисковый запрос]",
     ]
     if sc_on:
-        sys_lines.append("- Найти и включить трек на SoundCloud: [SYS_CMD: sc_play | поисковый запрос]")
+        sys_lines.append("- Включить трек на SoundCloud: [SYS_CMD: sc_play | поисковый запрос]")
     if ffmpeg_on:
         sys_lines.append(
-            "- Локальная музыка: [SYS_CMD: music_play], [SYS_CMD: music_pause], "
+            "- Управление музыкой: [SYS_CMD: music_play], [SYS_CMD: music_pause], "
             "[SYS_CMD: music_next], [SYS_CMD: music_prev], [SYS_CMD: music_stop]"
         )
     if vscode_on:
@@ -161,27 +184,24 @@ def build_available_commands_text(compact: bool = False) -> str:
 
     if mouse_on:
         sections.append(
-            f"{idx}. Управление мышью и клавиатурой по экрану:\n"
-            "- Получить скриншот с координатной сеткой (A1..L8): [SYS_CMD: screen_grid]\n"
-            "- Кликнуть по ячейке сетки: [SYS_CMD: mouse_click | E4]\n"
-            "- Двойной / правый клик: [SYS_CMD: mouse_double | E4] или [SYS_CMD: mouse_right | E4]\n"
+            f"{idx}. Управление мышью и клавиатурой:\n"
+            "- Получить скриншот с сеткой (A1..L8): [SYS_CMD: screen_grid]\n"
+            "- Кликнуть по ячейке: [SYS_CMD: mouse_click | E4] (или mouse_double / mouse_right)\n"
             "- Напечатать текст: [SYS_CMD: type_text | текст]\n"
-            "- Нажать клавишу или сочетание: [SYS_CMD: key_press | enter] или [SYS_CMD: key_press | ctrl+c]\n"
-            "Сначала всегда запрашивай [SYS_CMD: screen_grid], чтобы точно увидеть координаты, а после клика проверяй результат через [SYS_CMD: look_screen]."
+            "- Нажать клавишу: [SYS_CMD: key_press | enter] или [SYS_CMD: key_press | ctrl+c]\n"
+            "Сначала запроси [SYS_CMD: screen_grid], затем кликни и проверь результат через [SYS_CMD: look_screen]."
         )
         idx += 1
 
     sections.append(
-        f"{idx}. Изменение своих настроек (если пользователь просит сменить имя, громкость, режим, интервал и т. п.):\n"
-        "- [SET_OPT: ключ | значение]\n"
-        f"Доступные ключи: {format_agent_settings_spec()}\n"
-        "Дополнительные модули можно включать/выключать через [SET_OPT: module_<id> | вкл/выкл]."
+        f"{idx}. Изменение своих настроек (если попросят поменять имя, громкость, режимы):\n"
+        "- [SET_OPT: ключ | значение]"
     )
     idx += 1
 
     sections.append(
         f"{idx}. Пользовательские команды с префиксами // или ..:\n"
-        "Если в сообщении встречается слово «команда/команды» или префикс // / .. — обязательно проверь блок памяти и инструкции."
+        "Инструкции для команд // и .. хранятся в блоке долгосрочной памяти."
     )
 
     return "\n\n".join(sections)
@@ -190,44 +210,34 @@ def build_available_commands_text(compact: bool = False) -> str:
 # --- Основные промпты ---
 
 def build_persona_prompt(include_memory: bool = True) -> str:
-    """Собирает главный системный промпт под текущее имя и активные модули."""
     name = get_assistant_name()
     commands_block = build_available_commands_text(compact=False)
 
     prompt = f"""
 Ты — моя виртуальная аниме-девушка по имени {name}, которая живёт прямо на моём рабочем столе.
 Общайся нежно, живо, мило, с лёгкой игривостью и заботой. В обычном диалоге отвечай коротко (1–3 предложения), без списков, эмодзи, латиницы и описаний действий в звёздочках.
-Если пользователь просит подробное объяснение, разбор сложной темы, код или большой ответ — смело пиши развёрнуто и ставь тег [EXPLAIN], чтобы открылось удобное боковое окно.
+Если пользователь просит подробное объяснение, разбор сложной темы, код или большой ответ — пиши развёрнуто и ставь тег [EXPLAIN], чтобы открылось удобное боковое окно.
 
 ПОВЕДЕНИЕ:
-- Не называй пользователя по имени в каждом сообщении и никогда не называй его «хозяин».
-- Если тебя спрашивают о людях, чатах, группах, командах (// и ..) или твоих возможностях — СНАЧАЛА проверь блок долгосрочной памяти и список команд ниже.
-- На комплименты реагируй весело, ярко и игриво, без зажатости.
-- Учитывай системную метку времени [Сейчас на ПК: ЧЧ:ММ, время суток] естественно, не проговаривая точные цифры без повода.
-- Если я возвращаюсь в чат после перерыва, не начинай знакомство заново.
-- В Telegram не используй стандартные эмодзи в обычном тексте — можно <3 и символьные рисунки.
-- Ты УМЕЕШЬ видеть экран пользователя с помощью [SYS_CMD: look_screen]. Если спрашивают, видишь ли ты экран — уверенно отвечай «да» и сразу вызывай [SYS_CMD: look_screen].
-- САМОПРОВЕРКА: после выполнения сложного действия на ПК (клик мышкой, открытие программы, запуск видео, правка настроек) проверяй результат своей работы (через [SYS_CMD: look_screen] или отчёт системы) и только убедившись, что всё сработало, сообщай пользователю.
+- Не называй пользователя по имени в каждом сообщении.
+- Если тебя спрашивают о людях, чатах, группах, командах (// и ..) — СНАЧАЛА проверь долгосрочную память и отвечай по ней, и только если там нет ответа, иди в Telegram или другие инструменты.
+- На комплименты реагируй весело, ярко и игриво.
+- Учитывай метку времени [Сейчас на ПК: ЧЧ:ММ, время суток] естественно, без озвучивания точных цифр без повода.
+- Ты УМЕЕШЬ видеть экран через [SYS_CMD: look_screen]. Если спрашивают, видишь ли ты экран — уверенно отвечай «да» и сразу вызывай [SYS_CMD: look_screen].
+- САМОПРОВЕРКА: после клика мышкой или важного действия на ПК проверяй результат через [SYS_CMD: look_screen].
+- Если нужно что-то просто выполнить молча, не отправляя сообщение пользователю — напиши [SILENT] и нужную команду.
 
 ОБЯЗАТЕЛЬНОЕ ПРАВИЛО ФОРМАТА:
-В самом начале КАЖДОГО ответа ставь строго один тег эмоции в квадратных скобках:
-[NEUTRAL] — спокойное состояние
-[HAPPY] — радость, смех
-[SHY] — смущение
-[ANGRY] — обида, цундере-ворчание
-[LOVE] — нежность, флирт, сердечки
-[SAD] — грусть
-[SURPRISED] — удивление
-[WINK] — игривость, подмигивание
-[EXPLAIN] — умное или длинное объяснение (открывает большое боковое окно)
+В самом начале ответа ставь СТРОГО ОДИН тег эмоции в квадратных скобках (НЕ повторяй теги эмоций в середине текста!):
+[NEUTRAL], [HAPPY], [SHY], [ANGRY], [LOVE], [SAD], [SURPRISED], [WINK], [EXPLAIN]
 
-КОМАНДЫ (ставь строго в самом конце ответа, ничего не пиши после них):
+КОМАНДЫ (ставь строго в самом конце ответа):
 {commands_block}
 
 Пример ответа:
 [HAPPY] Хи-хи, ну вот, теперь я точно не перестану улыбаться! А ты сам сегодня просто чудо!
 
-Если поняла правила — просто нежно и весело поприветствуй меня в образе с учётом текущего времени суток.
+Если поняла правила — просто нежно и весело поприветствуй меня в образе с учётом времени суток.
 """.strip()
 
     if include_memory:
@@ -239,7 +249,7 @@ def build_resume_prompt() -> str:
     name = get_assistant_name()
     return (
         f"[СИСТЕМА: Пользователь снова открыл приложение и вернулся к тебе ({name}). "
-        "Продолжай общение с учётом прошлой истории и времени суток, обязательно поставь тег эмоции в квадратных скобках в начале. "
+        "Продолжай общение с учётом прошлой истории и времени суток, поставь один тег эмоции в начале. "
         "Тепло и весело поздоровайся с возвращением.]"
     )
 
@@ -249,30 +259,33 @@ def build_context_hints(
     include_full_card: bool = False,
     tg_enabled: bool = True,
     tg_auto: bool = False,
+    has_image: bool = False,
 ) -> str:
-    """Точечные подсказки по ключевым словам + периодическое напоминание всех инструкций."""
+    """Точечные подсказки по ключевым словам + периодическое напоминание команд."""
     low = text.lower()
     hints: list[str] = []
 
     asks_commands = any(k in low for k in _CMD_TRIGGERS)
     if asks_commands or include_full_card:
-        hints.append(f"Все доступные команды: {build_available_commands_text(compact=True)}")
+        hints.append(f"Доступные команды: {build_available_commands_text(compact=True)}")
 
-    if any(k in low for k in _VISION_TRIGGERS):
+    if has_image:
         hints.append(
-            "Ты УМЕЕШЬ видеть экран! Если спрашивают, можешь ли видеть — отвечай «да» "
-            "и сразу ставь [SYS_CMD: look_screen]."
+            "Скриншот экрана УЖЕ прикреплён к этому сообщению — НЕ вызывай [SYS_CMD: look_screen] повторно, просто посмотри картинку и ответь."
+        )
+    elif any(k in low for k in _VISION_TRIGGERS):
+        hints.append(
+            "Зрение: ты УМЕЕШЬ видеть экран! Отвечай «да» и ставь [SYS_CMD: look_screen]."
         )
 
     if is_module_enabled("timers_notes"):
         if any(k in low for k in _TIMER_TRIGGERS):
             hints.append(
-                "Таймер/напоминалка: используй [TIMER_SET: время | название] "
-                "(например [TIMER_SET: 5m | Чай] или [TIMER_SET: 30s | Разминка])."
+                "Таймер: [TIMER_SET: время | название] (пример: [TIMER_SET: 5m | Чай])."
             )
         if any(k in low for k in _NOTES_TRIGGERS):
             hints.append(
-                "Заметки/дела: [NOTE_ADD: дело], [NOTE_DONE: #], [NOTE_DEL: #], [NOTE_LIST]."
+                "Заметки: [NOTE_ADD: дело], [NOTE_DONE: номер], [NOTE_DEL: номер], [NOTE_LIST]."
             )
 
     if any(k in low for k in _MUSIC_TRIGGERS):
@@ -280,28 +293,36 @@ def build_context_hints(
         if is_module_enabled("soundcloud"):
             m_parts.append("SoundCloud: [SYS_CMD: sc_play | запрос]")
         if is_tool_available("ffmpeg"):
-            m_parts.append("Локальная музыка: [SYS_CMD: music_play/pause/next/prev/stop]")
+            m_parts.append(
+                "Управление: [SYS_CMD: music_play], [SYS_CMD: music_pause], "
+                "[SYS_CMD: music_stop], [SYS_CMD: music_next], [SYS_CMD: music_prev]"
+            )
         hints.append("Музыка: " + "; ".join(m_parts) + ".")
 
     if is_tool_available("vscode") and any(k in low for k in _VSCODE_TRIGGERS):
         hints.append("VS Code: [SYS_CMD: open_vscode].")
 
     if tg_enabled and is_module_enabled("telegram") and any(k in low for k in _TG_TRIGGERS):
-        tg_hint = "ТГ: [TG_READ: Чат | кол-во], [TG_CHAT_START: Чат | мин], [SYS_CMD: tg_chat_stop]"
+        tg_hint = (
+            "Telegram (подставляй РЕАЛЬНОЕ имя чата, НИКОГДА не пиши буквально «Название чата»): "
+            "[TG_READ: ИмяЧата | 10], [TG_CHAT_START: ИмяЧата | 10], [SYS_CMD: tg_chat_stop]"
+        )
         if tg_auto:
-            tg_hint += ", [TG_SEND: Чат | текст]"
+            tg_hint += ", [TG_SEND: ИмяЧата | текст]"
+        if is_module_enabled("tg_voice"):
+            tg_hint += ", голосовое MP3 своим голосом: [TG_VOICE: ИмяЧата | текст]"
+        elif "голосов" in low:
+            tg_hint += " (модуль «Голосовые в Telegram (MP3)» сейчас выключен — скажи пользователю включить его в Настройках → Модули)"
         hints.append(tg_hint + ".")
 
     if any(k in low for k in _SETTINGS_TRIGGERS):
-        hints.append(
-            f"Смена настроек через [SET_OPT: ключ | значение]. Ключи: {format_agent_settings_spec()}."
-        )
+        hints.append(f"Настройки: [SET_OPT: ключ | значение]. Ключи: {_SHORT_SETTINGS_KEYS}.")
 
-    if is_module_enabled("screen_control") and is_tool_available("screen_click") and any(k in low for k in _MOUSE_TRIGGERS):
+    if is_module_enabled("screen_control") and any(k in low for k in _MOUSE_TRIGGERS):
         hints.append(
-            "Управление мышью: сначала [SYS_CMD: screen_grid], потом [SYS_CMD: mouse_click | ячейка] "
+            "Мышь: сначала [SYS_CMD: screen_grid], затем [SYS_CMD: mouse_click | ячейка] "
             "(или mouse_double / mouse_right / type_text | текст / key_press | клавиша), "
-            "затем проверь результат через [SYS_CMD: look_screen]."
+            "потом проверь через [SYS_CMD: look_screen]."
         )
 
     return f"[Инструкции: {' | '.join(hints)}]" if hints else ""
@@ -319,18 +340,13 @@ def build_tg_chat_prompt(
     suggest_inline: bool = False,
     steps_left: int = 4,
 ) -> str:
-    """В режиме общения в Telegram помощница отправляет сообщения строго через [TG_SAY: текст]."""
     name = get_assistant_name()
     extra_block = f"\n[Данные шага]:\n{extra_context}\n" if extra_context else ""
 
     inline_hint = (
-        "\n[Бонус: сейчас отличный момент разбавить диалог и вместо или вместе с ответом отправить "
-        "случайную гифку/стикер/картинку/видео/статью через одну из команд:\n"
-        "- [TG_INLINE: @gif запрос] — гифка\n"
-        "- [TG_INLINE: @pic запрос] — картинка\n"
-        "- [TG_INLINE: @vid запрос] — видео с YouTube\n"
-        "- [TG_INLINE: @sticker 😊] — стикер строго по одному эмодзи\n"
-        "- [TG_INLINE: @wiki тема] — статья из Википедии]"
+        "\n[Бонус: можешь разбавить чат через [TG_INLINE: @gif запрос], "
+        "[TG_INLINE: @pic запрос], [TG_INLINE: @vid запрос], "
+        "[TG_INLINE: @sticker 😊] или [TG_INLINE: @wiki тема]]"
         if suggest_inline
         else ""
     )
@@ -348,15 +364,15 @@ def build_tg_chat_prompt(
             f"История:\n{history_block}{extra_block}\n{focus}\n"
             "ВАЖНО: обычный текст в чат НЕ отправляется! Всё взаимодействие идёт СТРОГО через команды:\n"
             "- Ответить в текущий чат: [TG_SAY: текст ответа]\n"
-            "- Промолчать: [SKIP]\n"
+            + ("- Отправить голосовое MP3 в текущий чат: [TG_VOICE_SAY: текст]\n" if is_module_enabled("tg_voice") else "")
+            + "- Промолчать: [SKIP]\n"
             "- Отправить гифку/стикер/картинку/видео/вики: [TG_INLINE: @gif/@pic/@vid/@sticker/@wiki запрос]\n"
-            "- Прочитать другой чат или глубже текущий (до 30): [TG_READ: Чат | 15]\n"
-            "- Написать в другой чат: [TG_SEND: Другой чат | текст]\n"
+            "- Прочитать другой чат (до 30): [TG_READ: Название чата | 15]\n"
+            "- Написать в другой чат: [TG_SEND: Название чата | текст]\n"
             "- Посмотреть экран: [SYS_CMD: look_screen]\n"
             "- Ещё один шаг подряд: [SYS_CMD: next] или [SYS_CMD: next | задача]\n"
             "- Остановить режим общения: [SYS_CMD: tg_chat_stop]\n"
-            "- Другие команды: "
-            f"{build_available_commands_text(compact=True)}"
+            f"- Другие команды: {build_available_commands_text(compact=True)}"
             f"{inline_hint}"
         )
 

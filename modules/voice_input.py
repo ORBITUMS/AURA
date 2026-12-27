@@ -23,12 +23,25 @@ class VoiceInputController:
     def __init__(self):
         self._lock = threading.Lock()
         self._listening_once = False
+        self._cancel_once = threading.Event()
         self._wake_stop = threading.Event()
         self._wake_thread: threading.Thread | None = None
         self._recognizer = sr.Recognizer() if sr else None
         if self._recognizer:
             self._recognizer.dynamic_energy_threshold = True
-            self._recognizer.pause_threshold = 0.8
+            self._recognizer.pause_threshold = 1.8
+            self._recognizer.non_speaking_duration = 0.6
+
+    def is_listening(self) -> bool:
+        with self._lock:
+            return self._listening_once
+
+    def _get_pause_threshold(self) -> float:
+        saved = load_settings().get("stt_pause_sec", 1.8)
+        try:
+            return max(0.8, min(4.0, float(saved)))
+        except Exception:
+            return 1.8
 
     def _recognize_audio(self, audio) -> str:
         if not self._recognizer or not sr:
@@ -47,10 +60,14 @@ class VoiceInputController:
         on_result: Callable[[str], None],
         on_status: Callable[[str], None] | None = None,
         on_error: Callable[[str], None] | None = None,
-        timeout: float = 6.0,
-        phrase_time_limit: float = 15.0,
+        on_state: Callable[[bool], None] | None = None,
+        timeout: float = 10.0,
+        phrase_time_limit: float = 45.0,
     ) -> bool:
-        """Разовое распознавание голоса по нажатию кнопки микрофона (в фоновом потоке)."""
+        """
+        Разовое распознавание голоса по кнопке микрофона или после отклика по имени.
+        Поддерживает длинные фразы (до 45 сек) с естественными паузами до 1.8–4 сек.
+        """
         if not sr or not self._recognizer:
             if on_error:
                 on_error("Установи SpeechRecognition и PyAudio для голосового ввода.")
@@ -60,11 +77,18 @@ class VoiceInputController:
             if self._listening_once:
                 return False
             self._listening_once = True
+            self._cancel_once.clear()
 
         def worker() -> None:
+            if on_state:
+                on_state(True)
             try:
+                pause_sec = self._get_pause_threshold()
+                self._recognizer.pause_threshold = pause_sec
+                self._recognizer.non_speaking_duration = min(0.6, pause_sec * 0.4)
+
                 if on_status:
-                    on_status("Слушаю...")
+                    on_status("Слушаю... (говори спокойно, паузы разрешены)")
                 with sr.Microphone() as source:
                     self._recognizer.adjust_for_ambient_noise(source, duration=0.35)
                     audio = self._recognizer.listen(
@@ -72,6 +96,8 @@ class VoiceInputController:
                         timeout=timeout,
                         phrase_time_limit=phrase_time_limit,
                     )
+                if self._cancel_once.is_set():
+                    return
                 if on_status:
                     on_status("Распознаю речь...")
                 text = self._recognize_audio(audio)
@@ -90,6 +116,8 @@ class VoiceInputController:
             finally:
                 with self._lock:
                     self._listening_once = False
+                if on_state:
+                    on_state(False)
 
         threading.Thread(target=worker, daemon=True).start()
         return True
@@ -125,17 +153,21 @@ class VoiceInputController:
 
         def loop() -> None:
             print(f"[WakeWord] Фоновое прослушивание запущено (имя: {get_assistant_name()}).")
+            wake_rec = sr.Recognizer()
+            wake_rec.dynamic_energy_threshold = True
+            wake_rec.pause_threshold = 0.9
+
             while not self._wake_stop.is_set():
                 if not is_module_enabled("wake_word"):
                     time.sleep(1.5)
                     continue
-                if self._listening_once:
-                    time.sleep(0.4)
+                if self.is_listening():
+                    time.sleep(0.35)
                     continue
                 try:
                     with sr.Microphone() as source:
-                        self._recognizer.adjust_for_ambient_noise(source, duration=0.25)
-                        audio = self._recognizer.listen(source, timeout=3.0, phrase_time_limit=6.0)
+                        wake_rec.adjust_for_ambient_noise(source, duration=0.25)
+                        audio = wake_rec.listen(source, timeout=3.0, phrase_time_limit=7.0)
                     if self._wake_stop.is_set():
                         break
                     text = self._recognize_audio(audio)

@@ -81,7 +81,7 @@ from config import (
     YT_WINDOW_SIZE,
 )
 from core.deepseek_client import DeepSeekClient
-from core.memory import ensure_memory_file, restore_last_archive
+from core.memory import archive_and_reset_memory, ensure_memory_file, restore_last_archive
 from core.module_manager import (
     get_assistant_name,
     get_base_module,
@@ -95,10 +95,13 @@ from core.settings import load_settings, update_settings
 from core.tts import VoiceEngine
 from modules.idle_chat import IdleChatTracker
 from modules.resource_monitor import ResourceMonitor
+from modules.tg_voice import synthesize_voice_mp3
 from modules.timers_notes import poll_due_timers
 from modules.voice_input import VoiceInputController
 from ui.guide_window import GuideWindow
 from ui.long_text_panel import LongTextPanel
+from ui.settings_window import SettingsWindow
+from ui.vn_chat_box import PixelDialogueBox
 
 IS_WINDOWS = sys.platform == "win32"
 WATCH_MODE_DEFAULT = bool(getattr(config, "WATCH_MODE_ENABLED", False))
@@ -173,6 +176,33 @@ def _make_eye_icon(color: str = "#E5E5EA") -> QIcon:
     return QIcon(pix)
 
 
+
+def _make_camera_icon(color: str = "#FF8A8E") -> QIcon:
+    pix = QPixmap(24, 24)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+    pen = QPen(QColor(color), 1.65)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+
+    # Корпус фотоаппарата
+    p.drawRoundedRect(QRectF(3.0, 7.2, 18.0, 12.2), 2.8, 2.8)
+    # Верхний выступ видоискателя
+    top = QPainterPath()
+    top.moveTo(7.8, 7.2)
+    top.lineTo(9.4, 4.6)
+    top.lineTo(14.6, 4.6)
+    top.lineTo(16.2, 7.2)
+    p.drawPath(top)
+    # Объектив
+    p.drawEllipse(QRectF(8.6, 9.9, 6.8, 6.8))
+    p.end()
+    return QIcon(pix)
+
+
 def _make_mic_icon(color: str = "#E5E5EA") -> QIcon:
     pix = QPixmap(24, 24)
     pix.fill(Qt.GlobalColor.transparent)
@@ -228,6 +258,7 @@ class BrainWorker(QThread):
     tg_messages_polled = pyqtSignal(list)
     speaking_changed = pyqtSignal(bool)
     setting_changed = pyqtSignal(str, object)
+    error_action_requested = pyqtSignal(str, str)
 
     def __init__(self):
         super().__init__()
@@ -399,6 +430,7 @@ class BrainWorker(QThread):
         self._client = DeepSeekClient(screen_capturer=self._request_screen_capture)
         self._client.set_interim_callback(self._on_interim_reply)
         self._client.set_setting_changed_callback(self._on_setting_changed)
+        self._client.set_voice_synthesizer(lambda txt, emo: synthesize_voice_mp3(txt, emo, self._tts))
         try:
             self._busy = True
             self.status_changed.emit("Подключаюсь...")
@@ -407,7 +439,10 @@ class BrainWorker(QThread):
                 return
             if greeting:
                 self.reply_ready.emit(emotion, greeting)
-                self._tts.speak(greeting, emotion)
+                if getattr(self._client, "last_error_kind", None) == "deepseek":
+                    self.error_action_requested.emit("deepseek", greeting)
+                else:
+                    self._tts.speak(greeting, emotion)
             self._busy = False
 
             while True:
@@ -430,8 +465,8 @@ class BrainWorker(QThread):
                     if cmd == "set_show_browser":
                         self._apply_pending_browser_toggle()
                     elif cmd == "reset":
-                        self.status_changed.emit("Архивирую память и открываю новый чат...")
-                        emotion, reply = self._client.reset_memory(archive_facts=True)
+                        self.status_changed.emit("Открываю новый чат DeepSeek (память сохраняется)...")
+                        emotion, reply = self._client.reset_memory(archive_facts=False)
                         if reply and not self._client._aborted:
                             self.reply_ready.emit(emotion, reply)
                             self._tts.speak(reply, emotion)
@@ -440,7 +475,10 @@ class BrainWorker(QThread):
                         emotion, reply = self._client.send_message(payload)
                         if reply and not self._client._aborted:
                             self.reply_ready.emit(emotion, reply)
-                            self._tts.speak(reply, emotion)
+                            if getattr(self._client, "last_error_kind", None) == "deepseek":
+                                self.error_action_requested.emit("deepseek", reply)
+                            else:
+                                self._tts.speak(reply, emotion)
                             self._check_chat_start_trigger()
                     elif cmd == "ask_screen" and isinstance(payload, tuple):
                         text, img_path = payload
@@ -448,7 +486,10 @@ class BrainWorker(QThread):
                         emotion, reply = self._client.send_message(text, image_path=img_path)
                         if reply and not self._client._aborted:
                             self.reply_ready.emit(emotion, reply)
-                            self._tts.speak(reply, emotion)
+                            if getattr(self._client, "last_error_kind", None) == "deepseek":
+                                self.error_action_requested.emit("deepseek", reply)
+                            else:
+                                self._tts.speak(reply, emotion)
                             self._check_chat_start_trigger()
                     elif cmd == "watch_screen" and isinstance(payload, tuple):
                         img_path, stream_mode = payload
@@ -519,13 +560,17 @@ class BrainWorker(QThread):
                         if cmd == "poll_tg_chat":
                             print(f"[TG Poll] Ошибка: {e}")
                         else:
-                            self.reply_ready.emit("angry", f"Сбой: {e}")
+                            err_msg = f"Сбой: {e}"
+                            self.reply_ready.emit("angry", err_msg)
+                            self.error_action_requested.emit("general", err_msg)
                 finally:
                     self._busy = False
         except Exception as e:
             traceback.print_exc()
             if not (self._client and self._client._aborted):
-                self.reply_ready.emit("angry", f"Ошибка: {e}")
+                err_msg = f"Ошибка: {e}"
+                self.reply_ready.emit("angry", err_msg)
+                self.error_action_requested.emit("general", err_msg)
         finally:
             self._busy = False
             try:
@@ -539,6 +584,7 @@ class WaifuOverlay(QWidget):
     _stt_result_sig = pyqtSignal(str)
     _stt_status_sig = pyqtSignal(str)
     _stt_error_sig = pyqtSignal(str)
+    _stt_state_sig = pyqtSignal(bool)
     _wake_only_sig = pyqtSignal()
 
     def __init__(self):
@@ -555,6 +601,10 @@ class WaifuOverlay(QWidget):
         self._voice_input = VoiceInputController()
         self._long_panel = LongTextPanel()
         self._guide_window: GuideWindow | None = None
+        self._settings_window: SettingsWindow | None = None
+        self._vn_box = PixelDialogueBox()
+        self._chat_style = str(load_settings().get('chat_style', 'classic') or 'classic')
+        self._input_placeholder = str(load_settings().get('input_placeholder', '') or '')
 
         # Состояние всех настроек (подгружается в _init_worker)
         self._voice_muted = False
@@ -641,6 +691,7 @@ class WaifuOverlay(QWidget):
         self._stt_result_sig.connect(self._on_stt_result)
         self._stt_status_sig.connect(self._set_bot_text)
         self._stt_error_sig.connect(self._set_bot_text)
+        self._stt_state_sig.connect(self._set_mic_active)
         self._wake_only_sig.connect(self._on_wake_only)
 
         self._load_sprites()
@@ -765,7 +816,7 @@ class WaifuOverlay(QWidget):
         input_row.setSpacing(5)
 
         self.input_box = QLineEdit()
-        self.input_box.setPlaceholderText(f"Написать {get_assistant_name()}...")
+        self.input_box.setPlaceholderText(self._get_input_placeholder())
         self.input_box.setStyleSheet(
             f"""
             QLineEdit {{
@@ -822,7 +873,7 @@ class WaifuOverlay(QWidget):
         input_row.addWidget(self.eye_btn)
 
         self.red_eye_btn = QPushButton()
-        self.red_eye_btn.setIcon(_make_eye_icon("#FF5A5F"))
+        self.red_eye_btn.setIcon(_make_camera_icon("#FF8A8E"))
         self.red_eye_btn.setIconSize(QSize(18, 18))
         self.red_eye_btn.setFixedSize(34, 36)
         self.red_eye_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -927,6 +978,64 @@ class WaifuOverlay(QWidget):
         self.continue_bar.hide()
         layout.addWidget(self.continue_bar)
 
+        # 6. ПАНЕЛЬ БЫСТРЫХ ДЕЙСТВИЙ ПРИ ОШИБКАХ (Открыть Chromium / Перезапустить)
+        self.error_bar = QWidget()
+        ebar_layout = QHBoxLayout(self.error_bar)
+        ebar_layout.setContentsMargins(0, 4, 0, 0)
+        ebar_layout.setSpacing(6)
+
+        err_btn_primary = f"""
+            QPushButton {{
+                background-color: rgba(10, 132, 255, 225);
+                color: #FFFFFF;
+                border: none;
+                border-radius: 12px;
+                padding: 6px 10px;
+                font-size: 11.5px;
+                font-weight: 600;
+                font-family: {_FONT_STACK};
+            }}
+            QPushButton:hover {{
+                background-color: rgba(40, 148, 255, 240);
+            }}
+        """
+        err_btn_secondary = f"""
+            QPushButton {{
+                background-color: rgba(58, 58, 64, 230);
+                color: #F5F5F7;
+                border: 1px solid rgba(255, 255, 255, 45);
+                border-radius: 12px;
+                padding: 6px 10px;
+                font-size: 11.5px;
+                font-family: {_FONT_STACK};
+            }}
+            QPushButton:hover {{
+                background-color: rgba(78, 78, 86, 245);
+            }}
+        """
+
+        self.err_browser_btn = QPushButton("Открыть Chromium")
+        self.err_browser_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.err_browser_btn.setStyleSheet(err_btn_primary)
+        self.err_browser_btn.clicked.connect(self._on_err_open_chromium)
+        ebar_layout.addWidget(self.err_browser_btn, stretch=1)
+
+        self.err_restart_btn = QPushButton("Перезапустить")
+        self.err_restart_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.err_restart_btn.setStyleSheet(err_btn_secondary)
+        self.err_restart_btn.clicked.connect(self._restart_app)
+        ebar_layout.addWidget(self.err_restart_btn, stretch=1)
+
+        self.err_dismiss_btn = QPushButton("✕")
+        self.err_dismiss_btn.setFixedSize(28, 28)
+        self.err_dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.err_dismiss_btn.setStyleSheet(err_btn_secondary)
+        self.err_dismiss_btn.clicked.connect(self._hide_error_bar)
+        ebar_layout.addWidget(self.err_dismiss_btn)
+
+        self.error_bar.hide()
+        layout.addWidget(self.error_bar)
+
         # Сердечко поверх спрайта
         self.heart_label = QLabel(self)
         if "heart" in self._sprites:
@@ -945,6 +1054,7 @@ class WaifuOverlay(QWidget):
         self.heart_label.setGraphicsEffect(self._heart_opacity)
 
         self._refresh_module_ui()
+        self._apply_input_and_bubble_theme()
         self.adjustSize()
 
     # --- Позиция окна и загрузка настроек ---
@@ -962,8 +1072,8 @@ class WaifuOverlay(QWidget):
         update_settings(window_x=int(self.x()), window_y=int(self.y()))
 
     def _refresh_module_ui(self) -> None:
-        self.mic_btn.setVisible(is_module_enabled("voice_input"))
-        self.input_box.setPlaceholderText(f"Написать {get_assistant_name()}...")
+        self.mic_btn.setVisible(is_module_enabled("voice_input") or is_module_enabled("wake_word"))
+        self.input_box.setPlaceholderText(self._get_input_placeholder())
         self.red_eye_btn.setToolTip(f"Скриншот с задержкой ({self._delayed_screen_sec} сек)")
 
         if is_module_enabled("stream_mode"):
@@ -1051,6 +1161,7 @@ class WaifuOverlay(QWidget):
         self.worker.tg_messages_polled.connect(self._on_tg_messages_received)
         self.worker.speaking_changed.connect(self._on_speaking_changed)
         self.worker.setting_changed.connect(self._on_agent_setting_changed)
+        self.worker.error_action_requested.connect(self._show_error_bar)
 
         self._refresh_module_ui()
         self.worker.start()
@@ -1059,7 +1170,8 @@ class WaifuOverlay(QWidget):
 
     def _on_agent_setting_changed(self, key: str, value: object) -> None:
         if key == "assistant_name":
-            self.input_box.setPlaceholderText(f"Написать {value}...")
+            self.input_box.setPlaceholderText(self._get_input_placeholder())
+            self._vn_box.refresh_name()
             self._sync_wake_word()
         elif key == "voice_volume":
             self._voice_volume = int(value)
@@ -1153,6 +1265,12 @@ class WaifuOverlay(QWidget):
             self._schedule_bubble_hide()
 
     def _fade_in_bubble(self) -> None:
+        if self._chat_style == "vn_pixel":
+            self.bot_scroll.hide()
+            self._bubble_slot.hide()
+            self._bubble_slot.hide()
+            return
+        self._bubble_slot.show()
         self.bot_scroll.show()
         if self._bubble_fade and self._bubble_opacity:
             self._bubble_fade.stop()
@@ -1162,7 +1280,7 @@ class WaifuOverlay(QWidget):
             self._bubble_fade.start()
 
     def _fade_out_bubble(self) -> None:
-        if self._bubble_autohide_ms <= 0:
+        if self._chat_style == "vn_pixel" or self._bubble_autohide_ms <= 0:
             return
         if self._is_speaking or self.worker.is_busy():
             self._schedule_bubble_hide()
@@ -1176,8 +1294,233 @@ class WaifuOverlay(QWidget):
         else:
             self.bot_scroll.hide()
 
+    def _get_input_placeholder(self) -> str:
+        custom = self._input_placeholder.strip()
+        return custom if custom else f"Написать {get_assistant_name()}..."
+
+    def _set_input_placeholder(self, text: str) -> None:
+        self._input_placeholder = text.strip()
+        update_settings(input_placeholder=self._input_placeholder)
+        self.input_box.setPlaceholderText(self._get_input_placeholder())
+
+    def _apply_input_and_bubble_theme(self) -> None:
+        is_vn = (self._chat_style == "vn_pixel")
+        if is_vn:
+            self.input_box.setStyleSheet(
+                f"""
+                QLineEdit {{
+                    background-color: rgba(34, 24, 38, 236);
+                    color: #FFF5FA;
+                    border: 2px solid #F9B5D0;
+                    border-radius: 6px;
+                    padding: 7px 12px;
+                    font-size: 13px;
+                    font-family: 'JetBrains Mono', 'Consolas', {_FONT_STACK};
+                }}
+                QLineEdit:focus {{
+                    border: 2px solid #FFD8E8;
+                    background-color: rgba(44, 30, 50, 246);
+                }}
+                """
+            )
+            self.user_bubble.setStyleSheet(
+                f"""
+                QLabel {{
+                    background-color: rgba(46, 30, 52, 224);
+                    color: #FFE4F0;
+                    border: 1.5px solid rgba(249, 181, 208, 170);
+                    border-radius: 6px;
+                    padding: 7px 12px;
+                    font-size: 12px;
+                    font-family: 'JetBrains Mono', 'Consolas', {_FONT_STACK};
+                }}
+                """
+            )
+            btn_vn = """
+                QPushButton {
+                    background-color: rgba(34, 24, 38, 236);
+                    border: 2px solid #F9B5D0;
+                    border-radius: 6px;
+                    color: #F9B5D0;
+                    font-size: 12px;
+                    font-weight: 700;
+                }
+                QPushButton:hover {
+                    background-color: rgba(56, 36, 62, 245);
+                    border: 2px solid #FFD8E8;
+                }
+            """
+            self.mic_btn.setStyleSheet(btn_vn)
+            self.eye_btn.setStyleSheet(btn_vn)
+            self.red_eye_btn.setStyleSheet(btn_vn)
+            self.eye_btn.setIcon(_make_eye_icon("#F9B5D0"))
+            self.red_eye_btn.setIcon(_make_camera_icon("#F9B5D0"))
+            self.mic_btn.setIcon(_make_mic_icon("#F9B5D0"))
+        else:
+            self.input_box.setStyleSheet(
+                f"""
+                QLineEdit {{
+                    background-color: rgba(28, 28, 30, 228);
+                    color: #FFFFFF;
+                    border: 1px solid rgba(255, 255, 255, 42);
+                    border-radius: 16px;
+                    padding: 8px 12px;
+                    font-size: 13px;
+                    font-family: {_FONT_STACK};
+                }}
+                QLineEdit:focus {{
+                    border: 1px solid rgba(255, 255, 255, 110);
+                    background-color: rgba(38, 38, 42, 240);
+                }}
+                """
+            )
+            self.user_bubble.setStyleSheet(
+                f"""
+                QLabel {{
+                    background-color: rgba(58, 58, 62, 205);
+                    color: #D1D1D6;
+                    border: 1px solid rgba(255, 255, 255, 28);
+                    border-radius: 14px;
+                    padding: 7px 14px;
+                    font-size: 12px;
+                    font-family: {_FONT_STACK};
+                }}
+                """
+            )
+            icon_btn_classic = """
+                QPushButton {
+                    background-color: rgba(28, 28, 30, 228);
+                    border: 1px solid rgba(255, 255, 255, 42);
+                    border-radius: 16px;
+                }
+                QPushButton:hover {
+                    background-color: rgba(48, 48, 52, 240);
+                    border: 1px solid rgba(255, 255, 255, 95);
+                }
+                QPushButton:pressed {
+                    background-color: rgba(65, 65, 70, 245);
+                }
+            """
+            self.mic_btn.setStyleSheet(icon_btn_classic)
+            self.eye_btn.setStyleSheet(icon_btn_classic)
+            self.red_eye_btn.setStyleSheet(
+                """
+                QPushButton {
+                    background-color: rgba(45, 22, 24, 228);
+                    border: 1px solid rgba(255, 90, 95, 95);
+                    border-radius: 16px;
+                    color: #FF8A8E;
+                    font-size: 12px;
+                    font-weight: 600;
+                }
+                QPushButton:hover {
+                    background-color: rgba(70, 28, 32, 240);
+                    border: 1px solid rgba(255, 90, 95, 160);
+                }
+                QPushButton:pressed {
+                    background-color: rgba(95, 34, 38, 245);
+                }
+                """
+            )
+            self.eye_btn.setIcon(_make_eye_icon("#E5E5EA"))
+            self.red_eye_btn.setIcon(_make_camera_icon("#FF8A8E"))
+            self.mic_btn.setIcon(_make_mic_icon("#E5E5EA"))
+
+    def _apply_chat_style(self) -> None:
+        self._apply_input_and_bubble_theme()
+        is_vn = (self._chat_style == "vn_pixel")
+        if is_vn:
+            self._bubble_hide_timer.stop()
+            self.bot_scroll.hide()
+            self._bubble_slot.hide()
+            self.adjustSize()
+            self._vn_box.refresh_name()
+            self._vn_box.set_text(self.bot_bubble.text())
+            if self.isVisible():
+                self._vn_box.reposition(self)
+                self._vn_box.show()
+        else:
+            self._vn_box.hide()
+            self._bubble_slot.show()
+            self.bot_scroll.show()
+            self.adjustSize()
+
+    def _select_chat_style(self, style: str) -> None:
+        clean = style if style in ("classic", "vn_pixel") else "classic"
+        self._chat_style = clean
+        update_settings(chat_style=clean)
+        self._apply_chat_style()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._chat_style == "vn_pixel":
+            QTimer.singleShot(80, self._apply_chat_style)
+
+    def _show_error_bar(self, kind: str, _msg: str = "") -> None:
+        self.err_browser_btn.show()
+        self.err_restart_btn.setVisible(kind != "deepseek")
+        self.error_bar.show()
+
+    def _hide_error_bar(self) -> None:
+        self.error_bar.hide()
+
+    def _on_err_open_chromium(self) -> None:
+        self._hide_error_bar()
+        self._toggle_show_browser(True)
+
+    def _restart_app(self) -> None:
+        if self._exiting:
+            return
+        self._exiting = True
+        self._save_position()
+        self._voice_input.stop_wake_word()
+        self._watch_timer.stop()
+        self._stream_timer.stop()
+        self._local_timers_poll.stop()
+        self._idle_timer.stop()
+        self._notes_ping_timer.stop()
+        self._delayed_timer.stop()
+        self._stop_tg_chat_mode(show_prompt=False)
+        self._long_panel.hide()
+        self._vn_box.hide()
+        self._vn_box.hide()
+        if self._guide_window:
+            self._guide_window.hide()
+        if self._settings_window:
+            self._settings_window.hide()
+        self.hide()
+        self.worker.stop()
+        self.worker.wait(2000)
+
+        main_py = Path(config.BASE_DIR) / "main.py"
+        kwargs = {}
+        if IS_WINDOWS:
+            kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0)
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen([sys.executable, str(main_py)], cwd=str(config.BASE_DIR), **kwargs)
+        QApplication.quit()
+        os._exit(0)
+
+    def _archive_memory_only(self) -> None:
+        archived, _ = archive_and_reset_memory()
+        if archived > 0:
+            self._set_bot_text(f"Сохранила {archived} записей в memory_old.json и очистила memory.json.")
+        else:
+            self._set_bot_text("memory.json уже содержит только базовый шаблон.")
+
     def _set_bot_text(self, text: str) -> None:
         self.bot_bubble.setText(text)
+        if self._chat_style == "vn_pixel":
+            self.bot_scroll.hide()
+            self._bubble_slot.hide()
+            self._vn_box.set_text(text)
+            if self.isVisible():
+                if not self._vn_box.isVisible():
+                    self._vn_box.reposition(self)
+                self._vn_box.show()
+            return
+
         inner_width = WINDOW_WIDTH - 28
         content_h = self.bot_bubble.heightForWidth(inner_width)
         if content_h <= 0:
@@ -1251,12 +1594,28 @@ class WaifuOverlay(QWidget):
 
     # --- Голосовой ввод (микрофон + wake-word) ---
 
+    def _set_mic_active(self, active: bool) -> None:
+        if active:
+            self.mic_btn.setIcon(_make_mic_icon("#FFFFFF"))
+            self.mic_btn.setStyleSheet(
+                """
+                QPushButton {
+                    background-color: rgba(255, 59, 48, 225);
+                    border: 1.5px solid rgba(255, 160, 155, 240);
+                    border-radius: 16px;
+                }
+                """
+            )
+        else:
+            self._apply_input_and_bubble_theme()
+
     def _on_mic_clicked(self) -> None:
         self._idle_tracker.touch()
         self._voice_input.listen_once(
             on_result=self._stt_result_sig.emit,
             on_status=self._stt_status_sig.emit,
             on_error=self._stt_error_sig.emit,
+            on_state=self._stt_state_sig.emit,
         )
 
     def _on_stt_result(self, text: str) -> None:
@@ -1271,10 +1630,12 @@ class WaifuOverlay(QWidget):
 
     def _on_wake_only(self) -> None:
         self._idle_tracker.touch()
+        self.mic_btn.show()
+        self._set_mic_active(True)
         self.set_emotion("happy")
         self._set_bot_text("Да, я слушаю!")
         self.worker.speak_local("Да, я слушаю!", "happy")
-        QTimer.singleShot(900, self._on_mic_clicked)
+        QTimer.singleShot(650, self._on_mic_clicked)
 
     # --- Красный глазик (скриншот с задержкой) ---
 
@@ -1282,7 +1643,7 @@ class WaifuOverlay(QWidget):
         if self._delayed_timer.isActive():
             self._delayed_timer.stop()
             self.red_eye_btn.setText("")
-            self.red_eye_btn.setIcon(_make_eye_icon("#FF5A5F"))
+            self._apply_input_and_bubble_theme()
             self._set_bot_text("Отменила отложенный скриншот.")
             return
 
@@ -1303,7 +1664,7 @@ class WaifuOverlay(QWidget):
 
         self._delayed_timer.stop()
         self.red_eye_btn.setText("")
-        self.red_eye_btn.setIcon(_make_eye_icon("#FF5A5F"))
+        self._apply_input_and_bubble_theme()
         self._do_send_screen(self._delayed_prompt)
         self._delayed_prompt = ""
 
@@ -1460,6 +1821,11 @@ class WaifuOverlay(QWidget):
         if scaled:
             self.sprite_label.setPixmap(scaled)
 
+    def _on_menu_heart(self) -> None:
+        self.set_emotion("love")
+        self._set_bot_text("<3")
+        self.show_heart()
+
     def show_heart(self) -> None:
         start_x = self.width() // 2 + 45
         start_y = self.sprite_label.y() + 60
@@ -1515,6 +1881,8 @@ class WaifuOverlay(QWidget):
 
     def _on_reply(self, emotion: str, text: str) -> None:
         self._idle_tracker.touch()
+        if emotion not in ('angry', 'sad'):
+            self._hide_error_bar()
         is_long = (emotion == "explain") or (len(text) >= LONG_TEXT_THRESHOLD)
 
         if is_long:
@@ -1716,6 +2084,14 @@ class WaifuOverlay(QWidget):
         set_module_enabled(mod_id, checked)
         self._refresh_module_ui()
 
+    def open_settings_window(self) -> None:
+        if self._settings_window is not None:
+            self._settings_window.close()
+        self._settings_window = SettingsWindow(self)
+        self._settings_window.show()
+        self._settings_window.raise_()
+        self._settings_window.activateWindow()
+
     def open_guide_window(self) -> None:
         if self._guide_window is None:
             self._guide_window = GuideWindow()
@@ -1735,8 +2111,11 @@ class WaifuOverlay(QWidget):
         self._stop_tg_chat_mode(show_prompt=False)
         self._hide_continue_bar()
         self._long_panel.hide()
+        self._vn_box.hide()
         if self._guide_window:
             self._guide_window.hide()
+        if self._settings_window:
+            self._settings_window.hide()
         self.user_bubble.clear()
         self.user_bubble.hide()
         self.set_emotion("neutral")
@@ -1759,8 +2138,11 @@ class WaifuOverlay(QWidget):
         self._delayed_timer.stop()
         self._stop_tg_chat_mode(show_prompt=False)
         self._long_panel.hide()
+        self._vn_box.hide()
         if self._guide_window:
             self._guide_window.hide()
+        if self._settings_window:
+            self._settings_window.hide()
         self.hide()
         self.worker.stop()
         self.worker.wait(2500)
@@ -1776,7 +2158,9 @@ class WaifuOverlay(QWidget):
         if self._drag_pos and event.buttons() == Qt.MouseButton.LeftButton:
             self.move(event.globalPosition().toPoint() - self._drag_pos)
             if self._long_panel.isVisible():
-                self._long_panel.reposition(self)
+                self._long_panel.follow_anchor(self)
+            if self._vn_box.isVisible():
+                self._vn_box.reposition(self)
             event.accept()
 
     def mouseReleaseEvent(self, event) -> None:
@@ -1806,7 +2190,7 @@ class WaifuOverlay(QWidget):
         menu.setStyleSheet(_MENU_STYLE)
 
         heart_action = QAction("Показать сердечко", self)
-        heart_action.triggered.connect(self.show_heart)
+        heart_action.triggered.connect(self._on_menu_heart)
         menu.addAction(heart_action)
 
         if self._chat_mode_active:
@@ -1814,324 +2198,16 @@ class WaifuOverlay(QWidget):
             stop_chat_action.triggered.connect(lambda: self._stop_tg_chat_mode(show_prompt=False))
             menu.addAction(stop_chat_action)
 
-        settings_menu = QMenu("Настройки", self)
-        settings_menu.setStyleSheet(_MENU_STYLE)
+        menu.addSeparator()
 
-        # Мониторинг ресурсов (в шапке меню настроек)
-        if is_module_enabled("resource_monitor"):
-            res_act = QAction(self._resource_monitor.format_summary(), self)
-            res_act.setEnabled(False)
-            settings_menu.addAction(res_act)
-            settings_menu.addSeparator()
+        settings_act = QAction("Настройки…", self)
+        settings_act.triggered.connect(self.open_settings_window)
+        menu.addAction(settings_act)
 
-        # 0. МОДУЛИ
-        mod_menu = QMenu("Модули (AURA 5.0)", settings_menu)
-        mod_menu.setStyleSheet(_MENU_STYLE)
-
-        base_specs = get_modules_by_category("base")
-        self._add_radio_submenu(
-            mod_menu,
-            "Базовый движок (взаимоисключающий)",
-            [(s.id, s.title) for s in base_specs],
-            get_base_module(),
-            self._select_base_module,
-        )
-
-        mod_menu.addSeparator()
-        for spec in get_modules_by_category("extra"):
-            act = QAction(spec.title, self)
-            act.setCheckable(True)
-            act.setChecked(is_module_enabled(spec.id))
-            act.triggered.connect(lambda checked, mid=spec.id: self._toggle_extra_module(mid, checked))
-            mod_menu.addAction(act)
-
-        mod_menu.addSeparator()
-        for spec in get_modules_by_category("paid"):
-            act = QAction(f"★ {spec.title}", self)
-            act.setEnabled(False)
-            mod_menu.addAction(act)
-
-        mod_menu.addSeparator()
-        wizard_act = QAction("Мастер проверки ПК и имени…", self)
-        wizard_act.triggered.connect(self._open_setup_wizard)
-        mod_menu.addAction(wizard_act)
-        settings_menu.addMenu(mod_menu)
-
-        # 1. ГОЛОС И МИКРОФОН
-        voice_menu = QMenu("Голос (TTS / RVC / Микрофон)", settings_menu)
-        voice_menu.setStyleSheet(_MENU_STYLE)
-
-        mute_act = QAction("Включить голос" if self._voice_muted else "Выключить голос", self)
-        mute_act.triggered.connect(self._toggle_voice)
-        voice_menu.addAction(mute_act)
-
-        self._add_radio_submenu(
-            voice_menu,
-            "Пресет голоса",
-            self.worker.get_voice_presets(),
-            self._current_preset,
-            self._select_preset,
-        )
-        self._add_radio_submenu(
-            voice_menu,
-            f"Громкость голоса ({self._voice_volume}%)",
-            [(v, f"{v}%") for v in (20, 40, 60, 80, 100)],
-            self._voice_volume,
-            self._select_voice_volume,
-        )
-        self._add_radio_submenu(
-            voice_menu,
-            f"Тон RVC ({self._rvc_pitch:+d})",
-            [(p, f"{p:+d}") for p in (-4, -2, 0, 2, 4, 6, 8)],
-            self._rvc_pitch,
-            self._select_rvc_pitch,
-        )
-
-        fx_act = QAction("Аудио-эффекты эмоций", self)
-        fx_act.setCheckable(True)
-        fx_act.setChecked(self._emotion_fx)
-        fx_act.triggered.connect(self._toggle_emotion_fx)
-        voice_menu.addAction(fx_act)
-
-        wake_act = QAction(f"Откликаться на имя («{get_assistant_name()}»)", self)
-        wake_act.setCheckable(True)
-        wake_act.setChecked(is_module_enabled("wake_word"))
-        wake_act.triggered.connect(self._toggle_wake_word)
-        voice_menu.addAction(wake_act)
-
-        voice_menu.addSeparator()
-        open_rvc_act = QAction("Открыть папку голосов (assets/rvc)", self)
-        open_rvc_act.triggered.connect(self._open_rvc_dir)
-        voice_menu.addAction(open_rvc_act)
-        settings_menu.addMenu(voice_menu)
-
-        # 2. МУЗЫКА, YOUTUBE И SOUNDCLOUD
-        media_menu = QMenu("Музыка, YouTube и SoundCloud", settings_menu)
-        media_menu.setStyleSheet(_MENU_STYLE)
-
-        self._add_radio_submenu(
-            media_menu,
-            f"Громкость ({self._music_volume}%)",
-            [(v, f"{v}%") for v in (10, 20, 30, 40, 60, 80, 100)],
-            self._music_volume,
-            self._select_music_volume,
-        )
-        self._add_radio_submenu(
-            media_menu,
-            f"YouTube плеер ({self._yt_player})",
-            [
-                ("browser", "Браузер (сразу видео, рекомендуется для Windows)"),
-                ("ffplay", "ffplay (мини-окно)"),
-                ("mpv", "mpv (лёгкое окно)"),
-            ],
-            self._yt_player,
-            self._select_yt_player,
-        )
-
-        audio_only_act = QAction("YouTube: только звук (без окна видео)", self)
-        audio_only_act.setCheckable(True)
-        audio_only_act.setChecked(self._yt_audio_only)
-        audio_only_act.triggered.connect(self._toggle_yt_audio_only)
-        media_menu.addAction(audio_only_act)
-
-        self._add_radio_submenu(
-            media_menu,
-            f"Размер окна ({self._yt_window_size})",
-            [(s, s) for s in ("480x270", "640x360", "854x480", "1280x720")],
-            self._yt_window_size,
-            self._select_yt_window_size,
-        )
-        self._add_radio_submenu(
-            media_menu,
-            f"Куки браузера ({self._yt_cookies_browser or 'выкл'})",
-            [
-                ("firefox", "Firefox"),
-                ("chrome", "Chrome"),
-                ("edge", "Edge"),
-                ("chromium", "Chromium"),
-                ("opera", "Opera"),
-                ("brave", "Brave"),
-                ("", "Выключено"),
-            ],
-            self._yt_cookies_browser,
-            self._select_yt_cookies_browser,
-        )
-        settings_menu.addMenu(media_menu)
-
-        # 3. TELEGRAM
-        if is_module_enabled("telegram"):
-            tg_menu = QMenu("Telegram", settings_menu)
-            tg_menu.setStyleSheet(_MENU_STYLE)
-
-            tg_toggle_act = QAction("Разрешить доступ к Telegram", self)
-            tg_toggle_act.setCheckable(True)
-            tg_toggle_act.setChecked(self._tg_enabled)
-            tg_toggle_act.triggered.connect(self._toggle_tg_enabled)
-            tg_menu.addAction(tg_toggle_act)
-
-            tg_auto_act = QAction("Автономно писать без спроса", self)
-            tg_auto_act.setCheckable(True)
-            tg_auto_act.setChecked(self._tg_auto)
-            tg_auto_act.setEnabled(self._tg_enabled)
-            tg_auto_act.triggered.connect(self._toggle_tg_auto)
-            tg_menu.addAction(tg_auto_act)
-
-            tg_prefix_act = QAction("Подписывать сообщения в ТГ", self)
-            tg_prefix_act.setCheckable(True)
-            tg_prefix_act.setChecked(self._tg_prefix)
-            tg_prefix_act.setEnabled(self._tg_enabled)
-            tg_prefix_act.triggered.connect(self._toggle_tg_prefix)
-            tg_menu.addAction(tg_prefix_act)
-
-            prefix_style_menu = self._add_radio_submenu(
-                tg_menu,
-                f"Стиль подписи ({self._tg_prefix_text})",
-                [(s, s) for s in TG_PREFIX_STYLES],
-                self._tg_prefix_text,
-                self._select_tg_prefix_text,
-            )
-            prefix_style_menu.setEnabled(self._tg_enabled)
-            prefix_style_menu.addSeparator()
-            custom_prefix_act = QAction("Свой вариант…", self)
-            custom_prefix_act.triggered.connect(self._edit_custom_tg_prefix)
-            prefix_style_menu.addAction(custom_prefix_act)
-
-            dur_menu = self._add_radio_submenu(
-                tg_menu,
-                f"Время режима общения ({self._chat_duration_min} мин)",
-                [(m, f"{m} минут") for m in (2, 5, 10, 15, 30)],
-                self._chat_duration_min,
-                self._set_chat_duration,
-            )
-            dur_menu.setEnabled(self._tg_enabled)
-
-            hist_menu = self._add_radio_submenu(
-                tg_menu,
-                f"История чата ({self._tg_history_limit} сообщ.)",
-                [(n, f"{n} сообщений") for n in (5, 10, 15, 20, 30)],
-                self._tg_history_limit,
-                self._set_tg_history_limit,
-            )
-            hist_menu.setEnabled(self._tg_enabled)
-
-            tg_menu.addSeparator()
-            tg_open_act = QAction("Открыть Telegram Web", self)
-            tg_open_act.triggered.connect(self.worker.open_telegram)
-            tg_menu.addAction(tg_open_act)
-            settings_menu.addMenu(tg_menu)
-
-        # 4. ПАМЯТЬ, ЗАМЕТКИ И ИНТЕРФЕЙС
-        settings_menu.addSeparator()
-
-        rename_act = QAction(f"Сменить имя ({get_assistant_name()})…", self)
-        rename_act.triggered.connect(self._edit_assistant_name)
-        settings_menu.addAction(rename_act)
-
-        mem_menu = QMenu("Память, заметки и мозг", settings_menu)
-        mem_menu.setStyleSheet(_MENU_STYLE)
-
-        mem_act = QAction("Долгосрочная память (memory.json)", self)
-        mem_act.setCheckable(True)
-        mem_act.setChecked(self._memory_enabled)
-        mem_act.triggered.connect(self._toggle_memory_enabled)
-        mem_menu.addAction(mem_act)
-
-        open_mem_act = QAction("Открыть memory.json", self)
-        open_mem_act.triggered.connect(self._open_memory_file)
-        mem_menu.addAction(open_mem_act)
-
-        open_old_act = QAction("Открыть архив (memory_old.json)", self)
-        open_old_act.triggered.connect(self._open_old_memory_file)
-        mem_menu.addAction(open_old_act)
-
-        restore_old_act = QAction("Восстановить последний архив памяти", self)
-        restore_old_act.triggered.connect(self._restore_old_memory)
-        mem_menu.addAction(restore_old_act)
-
-        mem_menu.addSeparator()
-        open_notes_act = QAction("Открыть заметки (notes.json)", self)
-        open_notes_act.triggered.connect(self._open_notes_file)
-        mem_menu.addAction(open_notes_act)
-
-        mem_menu.addSeparator()
-        self._add_radio_submenu(
-            mem_menu,
-            f"Повтор инструкций (каждые {self._remind_every} сообщ.)",
-            [(n, f"Каждые {n} сообщ.") for n in (2, 3, 5, 7, 10)],
-            self._remind_every,
-            self._select_remind_every,
-        )
-        self._add_radio_submenu(
-            mem_menu,
-            f"Второй мозг (каждые {self._second_brain_every} отв.)",
-            [(n, f"Каждые {n} ответов") for n in (50, 75, 100)],
-            self._second_brain_every,
-            self._select_second_brain_every,
-        )
-        settings_menu.addMenu(mem_menu)
-
-        # Настройки интерфейса и наблюдения
-        ui_menu = QMenu("Экран и интерфейс", settings_menu)
-        ui_menu.setStyleSheet(_MENU_STYLE)
-
-        self._add_radio_submenu(
-            ui_menu,
-            f"Задержка красного глазика ({self._delayed_screen_sec} сек)",
-            [(s, f"{s} сек") for s in (1, 2, 3, 5, 8, 10)],
-            self._delayed_screen_sec,
-            self._select_delayed_screen_sec,
-        )
-        self._add_radio_submenu(
-            ui_menu,
-            f"Сторона большого окна ({'слева' if self._long_text_side == 'left' else 'справа'})",
-            [("left", "Слева от помощницы"), ("right", "Справа от помощницы")],
-            self._long_text_side,
-            self._select_long_text_side,
-        )
-
-        autohide_label = f"{self._bubble_autohide_ms // 1000} сек" if self._bubble_autohide_ms > 0 else "выкл"
-        self._add_radio_submenu(
-            ui_menu,
-            f"Автоскрытие баббла ({autohide_label})",
-            [(0, "Не скрывать"), (10_000, "10 секунд"), (20_000, "20 секунд"), (40_000, "40 секунд"), (60_000, "60 секунд")],
-            self._bubble_autohide_ms,
-            self._select_bubble_autohide,
-        )
-
-        watch_act = QAction(f"Режим наблюдения (каждые {self._watch_interval_min} мин)", self)
-        watch_act.setCheckable(True)
-        watch_act.setChecked(self._watch_mode)
-        watch_act.triggered.connect(self._toggle_watch_mode)
-        ui_menu.addAction(watch_act)
-
-        self._add_radio_submenu(
-            ui_menu,
-            f"Интервал наблюдения ({self._watch_interval_min} мин)",
-            [(m, f"{m} минут") for m in (2, 5, 10, 15, 30)],
-            self._watch_interval_min,
-            self._select_watch_interval,
-        )
-        settings_menu.addMenu(ui_menu)
-
-        browser_act = QAction("Показывать браузер (Chromium)", self)
-        browser_act.setCheckable(True)
-        browser_act.setChecked(self._show_browser)
-        browser_act.triggered.connect(self._toggle_show_browser)
-        settings_menu.addAction(browser_act)
-
-        settings_menu.addSeparator()
-
-        reset_act = QAction("Новый чат (архив памяти → memory_old.json)", self)
-        reset_act.triggered.connect(self._on_reset_memory)
-        settings_menu.addAction(reset_act)
-
-        settings_menu.addSeparator()
-
-        guide_act = QAction("Инструкция (пошаговая и про модули)…", self)
+        guide_act = QAction("Инструкция", self)
         guide_act.triggered.connect(self.open_guide_window)
-        settings_menu.addAction(guide_act)
+        menu.addAction(guide_act)
 
-        menu.addMenu(settings_menu)
         menu.addSeparator()
 
         quit_act = QAction("Выход", self)

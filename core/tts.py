@@ -434,6 +434,73 @@ class VoiceEngine:
                 _safe_unlink(p)
         return final_path
 
+    def synthesize_to_wav(self, text: str, emotion: str = "neutral") -> Path | None:
+        """
+        Синтезирует весь текст текущим выбранным голосом (RVC / Silero / облачный TTS + эффекты эмоций)
+        в один временный аудиофайл (для отправки голосовых в Telegram и т. п.).
+        """
+        clean_text = self._clean_common(text)
+        if not clean_text:
+            return None
+
+        chunks = split_into_sentences(clean_text)
+        if not chunks:
+            return None
+
+        ts = int(time.time() * 1000)
+        parts: list[Path] = []
+        try:
+            with self._synth_lock:
+                for idx, chunk in enumerate(chunks):
+                    stem = f"aura_export_{ts}_{idx}"
+                    p = self._synth_chunk(chunk, emotion, stem)
+                    if p and p.is_file():
+                        parts.append(p)
+        except Exception as e:
+            print(f"[TTS] Ошибка экспорта голоса: {e}")
+            for p in parts:
+                _safe_unlink(p)
+            return None
+
+        if not parts:
+            return None
+        if len(parts) == 1:
+            return parts[0]
+
+        merged_wav = self._tmp_dir / f"aura_export_{ts}_merged.wav"
+        try:
+            if self._ffmpeg:
+                cmd = [self._ffmpeg, "-y", "-loglevel", "error"]
+                for p in parts:
+                    cmd.extend(["-i", str(p)])
+                n = len(parts)
+                filter_str = "".join(f"[{i}:a]" for i in range(n)) + f"concat=n={n}:v=0:a=1[out]"
+                cmd.extend(["-filter_complex", filter_str, "-map", "[out]", str(merged_wav)])
+                res = subprocess.run(cmd, check=False, creationflags=_SUBPROCESS_FLAGS)
+                if res.returncode == 0 and merged_wav.is_file():
+                    for p in parts:
+                        _safe_unlink(p)
+                    return merged_wav
+
+            # Фоллбек без ffmpeg: склейка WAV через soundfile
+            arrays: list[np.ndarray] = []
+            sample_rate = SILERO_SAMPLE_RATE
+            for p in parts:
+                data, sr = sf.read(str(p), dtype="float32")
+                sample_rate = sr
+                arrays.append(data)
+            if arrays:
+                sf.write(str(merged_wav), np.concatenate(arrays), sample_rate)
+                for p in parts:
+                    _safe_unlink(p)
+                return merged_wav
+        except Exception as e:
+            print(f"[TTS] Ошибка склейки аудио: {e}")
+
+        for p in parts[1:]:
+            _safe_unlink(p)
+        return parts[0]
+
     def speak(self, text: str, emotion: str = "neutral") -> None:
         if self.muted:
             return
