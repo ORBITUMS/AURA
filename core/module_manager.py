@@ -1,4 +1,4 @@
-"""Реестр модулей AURA 5.6 (базовые, дополнительные, пользовательские, платные),
+"""Реестр модулей AURA 5.7 (базовые, дополнительные, пользовательские, платные),
 автоподключение в инструкции и автопроверка ПК."""
 
 import ast
@@ -48,12 +48,29 @@ MODULES: tuple[ModuleSpec, ...] = (
         ),
     ),
     ModuleSpec(
-        id="api_llm",
-        title="Своя LLM + свой API голоса (заглушка)",
-        description="Подключение собственного LLM API и кастомного голосового API (скоро).",
+        id="local_llm",
+        title="Локальная LLM (Ollama / LM Studio)",
+        description="Полностью локальная модель на твоём ПК через OpenAI-совместимый сервер (Ollama / LM Studio).",
         category="base",
         default_enabled=False,
-        is_stub=True,
+        is_stub=False,
+        guide_title="Локальная LLM (Ollama / LM Studio)",
+        guide_body=(
+            "Установи Ollama или LM Studio, запусти локальный сервер (по умолчанию http://localhost:11434/v1) "
+            "и укажи название модели в Настройки → Модули. Работает полностью офлайн."
+        ),
+    ),
+    ModuleSpec(
+        id="api_llm",
+        title="LLM по API (OpenAI-совместимый)",
+        description="Подключение любого OpenAI-совместимого API (OpenAI, OpenRouter, Groq, DeepSeek API и др.).",
+        category="base",
+        default_enabled=False,
+        is_stub=False,
+        guide_title="LLM по API",
+        guide_body=(
+            "Укажи URL сервера (например https://api.openai.com/v1), свой API-ключ и название модели в Настройки → Модули."
+        ),
     ),
     # --- Дополнительные модули ---
     ModuleSpec(
@@ -121,6 +138,18 @@ MODULES: tuple[ModuleSpec, ...] = (
         ),
     ),
     ModuleSpec(
+        id="tg_full_history",
+        title="Анализ всей переписки Telegram",
+        description="Выгружает выбранное число сообщений (или всю переписку) из чата Telegram — только текст, без файлов — для анализа.",
+        category="extra",
+        default_enabled=True,
+        guide_title="Анализ всей переписки Telegram",
+        guide_body=(
+            "Выгружает текстовую переписку из выбранного чата Telegram (без медиа и файлов) и отправляет на анализ: "
+            "«просмотри весь чат с ... и расскажи об этом человеке» или через Настройки → Анализ переписки ТГ."
+        ),
+    ),
+    ModuleSpec(
         id="stream_mode",
         title="Режим стрима (1 мин)",
         description="Скриншот экрана каждую минуту с живым комментарием происходящего.",
@@ -140,7 +169,7 @@ MODULES: tuple[ModuleSpec, ...] = (
         default_enabled=False,
         guide_title="Второй мозг",
         guide_body=(
-            "Чтобы длинный чат в DeepSeek не тормозил, «Второй мозг» периодически делает краткую выжимку во второй вкладке, "
+            "Чтобы длинный диалог не тормозил, «Второй мозг» периодически делает краткую выжимку во второй вкладке, "
             "переносит важные факты в memory.json и начинает свежую переписку без потери контекста."
         ),
     ),
@@ -171,13 +200,13 @@ MODULES: tuple[ModuleSpec, ...] = (
     ModuleSpec(
         id="timers_notes",
         title="Таймеры, напоминалки и заметки",
-        description="Локальные таймеры без DeepSeek, список дел на день и напоминания раз в час.",
+        description="Автономные локальные таймеры, список дел на день и напоминания раз в час.",
         category="extra",
         default_enabled=True,
         guide_title="Таймеры и заметки",
         guide_body=(
             "Примеры: «поставь таймер на 5 минут пельмени», «запиши дело сдать лабу», «покажи мои дела». "
-            "Таймеры тикают локально без запросов к DeepSeek, а о невыполненных делах она мягко напомнит раз в час."
+            "Таймеры тикают локально автономно, а о невыполненных делах она мягко напомнит раз в час."
         ),
     ),
     ModuleSpec(
@@ -254,13 +283,37 @@ MODULES: tuple[ModuleSpec, ...] = (
     ModuleSpec(
         id="eye_care",
         title="Забота о глазах (20-20-20)",
-        description="Раз в 20 минут мягко напоминает оторваться от экрана на 20 секунд (локально, без DeepSeek).",
+        description="Раз в 20 минут мягко напоминает оторваться от экрана на 20 секунд.",
         category="extra",
         default_enabled=False,
         guide_title="Таймер 20-20-20 и активное окно",
         guide_body=(
             "Раз в 20 минут помощница локально (со спрайтом sleepy.png или idea.png) напоминает посмотреть "
             "вдаль на 20 секунд, чтобы глаза отдохнули."
+        ),
+    ),
+    ModuleSpec(
+        id="scenarios",
+        title="Сценарии (ответы без ИИ)",
+        description="При совпадении фразы мгновенно отвечает заданной репликой без обращения к ИИ.",
+        category="extra",
+        default_enabled=True,
+        guide_title="Сценарии (ответы без ИИ)",
+        guide_body=(
+            "В Настройки → Сценарии можно задать пары «фраза-триггер → ответ и эмоция». "
+            "Срабатывает мгновенно (0.05 сек) без отправки запроса в ИИ."
+        ),
+    ),
+    ModuleSpec(
+        id="window_control",
+        title="Закрытие окон и программ",
+        description="Позволяет закрывать указанные окна или приложения фразами «закрой браузер», «выключи блокнот» и т.п.",
+        category="extra",
+        default_enabled=True,
+        guide_title="Закрытие окон и программ",
+        guide_body=(
+            "Скажи или напиши «закрой VS Code» или «выключи телеграм» — помощница аккуратно закроет окно. "
+            "Сама AURA и системные процессы защищены."
         ),
     ),
     # --- Платные модули (заглушки) ---
@@ -284,7 +337,7 @@ MODULES: tuple[ModuleSpec, ...] = (
 
 MODULES_BY_ID: dict[str, ModuleSpec] = {m.id: m for m in MODULES}
 BASE_MODULE_IDS: tuple[str, ...] = tuple(m.id for m in MODULES if m.category == "base")
-TELEGRAM_MODULE_IDS: tuple[str, ...] = ("telegram", "tg_voice", "tg_files")
+TELEGRAM_MODULE_IDS: tuple[str, ...] = ("telegram", "tg_voice", "tg_files", "tg_full_history")
 
 _CUSTOM_MODULES_CACHE: list[ModuleSpec] = []
 

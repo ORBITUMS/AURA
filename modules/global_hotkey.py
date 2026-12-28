@@ -1,4 +1,4 @@
-"""[Модуль] Глобальный хоткей вызова и скрытия оверлея (Windows / Linux)."""
+"""[Модуль] Глобальные горячие клавиши AURA (скрытие, микрофон, окно чата, скриншот, скрин по таймеру)."""
 
 import ctypes
 from ctypes import wintypes
@@ -12,37 +12,40 @@ from core.settings import load_settings, update_settings
 
 MODULE_META = {
     "id": "global_hotkey",
-    "title": "Глобальный хоткей скрытия",
-    "description": "Быстро прячет и возвращает оверлей одной комбинацией клавиш (по умолчанию Alt+A).",
+    "title": "Глобальные горячие клавиши",
+    "description": "Хоткеи для скрытия оверлея, микрофона, фокуса поля ввода, снимка экрана и снимка по таймеру.",
     "category": "extra",
     "default_enabled": True,
-    "guide_title": "Глобальный хоткей (Alt+A)",
+    "guide_title": "Глобальные горячие клавиши",
     "guide_body": (
-        "Нажми выбранную комбинацию клавиш (по умолчанию Alt+A) из любого окна или игры — "
-        "помощница и все её диалоговые окна мгновенно спрячутся, а при повторном нажатии вернутся.\n"
-        "Комбинацию можно поменять в Настройки → Глобальный хоткей. "
-        "На Windows работает без лишних библиотек (через WinAPI), на Linux — через пакет pynput (pip install pynput)."
+        "Работают из любого окна или игры (все комбинации меняются в Настройки → Горячие клавиши):\n"
+        "• Alt+A — спрятать / вернуть оверлей\n"
+        "• Alt+C — открыть и сфокусировать окно чата, чтобы сразу писать\n"
+        "• Alt+M — включить голосовой ввод (микрофон)\n"
+        "• Alt+S — мгновенный снимок экрана\n"
+        "• Alt+D — снимок экрана по таймеру\n\n"
+        "На Windows работает нативно через WinAPI, на Linux — через пакет pynput (pip install pynput)."
     ),
-    "settings": [
-        {
-            "key": "global_hotkey_combo",
-            "label": "Комбинация клавиш",
-            "type": "choice",
-            "default": "alt+a",
-            "options": [
-                ("alt+a", "Alt + A"),
-                ("ctrl+alt+a", "Ctrl + Alt + A"),
-                ("alt+q", "Alt + Q"),
-                ("ctrl+shift+a", "Ctrl + Shift + A"),
-                ("f9", "F9"),
-            ],
-        }
-    ],
 }
 
 IS_WINDOWS = sys.platform == "win32"
 
-_DEFAULT_COMBO = "alt+a"
+HOTKEY_DEFAULTS: dict[str, tuple[str, str]] = {
+    "toggle_overlay": ("global_hotkey_combo", "alt+a"),
+    "focus_chat": ("hotkey_chat", "alt+c"),
+    "mic": ("hotkey_mic", "alt+m"),
+    "screen": ("hotkey_screen", "alt+s"),
+    "delayed_screen": ("hotkey_delayed_screen", "alt+d"),
+}
+
+HOTKEY_LABELS: dict[str, str] = {
+    "toggle_overlay": "Скрыть / показать оверлей",
+    "focus_chat": "Открыть окно чата (писать ей)",
+    "mic": "Включить микрофон",
+    "screen": "Мгновенный снимок экрана",
+    "delayed_screen": "Снимок экрана по таймеру",
+}
+
 _WIN_MOD_MAP = {
     "alt": 0x0001,
     "ctrl": 0x0002,
@@ -60,15 +63,21 @@ _WIN_VK_MAP = {
 }
 
 
-def get_hotkey_combo() -> str:
-    raw = str(load_settings().get("global_hotkey_combo", _DEFAULT_COMBO) or _DEFAULT_COMBO).strip().lower()
-    return raw or _DEFAULT_COMBO
+def get_hotkey_combo(action: str = "toggle_overlay") -> str:
+    key, default = HOTKEY_DEFAULTS.get(action, ("global_hotkey_combo", "alt+a"))
+    raw = str(load_settings().get(key, default) or default).strip().lower()
+    return raw or default
 
 
-def set_hotkey_combo(combo: str) -> str:
-    clean = "+".join(p.strip().lower() for p in combo.split("+") if p.strip()) or _DEFAULT_COMBO
-    update_settings(global_hotkey_combo=clean)
+def set_hotkey_combo(combo: str, action: str = "toggle_overlay") -> str:
+    key, default = HOTKEY_DEFAULTS.get(action, ("global_hotkey_combo", "alt+a"))
+    clean = "+".join(p.strip().lower() for p in combo.split("+") if p.strip()) or default
+    update_settings(**{key: clean})
     return clean
+
+
+def get_all_hotkeys() -> dict[str, str]:
+    return {action: get_hotkey_combo(action) for action in HOTKEY_DEFAULTS}
 
 
 def _to_pynput_combo(combo: str) -> str:
@@ -93,96 +102,116 @@ def _to_pynput_combo(combo: str) -> str:
 
 
 class GlobalHotkeyController:
-    """Кроссплатформенный слушатель глобального хоткея (WinAPI на Windows, pynput на Linux/macOS)."""
+    """Кроссплатформенный слушатель набора глобальных хоткеев (WinAPI на Windows, pynput на Linux/macOS)."""
 
-    def __init__(self, on_trigger: Callable[[], None]):
-        self._on_trigger = on_trigger
+    def __init__(self, on_action: Callable[[str], None]):
+        self._on_action = on_action
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._pynput_listener = None
         self._win_thread_id: int | None = None
-        self._active_combo: str = ""
-        self._last_fire: float = 0.0
+        self._last_fire: dict[str, float] = {}
 
-    def _fire_debounced(self) -> None:
+    def _fire_debounced(self, action: str) -> None:
         now = time.monotonic()
-        if (now - self._last_fire) < 0.35:
+        if (now - self._last_fire.get(action, 0.0)) < 0.35:
             return
-        self._last_fire = now
+        self._last_fire[action] = now
         try:
-            self._on_trigger()
+            self._on_action(action)
         except Exception as e:
-            print(f"[Hotkey] Ошибка обработчика: {e}")
+            print(f"[Hotkey] Ошибка обработчика ({action}): {e}")
 
-    def start(self, combo: str | None = None) -> bool:
+    def start(self) -> bool:
         self.stop()
         if not is_module_enabled("global_hotkey"):
             return False
 
-        target = (combo or get_hotkey_combo()).strip().lower()
-        self._active_combo = target
+        combos = get_all_hotkeys()
         self._stop_event.clear()
 
         if IS_WINDOWS:
-            return self._start_windows(target)
-        return self._start_pynput(target)
+            return self._start_windows(combos)
+        return self._start_pynput(combos)
 
-    def _start_windows(self, combo: str) -> bool:
-        parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
-        mods = 0x4000  # MOD_NOREPEAT
-        vk = 0
-        for p in parts:
-            if p in _WIN_MOD_MAP:
-                mods |= _WIN_MOD_MAP[p]
-            else:
-                vk = _WIN_VK_MAP.get(p.upper(), _WIN_VK_MAP.get(p, 0))
-        if not vk:
-            print(f"[Hotkey] Не удалось разобрать клавишу «{combo}» для Windows.")
+    def _start_windows(self, combos: dict[str, str]) -> bool:
+        parsed: list[tuple[int, str, str, int, int]] = []
+        for idx, (action, combo) in enumerate(combos.items(), start=1):
+            parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+            mods = 0x4000  # MOD_NOREPEAT
+            vk = 0
+            for p in parts:
+                if p in _WIN_MOD_MAP:
+                    mods |= _WIN_MOD_MAP[p]
+                else:
+                    vk = _WIN_VK_MAP.get(p.upper(), _WIN_VK_MAP.get(p, 0))
+            if vk:
+                parsed.append((idx, action, combo, mods, vk))
+
+        if not parsed:
             return False
 
         def win_loop() -> None:
             user32 = ctypes.windll.user32
             kernel32 = ctypes.windll.kernel32
             self._win_thread_id = kernel32.GetCurrentThreadId()
-            hotkey_id = 1
-            if not user32.RegisterHotKey(None, hotkey_id, mods, vk):
-                print(f"[Hotkey] Не удалось зарегистрировать {combo.upper()} (возможно, занят другой программой).")
+            id_to_action: dict[int, str] = {}
+            registered_labels: list[str] = []
+
+            for hid, action, combo, mods, vk in parsed:
+                if user32.RegisterHotKey(None, hid, mods, vk):
+                    id_to_action[hid] = action
+                    registered_labels.append(f"{action}={combo.upper()}")
+                else:
+                    print(f"[Hotkey] Не удалось зарегистрировать {combo.upper()} ({action}).")
+
+            if not id_to_action:
+                self._win_thread_id = None
                 return
-            print(f"[Hotkey] Глобальный хоткей активен (WinAPI): {combo.upper()}")
+
+            print(f"[Hotkey] Активны (WinAPI): {', '.join(registered_labels)}")
             msg = wintypes.MSG()
             try:
                 while not self._stop_event.is_set():
                     ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                     if ret <= 0:
                         break
-                    if msg.message == 0x0312 and msg.wParam == hotkey_id:
-                        self._fire_debounced()
+                    if msg.message == 0x0312 and msg.wParam in id_to_action:
+                        self._fire_debounced(id_to_action[msg.wParam])
             finally:
-                user32.UnregisterHotKey(None, hotkey_id)
+                for hid in id_to_action:
+                    user32.UnregisterHotKey(None, hid)
                 self._win_thread_id = None
-                print("[Hotkey] Остановлен (WinAPI).")
+                print("[Hotkey] Остановлены (WinAPI).")
 
         self._thread = threading.Thread(target=win_loop, daemon=True)
         self._thread.start()
         return True
 
-    def _start_pynput(self, combo: str) -> bool:
+    def _start_pynput(self, combos: dict[str, str]) -> bool:
         try:
             from pynput import keyboard as pynput_kb
         except ImportError:
-            print("[Hotkey] Для глобального хоткея на Linux установи pynput: pip install pynput")
+            print("[Hotkey] Для глобальных хоткеев на Linux установи pynput: pip install pynput")
             return False
 
-        pynput_str = _to_pynput_combo(combo)
+        mapping: dict[str, Callable[[], None]] = {}
+        labels: list[str] = []
+        for action, combo in combos.items():
+            pynput_str = _to_pynput_combo(combo)
+            if pynput_str not in mapping:
+                mapping[pynput_str] = lambda a=action: self._fire_debounced(a)
+                labels.append(f"{action}={combo.upper()}")
+
         try:
-            listener = pynput_kb.GlobalHotKeys({pynput_str: self._fire_debounced})
+            listener = pynput_kb.GlobalHotKeys(mapping)
             listener.daemon = True
             listener.start()
             self._pynput_listener = listener
-            print(f"[Hotkey] Глобальный хоткей активен: {combo.upper()} ({pynput_str})")
+            print(f"[Hotkey] Активны: {', '.join(labels)}")
             return True
         except Exception as e:
-            print(f"[Hotkey] Не удалось запустить слушатель {combo.upper()}: {e}")
+            print(f"[Hotkey] Не удалось запустить слушатель: {e}")
             return False
 
     def stop(self) -> None:

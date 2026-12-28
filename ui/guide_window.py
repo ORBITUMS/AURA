@@ -1,4 +1,4 @@
-"""Окно пошаговой инструкции AURA 5.6: темы слева в столбик, кнопки Назад/Далее слева, автоподключение модулей."""
+"""Окно пошаговой инструкции AURA 5.7: темы слева в столбик, кнопки Назад/Далее слева, автоподключение модулей."""
 
 from html import escape
 
@@ -23,12 +23,12 @@ _FONT_STACK = "'SF Pro Text', 'Segoe UI', -apple-system, 'Inter', 'Ubuntu', sans
 
 _GUIDE_STYLE = f"""
 QWidget#GuideRoot {{
-    background-color: #1C1C1E;
+    background-color: #1A181E;
     color: #F5F5F7;
     font-family: {_FONT_STACK};
 }}
 QFrame#Sidebar {{
-    background-color: #242426;
+    background-color: #221D26;
     border-right: 1px solid rgba(255, 255, 255, 18);
 }}
 QLabel {{
@@ -49,8 +49,8 @@ QLabel#SideSection {{
     letter-spacing: 0.5px;
 }}
 QLabel#TopNotice {{
-    background-color: rgba(10, 132, 255, 34);
-    border: 1px solid rgba(10, 132, 255, 105);
+    background-color: rgba(255, 111, 168, 36);
+    border: 1px solid rgba(255, 142, 192, 125);
     border-radius: 10px;
     padding: 9px 14px;
     color: #FFFFFF;
@@ -58,12 +58,12 @@ QLabel#TopNotice {{
     font-weight: 700;
 }}
 QLabel#Title {{
-    font-size: 20px;
+    font-size: 23px;
     font-weight: 700;
     color: #FFFFFF;
 }}
 QLabel#CardTitle {{
-    font-size: 14px;
+    font-size: 15px;
     font-weight: 700;
     color: #FFFFFF;
 }}
@@ -76,7 +76,7 @@ QLabel#CustomBadge {{
     font-weight: 600;
 }}
 QLabel#Body {{
-    font-size: 12.5px;
+    font-size: 13.5px;
     color: #D1D1D6;
     line-height: 1.45;
 }}
@@ -85,8 +85,8 @@ QLabel#Credits {{
     color: #636366;
 }}
 QFrame#Card {{
-    background-color: #2C2C2E;
-    border: 1px solid rgba(255, 255, 255, 22);
+    background-color: #2B2430;
+    border: 1px solid rgba(255, 174, 212, 42);
     border-radius: 14px;
 }}
 QPushButton.NavBtn {{
@@ -100,16 +100,16 @@ QPushButton.NavBtn {{
     font-weight: 500;
 }}
 QPushButton.NavBtn:hover {{
-    background-color: rgba(255, 255, 255, 16);
+    background-color: rgba(255, 111, 168, 36);
     color: #FFFFFF;
 }}
 QPushButton.NavBtn:checked {{
-    background-color: #0A84FF;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #FF5C9E, stop:1 #FF85B6);
     color: #FFFFFF;
     font-weight: 600;
 }}
 QPushButton#MacPrimary {{
-    background-color: #0A84FF;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #FF5C9E, stop:1 #FF85B6);
     color: #FFFFFF;
     border: none;
     border-radius: 9px;
@@ -118,7 +118,7 @@ QPushButton#MacPrimary {{
     font-weight: 600;
 }}
 QPushButton#MacPrimary:hover {{
-    background-color: #2894FF;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #FF6FA8, stop:1 #FF99C2);
 }}
 QPushButton#MacPrimary:disabled, QPushButton#MacSecondary:disabled {{
     opacity: 0.4;
@@ -320,12 +320,6 @@ class GuideWindow(QWidget):
         r_lay.setContentsMargins(22, 18, 22, 18)
         r_lay.setSpacing(12)
 
-        top_notice = QLabel("Инструкция всегда доступна в самом низу настроек (ПКМ → Настройки → Инструкция)!")
-        top_notice.setObjectName("TopNotice")
-        top_notice.setWordWrap(True)
-        top_notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        r_lay.addWidget(top_notice)
-
         r_lay.addWidget(self.stack, stretch=1)
 
         root.addWidget(sidebar)
@@ -348,6 +342,14 @@ class GuideWindow(QWidget):
 
     def _visible_items(self) -> list[tuple[str, QPushButton, QWidget]]:
         return [(tid, btn, pg) for tid, btn, pg in self._nav_items if btn.isVisible()]
+
+
+    def open_topic(self, topic_id: str) -> None:
+        self.refresh_modules(animated=False)
+        for tid, _btn, page in self._nav_items:
+            if tid == topic_id:
+                self._select_page(page)
+                return
 
     def _select_page(self, target_page: QWidget) -> None:
         idx = self.stack.indexOf(target_page)

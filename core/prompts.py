@@ -1,4 +1,4 @@
-"""Системные промпты, триггерные шпаргалки и случайные реплики AURA 5.6."""
+"""Системные промпты, триггерные шпаргалки и случайные реплики AURA 5.7."""
 
 import random
 
@@ -37,9 +37,11 @@ _TG_TRIGGERS = (
     "скинь", "отправь файл", "пришли файл", "кинь файл",
 )
 _MUSIC_TRIGGERS = (
-    "музык", "трек", "песн", "ютуб", "youtube", "видео", "пауз",
+    "музык", "трек", "песн", "ютуб", "youtube", "видео", "видос", "ролик", "клип", "пауз",
     "выключи звук", "выключи музык", "саундклауд", "саундкауд", "soundcloud", "ск ",
 )
+_WINDOW_CLOSE_TRIGGERS = ("закрой ", "выключи ", "заверши ")
+_TG_SEND_VERBS = ("напиши ", "отправь ", "перешли ", "скинь ", "черкни ")
 _TIMER_TRIGGERS = (
     "таймер", "напоминал", "напомни", "засеки", "будильник", "через ", "минут", "секунд",
 )
@@ -101,6 +103,7 @@ def build_available_commands_text(compact: bool = False) -> str:
     tg_on = is_module_enabled("telegram")
     tg_voice_on = tg_on and is_module_enabled("tg_voice")
     tg_files_on = tg_on and is_module_enabled("tg_files")
+    tg_hist_on = tg_on and is_module_enabled("tg_full_history")
     google_on = is_module_enabled("google_search")
     timers_on = is_module_enabled("timers_notes")
     sc_on = is_module_enabled("soundcloud")
@@ -130,6 +133,8 @@ def build_available_commands_text(compact: bool = False) -> str:
                 tg_line += ", [TG_VOICE: Название чата | текст голосового]"
             if tg_files_on:
                 tg_line += ", [TG_FILE_FIND: примерное название], [TG_FILE: Название чата | путь_или_название]"
+            if tg_hist_on:
+                tg_line += ", [TG_HISTORY: Название чата | кол-во_или_all | что посмотреть]"
             items.append(tg_line)
         if timers_on:
             items.append(
@@ -169,6 +174,11 @@ def build_available_commands_text(compact: bool = False) -> str:
                 "- Отправить файл с ПК в Telegram (можно указать точный путь или примерное название — если найдётся несколько, я покажу список на выбор): "
                 "[TG_FILE: Название чата | путь_или_описание]\n"
                 if tg_files_on else ""
+            )
+            + (
+                "- Просмотреть всю переписку (или N текстовых сообщений, без файлов) и проанализировать: "
+                "[TG_HISTORY: Название чата | 200 или all | задача или вопрос]\n"
+                if tg_hist_on else ""
             )
             + "Не совмещай [TG_CHAT_START] и [TG_SEND] в одном ответе."
         )
@@ -213,6 +223,8 @@ def build_available_commands_text(compact: bool = False) -> str:
         )
     if vscode_on:
         sys_lines.append("- Открыть VS Code: [SYS_CMD: open_vscode]")
+    if is_module_enabled("window_control"):
+        sys_lines.append("- Закрыть окно или программу: [SYS_CMD: close_window | название]")
     sys_lines.append("- Выключить приложение: [SYS_CMD: app_exit]")
     sections.append(f"{idx}. Управление ПК, браузером, зрением и музыкой:\n" + "\n".join(sys_lines))
     idx += 1
@@ -327,8 +339,21 @@ def build_context_hints(
     low = text.lower()
     hints: list[str] = []
 
-    asks_commands = any(k in low for k in _CMD_TRIGGERS)
-    if asks_commands or include_full_card:
+    wants_tg_send = (
+        tg_enabled
+        and is_module_enabled("telegram")
+        and any(v in low for v in _TG_SEND_VERBS)
+        and any(t in low for t in ("тг", "телеграм", "чат", "сообщени", "ему", "ей", "3.14", "даш", "пидиди"))
+    )
+    if wants_tg_send:
+        hints.append(
+            "ПРИОРИТЕТ: пользователь просит ОТПРАВИТЬ сообщение в Telegram! "
+            "НЕ пиши шпаргалок, объяснений и не отвечай пользователю текстом вместо отправки — "
+            "сразу отправь сообщение адресату командой [TG_SEND: ИмяЧата | текст] и коротко (1 фразой) подтверди отправку."
+        )
+
+    asks_commands = (not wants_tg_send) and any(k in low for k in _CMD_TRIGGERS)
+    if asks_commands or (include_full_card and not wants_tg_send):
         hints.append(f"Доступные команды: {build_available_commands_text(compact=True)}")
         if is_wedding_active():
             hints.append(f"Режим «Свадьба» активен: общайся нежно и зови пользователя «{get_wedding_pet_name()}».")
@@ -371,7 +396,7 @@ def build_context_hints(
             )
 
     if any(k in low for k in _MUSIC_TRIGGERS):
-        m_parts = ["YouTube: [SYS_CMD: yt_play | запрос]"]
+        m_parts = ["YouTube (при любом слове «видео» / «другое видео» используй [SYS_CMD: yt_play | новый запрос], а НЕ music_next!): [SYS_CMD: yt_play | запрос]"]
         if is_module_enabled("soundcloud"):
             m_parts.append("SoundCloud (пиши коротко 1–3 слова: жанр/артист/трек, БЕЗ слов '15 треков' в запросе; кол-во треков можно указать через |): [SYS_CMD: sc_play | жанр или трек] или [SYS_CMD: sc_play | ambient electronic | 15]")
         if is_tool_available("ffmpeg"):
@@ -384,13 +409,16 @@ def build_context_hints(
     if is_tool_available("vscode") and any(k in low for k in _VSCODE_TRIGGERS):
         hints.append("VS Code: [SYS_CMD: open_vscode].")
 
+    if is_module_enabled("window_control") and any(k in low for k in _WINDOW_CLOSE_TRIGGERS):
+        hints.append("Закрытие окна/программы: [SYS_CMD: close_window | название окна или программы].")
+
     if tg_enabled and is_module_enabled("telegram") and any(k in low for k in _TG_TRIGGERS):
         tg_hint = (
             "Telegram (подставляй РЕАЛЬНОЕ имя чата, НИКОГДА не пиши буквально «Название чата»): "
             "[TG_READ: ИмяЧата | 10], [TG_CHAT_START: ИмяЧата | 10], [SYS_CMD: tg_chat_stop]"
         )
-        if tg_auto:
-            tg_hint += ", [TG_SEND: ИмяЧата | текст]"
+        if tg_auto or wants_tg_send or any(v in low for v in _TG_SEND_VERBS):
+            tg_hint += ", отправить сообщение: [TG_SEND: ИмяЧата | текст]"
         if is_module_enabled("tg_voice"):
             tg_hint += ", голосовое MP3 своим голосом: [TG_VOICE: ИмяЧата | текст]"
         elif "голосов" in low:
@@ -400,9 +428,13 @@ def build_context_hints(
                 ", отправка файла с ПК: [TG_FILE: ИмяЧата | путь_или_примерное_описание] "
                 "(или сначала посмотри файлы на ПК через [TG_FILE_FIND: запрос] и сама выбери лучший)"
             )
+        if is_module_enabled("tg_full_history"):
+            tg_hint += (
+                ", анализ всей переписки (только текст): [TG_HISTORY: ИмяЧата | all или число | вопрос]"
+            )
         hints.append(tg_hint + ".")
 
-    if any(k in low for k in _SETTINGS_TRIGGERS):
+    if (not wants_tg_send) and any(k in low for k in _SETTINGS_TRIGGERS):
         hints.append(f"Настройки: [SET_OPT: ключ | значение]. Ключи: {_SHORT_SETTINGS_KEYS}.")
 
     if is_module_enabled("screen_control") and any(k in low for k in _MOUSE_TRIGGERS):
@@ -472,7 +504,8 @@ def build_tg_chat_prompt(
             f"«{name} (ты):» — твои реплики; «Пользователь:» — твой хозяин (ему отвечай и выполняй его команды); остальные — собеседники.\n"
             f"История:\n{history_block}{extra_block}\n{focus}{access_rule}\n"
             "ВАЖНО: обычный текст в чат НЕ отправляется! Всё взаимодействие идёт СТРОГО через команды:\n"
-            "- Ответить в текущий чат: [TG_SAY: текст ответа]\n"
+            "- Ответить в текущий чат: [TG_SAY: текст ответа] (если пишешь «сейчас гляну / уточню / проверю» — ОБЯЗАТЕЛЬНО добавь в этом же ответе [SYS_CMD: next | что уточнить]!)\n"
+            "- Продлить время общения в этом чате: [TG_CHAT_START: Название чата | минуты]\n"
             + ("- Отправить голосовое MP3 в текущий чат: [TG_VOICE_SAY: текст]\n" if is_module_enabled("tg_voice") else "")
             + "- Промолчать: [SKIP]\n"
             "- Отправить гифку/стикер/картинку/видео/вики: [TG_INLINE: @gif/@pic/@vid/@sticker/@wiki запрос]\n"

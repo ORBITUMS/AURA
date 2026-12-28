@@ -1,7 +1,10 @@
-"""Окно первого запуска AURA 5.6: опросник со спрайтом на фоне, правами доступа и розовой шкалой с частицами."""
+"""Окно первого запуска AURA 5.7: опросник со спрайтом на фоне, правами доступа и розовой шкалой с частицами."""
 
 import math
 import random
+import subprocess
+import sys
+import threading
 
 from PyQt6.QtCore import (
     QEasingCurve,
@@ -12,6 +15,7 @@ from PyQt6.QtCore import (
     Qt,
     QTimer,
     pyqtProperty,
+    pyqtSignal,
 )
 from PyQt6.QtGui import (
     QColor,
@@ -27,9 +31,11 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QDialog,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QRadioButton,
     QScrollArea,
@@ -44,8 +50,10 @@ from core.module_manager import (
     detect_pc_capabilities,
     get_assistant_name,
     get_pc_tools,
+    get_base_module,
     mark_setup_completed,
     set_assistant_name,
+    set_base_module,
     set_pc_tools,
 )
 from core.settings import get_access_mode, load_settings, update_settings
@@ -90,8 +98,8 @@ QLabel#Hint {{
     color: #AEAEB2;
 }}
 QLabel#BadgeOk {{
-    background-color: rgba(48, 209, 88, 38);
-    color: #30D158;
+    background-color: rgba(255, 111, 168, 42);
+    color: #FF9ECD;
     border-radius: 7px;
     padding: 2px 8px;
     font-size: 11px;
@@ -272,9 +280,9 @@ class MacToggleSwitch(QCheckBox):
         if not self.isEnabled():
             track_color = QColor(58, 58, 60, 140)
         else:
-            cr = int(58 + (48 - 58) * t)
-            cg = int(58 + (209 - 58) * t)
-            cb = int(60 + (88 - 60) * t)
+            cr = int(58 + (255 - 58) * t)
+            cg = int(58 + (111 - 58) * t)
+            cb = int(60 + (168 - 60) * t)
             track_color = QColor(cr, cg, cb)
 
         path = QPainterPath()
@@ -296,7 +304,7 @@ class PinkParticleProgressBar(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(28)
+        self.setFixedHeight(40)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._progress = 0.08
         self._particles: list[dict[str, float]] = []
@@ -329,9 +337,10 @@ class PinkParticleProgressBar(QWidget):
             self._spawn_particles(count=8)
 
     def _spawn_particles(self, count: int = 1) -> None:
-        w = max(40, self.width())
-        bar_y = self.height() - 8.0
-        tip_x = max(8.0, w * self._progress)
+        pad_x = 16.0
+        w = max(40.0, float(self.width()) - pad_x * 2.0)
+        bar_y = self.height() - 16.0
+        tip_x = pad_x + max(8.0, w * self._progress)
         for _ in range(count):
             spread_x = random.uniform(max(4.0, tip_x - 36.0), min(w - 4.0, tip_x + 6.0))
             self._particles.append(
@@ -368,38 +377,41 @@ class PinkParticleProgressBar(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        w = float(self.width())
+        pad_x = 16.0
+        pad_b = 12.0
+        w = max(20.0, float(self.width()) - pad_x * 2.0)
         h = float(self.height())
         bar_h = 8.0
-        bar_y = h - bar_h - 2.0
+        bar_y = h - bar_h - pad_b
         radius = bar_h / 2.0
 
         # Фон дорожки
         track = QPainterPath()
-        track.addRoundedRect(QRectF(0.0, bar_y, w, bar_h), radius, radius)
+        track.addRoundedRect(QRectF(pad_x, bar_y, w, bar_h), radius, radius)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(255, 255, 255, 26))
         p.drawPath(track)
 
         # Заполненная розовая полоса
         fill_w = max(bar_h, w * self._progress)
-        grad = QLinearGradient(0.0, bar_y, fill_w, bar_y)
+        grad = QLinearGradient(pad_x, bar_y, pad_x + fill_w, bar_y)
         grad.setColorAt(0.0, QColor("#FF5C9E"))
         grad.setColorAt(0.65, QColor("#FF8EC0"))
         grad.setColorAt(1.0, QColor("#FFD1E6"))
 
         fill_path = QPainterPath()
-        fill_path.addRoundedRect(QRectF(0.0, bar_y, fill_w, bar_h), radius, radius)
+        fill_path.addRoundedRect(QRectF(pad_x, bar_y, fill_w, bar_h), radius, radius)
         p.setBrush(grad)
         p.drawPath(fill_path)
 
-        # Мягкое свечение на кончике шкалы
-        tip_center = QPointF(fill_w - 2.0, bar_y + bar_h / 2.0)
+        # Мягкое свечение на кончике шкалы (с запасом по краям — не обрезается даже на 100%)
+        tip_center = QPointF(pad_x + fill_w - 2.0, bar_y + bar_h / 2.0)
         glow = QRadialGradient(tip_center, 14.0)
-        glow.setColorAt(0.0, QColor(255, 200, 228, 175))
+        glow.setColorAt(0.0, QColor(255, 200, 228, 180))
+        glow.setColorAt(0.6, QColor(255, 132, 188, 70))
         glow.setColorAt(1.0, QColor(255, 110, 170, 0))
         p.setBrush(glow)
-        p.drawEllipse(tip_center, 14.0, 10.0)
+        p.drawEllipse(tip_center, 14.0, 11.0)
 
         # Частицы над шкалой
         for pt in self._particles:
@@ -415,9 +427,196 @@ class PinkParticleProgressBar(QWidget):
         p.end()
 
 
+
+_TOOL_INSTALL_INFO: dict[str, dict[str, object]] = {
+    "vscode": {
+        "title": "Visual Studio Code",
+        "manual": "Скачай VS Code с code.visualstudio.com (на Windows: winget install Microsoft.VisualStudioCode).",
+        "win_cmd": ["winget", "install", "-e", "--id", "Microsoft.VisualStudioCode"],
+        "linux_cmd": None,
+    },
+    "ffmpeg": {
+        "title": "FFmpeg / ffplay",
+        "manual": "Linux: sudo apt install -y ffmpeg\nWindows: winget install Gyan.FFmpeg",
+        "win_cmd": ["winget", "install", "Gyan.FFmpeg"],
+        "linux_cmd": None,
+    },
+    "mpv": {
+        "title": "MPV плеер",
+        "manual": "Linux: sudo apt install -y mpv\nWindows: winget install mpv.net",
+        "win_cmd": ["winget", "install", "mpv.net"],
+        "linux_cmd": None,
+    },
+    "yt_dlp": {
+        "title": "yt-dlp (YouTube / SoundCloud)",
+        "manual": "Устанавливается через pip: pip install -U yt-dlp",
+        "pip": ["yt-dlp"],
+    },
+    "microphone": {
+        "title": "Микрофон (SpeechRecognition)",
+        "manual": "Устанавливается через pip: pip install SpeechRecognition PyAudio",
+        "pip": ["SpeechRecognition"],
+    },
+    "screen_click": {
+        "title": "Управление мышью (pyautogui)",
+        "manual": "Устанавливается через pip: pip install pyautogui",
+        "pip": ["pyautogui"],
+    },
+}
+
+
+class GlowingStartButton(QPushButton):
+    """Большая розовая кнопка с плавным увеличением и мягким свечением сзади при наведении."""
+
+    def __init__(self, text: str, parent=None):
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._base_w = 340
+        self._base_h = 54
+        self.setFixedSize(self._base_w, self._base_h)
+        self.setStyleSheet(
+            """
+            QPushButton {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #FF5498, stop:1 #FF85B8);
+                color: #FFFFFF;
+                border: 2px solid rgba(255, 220, 238, 195);
+                border-radius: 16px;
+                font-size: 16px;
+                font-weight: 700;
+            }
+            QPushButton:hover {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #FF69A6, stop:1 #FFA0C8);
+                border: 2px solid #FFF0F7;
+            }
+            QPushButton:pressed {
+                background-color: #E54D8A;
+            }
+            """
+        )
+
+        self._shadow = QGraphicsDropShadowEffect(self)
+        self._shadow.setOffset(0, 0)
+        self._shadow.setColor(QColor(255, 111, 168, 120))
+        self._shadow.setBlurRadius(14)
+        self.setGraphicsEffect(self._shadow)
+
+        self._hover_t = 0.0
+        self._anim = QPropertyAnimation(self, b"hover_t", self)
+        self._anim.setDuration(190)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def _get_hover_t(self) -> float:
+        return self._hover_t
+
+    def _set_hover_t(self, val: float) -> None:
+        self._hover_t = float(val)
+        w = int(round(self._base_w + 18 * self._hover_t))
+        h = int(round(self._base_h + 6 * self._hover_t))
+        self.setFixedSize(w, h)
+        self._shadow.setBlurRadius(14.0 + 18.0 * self._hover_t)
+        self._shadow.setColor(QColor(255, 111, 168, int(115 + 110 * self._hover_t)))
+
+    hover_t = pyqtProperty(float, fget=_get_hover_t, fset=_set_hover_t)
+
+    def enterEvent(self, event) -> None:
+        self._anim.stop()
+        self._anim.setStartValue(self._hover_t)
+        self._anim.setEndValue(1.0)
+        self._anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._anim.stop()
+        self._anim.setStartValue(self._hover_t)
+        self._anim.setEndValue(0.0)
+        self._anim.start()
+        super().leaveEvent(event)
+
+
+class ToolInstallerDialog(QDialog):
+    """Мини-окно установки отсутствующего компонента прямо внутри AURA с розовой полоской и частицами."""
+
+    _done_sig = pyqtSignal(bool, str)
+
+    def __init__(self, tool_id: str, parent=None):
+        super().__init__(parent)
+        self._tool_id = tool_id
+        self._info = _TOOL_INSTALL_INFO.get(tool_id, {"title": tool_id, "manual": "Установи пакет вручную."})
+        self.setWindowTitle(f"Установка: {self._info['title']}")
+        self.setFixedSize(460, 210)
+        self.setStyleSheet(_MAC_DIALOG_STYLE)
+        self._done_sig.connect(self._on_finished)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(10)
+
+        t = QLabel(f"Установка «{self._info['title']}»")
+        t.setObjectName("Section")
+        lay.addWidget(t)
+
+        self._status = QLabel("Подготовка к установке…")
+        self._status.setObjectName("Hint")
+        self._status.setWordWrap(True)
+        lay.addWidget(self._status)
+
+        self._bar = PinkParticleProgressBar(self)
+        lay.addWidget(self._bar)
+
+        self._close_btn = QPushButton("Закрыть")
+        self._close_btn.setObjectName("MacSecondary")
+        self._close_btn.setEnabled(False)
+        self._close_btn.clicked.connect(self.accept)
+        lay.addWidget(self._close_btn, alignment=Qt.AlignmentFlag.AlignRight)
+
+        QTimer.singleShot(150, self._start_install)
+
+    def _start_install(self) -> None:
+        self._bar.set_target_progress(0.28, burst=True)
+        pip_pkgs = self._info.get("pip")
+        win_cmd = self._info.get("win_cmd") if sys.platform == "win32" else None
+
+        if pip_pkgs:
+            cmd = [sys.executable, "-m", "pip", "install", "-U", *pip_pkgs]
+            self._status.setText(f"Скачиваю и устанавливаю через pip: {' '.join(pip_pkgs)}…")
+        elif win_cmd:
+            cmd = list(win_cmd)
+            self._status.setText(f"Запускаю установщик Windows: {' '.join(cmd)}…")
+        else:
+            self._bar.set_target_progress(1.0, burst=False)
+            self._status.setText(
+                "Этот системный пакет на Linux требует sudo. Выполни в терминале:\n"
+                + str(self._info.get("manual", ""))
+            )
+            self._close_btn.setEnabled(True)
+            return
+
+        def _worker() -> None:
+            try:
+                kwargs = {"capture_output": True, "text": True, "check": False}
+                if sys.platform == "win32":
+                    kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                res = subprocess.run(cmd, **kwargs)
+                if res.returncode == 0:
+                    self._done_sig.emit(True, f"«{self._info['title']}» успешно установлено!")
+                else:
+                    err = (res.stderr or res.stdout or "Ошибка установки").strip().splitlines()[-1][:160]
+                    self._done_sig.emit(False, f"Не удалось установить автоматически: {err}")
+            except Exception as e:
+                self._done_sig.emit(False, f"Ошибка запуска установщика: {e}")
+
+        QTimer.singleShot(700, lambda: self._bar.set_target_progress(0.72, burst=True))
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_finished(self, ok: bool, msg: str) -> None:
+        self._bar.set_target_progress(1.0, burst=ok)
+        self._status.setText(msg)
+        self._close_btn.setEnabled(True)
+
+
 class SetupWizard(QDialog):
     """
-    Обновлённое приветственное окно AURA 5.6:
+    Обновлённое приветственное окно AURA 5.7:
     - Спрайт персонажа на заднем фоне (меняется с плавным переходом на каждом шаге, на старте — neko.png).
     - Пошаговый опросник: приветствие -> имя -> права управления -> проверка ПК -> финал.
     - Розовая шкала прогресса снизу с частицами.
@@ -425,12 +624,13 @@ class SetupWizard(QDialog):
 
     _STEP_SPRITES = (
         "neko",      # 0: Приветствие (котик)
-        "happy",     # 1: Знакомство / имя
-        "smug",      # 2: Права управления (только хозяин / все)
-        "search",    # 3: Проверка программ на ПК
-        "love",      # 4: Готово к запуску
+        "idea",      # 1: Ядро ИИ и голос
+        "happy",     # 2: Знакомство / имя
+        "smug",      # 3: Права управления (только хозяин / все)
+        "search",    # 4: Проверка программ на ПК
+        "love",      # 5: Готово к запуску
     )
-    _STEP_PROGRESS = (0.16, 0.38, 0.62, 0.84, 1.0)
+    _STEP_PROGRESS = (0.14, 0.32, 0.50, 0.68, 0.85, 1.0)
 
     def __init__(self, parent=None, is_reconfigure: bool = False):
         super().__init__(parent)
@@ -448,15 +648,15 @@ class SetupWizard(QDialog):
         self._sprite_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self.setWindowTitle(f"AURA {APP_VERSION} — Настройка")
-        self.setMinimumSize(820, 590)
-        self.resize(920, 620)
+        self.setMinimumSize(900, 610)
+        self.resize(1020, 650)
         self.setStyleSheet(_MAC_DIALOG_STYLE)
 
         self._load_bg_sprites()
         self._build_ui()
 
         if self._is_reconfigure:
-            self._go_to_step(3, burst=False)
+            self._go_to_step(4, burst=False)
         else:
             self._go_to_step(0, burst=False)
 
@@ -531,7 +731,7 @@ class SetupWizard(QDialog):
             target_h = int(h * 0.90)
             scaled = pix.scaledToHeight(target_h, Qt.TransformationMode.SmoothTransformation)
             x = w - scaled.width() + 24
-            y = h - scaled.height() - 18
+            y = h - scaled.height()
             p.save()
             p.setOpacity(opacity * 0.88)
             p.drawPixmap(x, y, scaled)
@@ -559,17 +759,18 @@ class SetupWizard(QDialog):
         main_row.setSpacing(0)
 
         left_col = QWidget()
-        left_col.setMaximumWidth(560)
+        left_col.setMaximumWidth(600)
         l_lay = QVBoxLayout(left_col)
         l_lay.setContentsMargins(0, 0, 0, 0)
         l_lay.setSpacing(10)
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_welcome_page())   # 0
-        self.stack.addWidget(self._build_name_page())      # 1
-        self.stack.addWidget(self._build_access_page())    # 2
-        self.stack.addWidget(self._build_pc_page())        # 3
-        self.stack.addWidget(self._build_finish_page())    # 4
+        self.stack.addWidget(self._build_engine_page())    # 1
+        self.stack.addWidget(self._build_name_page())      # 2
+        self.stack.addWidget(self._build_access_page())    # 3
+        self.stack.addWidget(self._build_pc_page())        # 4
+        self.stack.addWidget(self._build_finish_page())    # 5
         l_lay.addWidget(self.stack, stretch=1)
 
         main_row.addWidget(left_col, stretch=3)
@@ -590,7 +791,7 @@ class SetupWizard(QDialog):
         self.stack.setCurrentIndex(idx)
         self._set_bg_sprite(self._STEP_SPRITES[idx])
         self.progress_bar.set_target_progress(self._STEP_PROGRESS[idx], burst=burst)
-        if idx == 4:
+        if idx == 5:
             self._refresh_summary()
 
     # --- Шаг 0: Приветствие (neko.png на фоне) ---
@@ -601,7 +802,7 @@ class SetupWizard(QDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(14)
 
-        badge = QLabel(f"ШАГ 1 ИЗ 5  •  AURA {APP_VERSION}")
+        badge = QLabel(f"ШАГ 1 ИЗ 6  •  AURA {APP_VERSION}")
         badge.setObjectName("StepBadge")
         badge.setFixedHeight(24)
         lay.addWidget(badge, alignment=Qt.AlignmentFlag.AlignLeft)
@@ -611,45 +812,29 @@ class SetupWizard(QDialog):
         lay.addWidget(title)
 
         sub = QLabel(
-            "Давай быстро настроим меня под твой ПК: выберем имя, решим, кто сможет отдавать команды "
-            "в чатах, и проверим установленные инструменты. Это займёт меньше минуты!"
+            "Давай быстро настроим меня под твой ПК: выберем ядро ИИ и голос, имя, права доступа "
+            "и проверим установленные инструменты. Это займёт меньше минуты!"
         )
         sub.setObjectName("Subtitle")
         sub.setWordWrap(True)
         lay.addWidget(sub)
 
-        lay.addSpacing(6)
+        lay.addStretch(1)
 
-        # Главная карточка: Начать настройку
-        start_card = QFrame()
-        start_card.setObjectName("ChoiceCard")
-        s_lay = QVBoxLayout(start_card)
-        s_lay.setContentsMargins(18, 16, 18, 16)
-        s_lay.setSpacing(10)
-
-        s_title = QLabel("Персональная настройка")
-        s_title.setObjectName("Section")
-        s_lay.addWidget(s_title)
-
-        s_desc = QLabel(
-            "Проверим программы на ПК, выберем моё имя и настроим защиту от чужих команд "
-            "(например, чтобы я не велась на //выкл от друзей в Telegram)."
-        )
-        s_desc.setObjectName("Hint")
-        s_desc.setWordWrap(True)
-        s_lay.addWidget(s_desc)
-
-        start_btn = QPushButton("Начать настройку →")
-        start_btn.setObjectName("MacPrimary")
-        start_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        start_btn.setMinimumHeight(40)
+        # Большая розовая кнопка слева с запасом под свечение (не обрезается по краям)
+        btn_wrap = QWidget()
+        btn_wrap.setFixedHeight(112)
+        bw_lay = QHBoxLayout(btn_wrap)
+        bw_lay.setContentsMargins(18, 22, 26, 22)
+        start_btn = GlowingStartButton("Начать настройку →", self)
         start_btn.clicked.connect(lambda: self._go_to_step(1))
-        s_lay.addWidget(start_btn)
-        lay.addWidget(start_card)
+        bw_lay.addWidget(start_btn, alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        bw_lay.addStretch(1)
+        lay.addWidget(btn_wrap)
 
-        lay.addStretch()
+        lay.addStretch(1)
 
-        # Нижняя строка: Выход и неприметная серая кнопка «Настроить автоматически»
+        # Нижняя строка: Выход и серая кнопка «Настроить автоматически» СЛЕВА
         bottom = QHBoxLayout()
         bottom.setSpacing(10)
         exit_btn = QPushButton("Выход")
@@ -657,8 +842,6 @@ class SetupWizard(QDialog):
         exit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         exit_btn.clicked.connect(self.reject)
         bottom.addWidget(exit_btn)
-
-        bottom.addStretch()
 
         auto_btn = QPushButton("Настроить автоматически")
         auto_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -669,7 +852,7 @@ class SetupWizard(QDialog):
                 color: #98989D;
                 border: 1px solid rgba(255, 255, 255, 16);
                 border-radius: 9px;
-                padding: 7px 14px;
+                padding: 8px 14px;
                 font-size: 12px;
             }
             QPushButton:hover {
@@ -680,8 +863,97 @@ class SetupWizard(QDialog):
         )
         auto_btn.clicked.connect(self._on_auto_setup)
         bottom.addWidget(auto_btn)
+
+        bottom.addStretch()
         lay.addLayout(bottom)
 
+        return page
+
+    # --- Шаг 1: Выбор ядра ИИ и голоса (idea.png на фоне) ---
+
+    def _build_engine_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(11)
+
+        badge = QLabel("ШАГ 2 ИЗ 6  •  ЯДРО И ГОЛОС")
+        badge.setObjectName("StepBadge")
+        lay.addWidget(badge, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        title = QLabel("Выбери ядро ИИ и голос")
+        title.setObjectName("Title")
+        lay.addWidget(title)
+
+        cur_base = get_base_module()
+        self._engine_group = QButtonGroup(self)
+        self._engine_group.setExclusive(True)
+
+        llm_card = QFrame()
+        llm_card.setObjectName("Card")
+        l_lay = QVBoxLayout(llm_card)
+        l_lay.setContentsMargins(16, 12, 16, 12)
+        l_lay.setSpacing(7)
+        l_hdr = QLabel("Ядро интеллекта (LLM)")
+        l_hdr.setObjectName("Section")
+        l_lay.addWidget(l_hdr)
+
+        self.rb_eng_ds = QRadioButton("DeepSeek Web (бесплатно через Chromium)")
+        self.rb_eng_local = QRadioButton("Локальная LLM (Ollama / LM Studio на своём ПК)")
+        self.rb_eng_api = QRadioButton("LLM по API (OpenAI / OpenRouter / Groq / свой сервер)")
+        for rb, eid in (
+            (self.rb_eng_ds, "deepseek_web"),
+            (self.rb_eng_local, "local_llm"),
+            (self.rb_eng_api, "api_llm"),
+        ):
+            rb.setChecked(cur_base == eid)
+            self._engine_group.addButton(rb)
+            l_lay.addWidget(rb)
+        lay.addWidget(llm_card)
+
+        cur_voice = str(load_settings().get("voice_engine_mode", "local") or "local").lower()
+        self._voice_group = QButtonGroup(self)
+        self._voice_group.setExclusive(True)
+
+        v_card = QFrame()
+        v_card.setObjectName("Card")
+        v_lay = QVBoxLayout(v_card)
+        v_lay.setContentsMargins(16, 12, 16, 12)
+        v_lay.setSpacing(7)
+        v_hdr = QLabel("Озвучка (Голос)")
+        v_hdr.setObjectName("Section")
+        v_lay.addWidget(v_hdr)
+
+        self.rb_voice_local = QRadioButton("Локальный синтез (Silero TTS + RVC v2 офлайн)")
+        self.rb_voice_api = QRadioButton("Голос по API (OpenAI-совместимый TTS API)")
+        self.rb_voice_local.setChecked(cur_voice != "api")
+        self.rb_voice_api.setChecked(cur_voice == "api")
+        self._voice_group.addButton(self.rb_voice_local)
+        self._voice_group.addButton(self.rb_voice_api)
+        v_lay.addWidget(self.rb_voice_local)
+        v_lay.addWidget(self.rb_voice_api)
+
+        v_hint = QLabel("Ключи и URL для API или локальной LLM можно задать позже в Настройки → Модули / Голос.")
+        v_hint.setObjectName("Hint")
+        v_hint.setWordWrap(True)
+        v_lay.addWidget(v_hint)
+        lay.addWidget(v_card)
+
+        lay.addStretch()
+
+        nav = QHBoxLayout()
+        back_btn = QPushButton("← Назад")
+        back_btn.setObjectName("MacSecondary")
+        back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        back_btn.clicked.connect(lambda: self._go_to_step(0))
+        nav.addWidget(back_btn)
+        nav.addStretch()
+        next_btn = QPushButton("Далее →")
+        next_btn.setObjectName("MacPrimary")
+        next_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        next_btn.clicked.connect(lambda: self._go_to_step(2))
+        nav.addWidget(next_btn)
+        lay.addLayout(nav)
         return page
 
     # --- Шаг 1: Имя помощницы (happy.png на фоне) ---
@@ -692,7 +964,7 @@ class SetupWizard(QDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
 
-        badge = QLabel("ШАГ 2 ИЗ 5  •  ЗНАКОМСТВО")
+        badge = QLabel("ШАГ 3 ИЗ 6  •  ЗНАКОМСТВО")
         badge.setObjectName("StepBadge")
         lay.addWidget(badge, alignment=Qt.AlignmentFlag.AlignLeft)
 
@@ -734,13 +1006,13 @@ class SetupWizard(QDialog):
         back_btn = QPushButton("← Назад")
         back_btn.setObjectName("MacSecondary")
         back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        back_btn.clicked.connect(lambda: self._go_to_step(0))
+        back_btn.clicked.connect(lambda: self._go_to_step(1))
         nav.addWidget(back_btn)
         nav.addStretch()
         next_btn = QPushButton("Далее →")
         next_btn.setObjectName("MacPrimary")
         next_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        next_btn.clicked.connect(lambda: self._go_to_step(2))
+        next_btn.clicked.connect(lambda: self._go_to_step(3))
         nav.addWidget(next_btn)
         lay.addLayout(nav)
         return page
@@ -753,7 +1025,7 @@ class SetupWizard(QDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
 
-        badge = QLabel("ШАГ 3 ИЗ 5  •  БЕЗОПАСНОСТЬ")
+        badge = QLabel("ШАГ 4 ИЗ 6  •  БЕЗОПАСНОСТЬ")
         badge.setObjectName("StepBadge")
         lay.addWidget(badge, alignment=Qt.AlignmentFlag.AlignLeft)
 
@@ -830,13 +1102,13 @@ class SetupWizard(QDialog):
         back_btn = QPushButton("← Назад")
         back_btn.setObjectName("MacSecondary")
         back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        back_btn.clicked.connect(lambda: self._go_to_step(1))
+        back_btn.clicked.connect(lambda: self._go_to_step(2))
         nav.addWidget(back_btn)
         nav.addStretch()
         next_btn = QPushButton("Далее →")
         next_btn.setObjectName("MacPrimary")
         next_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        next_btn.clicked.connect(lambda: self._go_to_step(3))
+        next_btn.clicked.connect(lambda: self._go_to_step(4))
         nav.addWidget(next_btn)
         lay.addLayout(nav)
         return page
@@ -849,7 +1121,7 @@ class SetupWizard(QDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
 
-        badge = QLabel("ШАГ 4 ИЗ 5  •  ИНСТРУМЕНТЫ ПК")
+        badge = QLabel("ШАГ 5 ИЗ 6  •  ИНСТРУМЕНТЫ ПК")
         badge.setObjectName("StepBadge")
         lay.addWidget(badge, alignment=Qt.AlignmentFlag.AlignLeft)
 
@@ -890,12 +1162,63 @@ class SetupWizard(QDialog):
             row = QHBoxLayout()
             row.setSpacing(8)
 
+            found = bool(detected.get(tool_id, False))
+
+            info_btn = QPushButton("i")
+            info_btn.setFixedSize(20, 20)
+            info_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            info_btn.setToolTip("Как установить этот компонент")
+            info_btn.setStyleSheet(
+                """
+                QPushButton {
+                    background-color: rgba(255, 111, 168, 55);
+                    color: #FFB3D4;
+                    border: 1px solid #FF8EC0;
+                    border-radius: 10px;
+                    font-size: 11px;
+                    font-weight: 700;
+                    padding: 0px;
+                }
+                QPushButton:hover {
+                    background-color: #FF6FA8;
+                    color: #FFFFFF;
+                }
+                """
+            )
+            info_btn.clicked.connect(lambda _c, tid=tool_id: self._show_tool_info(tid))
+            info_btn.setVisible(not found)
+            if not hasattr(self, "_tool_info_btns"):
+                self._tool_info_btns: dict[str, QPushButton] = {}
+                self._tool_install_btns: dict[str, QPushButton] = {}
+            self._tool_info_btns[tool_id] = info_btn
+            row.addWidget(info_btn)
+
             lbl = QLabel(label)
             lbl.setWordWrap(True)
             lbl.setStyleSheet("font-size: 11.5px; color: #F5F5F7;")
             row.addWidget(lbl, stretch=1)
 
-            found = bool(detected.get(tool_id, False))
+            inst_btn = QPushButton("Установить")
+            inst_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            inst_btn.setStyleSheet(
+                """
+                QPushButton {
+                    background-color: #FF6FA8;
+                    color: #FFFFFF;
+                    border: none;
+                    border-radius: 7px;
+                    padding: 2px 9px;
+                    font-size: 10.5px;
+                    font-weight: 700;
+                }
+                QPushButton:hover { background-color: #FF88B8; }
+                """
+            )
+            inst_btn.clicked.connect(lambda _c, tid=tool_id: self._install_tool(tid))
+            inst_btn.setVisible(not found)
+            self._tool_install_btns[tool_id] = inst_btn
+            row.addWidget(inst_btn)
+
             badge_lbl = QLabel("найдено" if found else "нет")
             badge_lbl.setObjectName("BadgeOk" if found else "BadgeNo")
             self._tool_badges[tool_id] = badge_lbl
@@ -934,13 +1257,13 @@ class SetupWizard(QDialog):
             back_btn = QPushButton("← Назад")
             back_btn.setObjectName("MacSecondary")
             back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            back_btn.clicked.connect(lambda: self._go_to_step(2))
+            back_btn.clicked.connect(lambda: self._go_to_step(3))
             nav.addWidget(back_btn)
             nav.addStretch()
             next_btn = QPushButton("Далее →")
             next_btn.setObjectName("MacPrimary")
             next_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            next_btn.clicked.connect(lambda: self._go_to_step(4))
+            next_btn.clicked.connect(lambda: self._go_to_step(5))
             nav.addWidget(next_btn)
         lay.addLayout(nav)
         return page
@@ -953,7 +1276,7 @@ class SetupWizard(QDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
 
-        badge = QLabel("ШАГ 5 ИЗ 5  •  ГОТОВО ♡")
+        badge = QLabel("ШАГ 6 ИЗ 6  •  ГОТОВО ♡")
         badge.setObjectName("StepBadge")
         lay.addWidget(badge, alignment=Qt.AlignmentFlag.AlignLeft)
 
@@ -992,7 +1315,7 @@ class SetupWizard(QDialog):
         back_btn = QPushButton("← Назад")
         back_btn.setObjectName("MacSecondary")
         back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        back_btn.clicked.connect(lambda: self._go_to_step(3))
+        back_btn.clicked.connect(lambda: self._go_to_step(4))
         nav.addWidget(back_btn)
         nav.addStretch()
 
@@ -1015,6 +1338,19 @@ class SetupWizard(QDialog):
             "• Дополнительные модули (Свадьба, Google AI-поиск, свои через +) всегда доступны в ПКМ → Настройки → Модули."
         )
 
+    def _show_tool_info(self, tool_id: str) -> None:
+        info = _TOOL_INSTALL_INFO.get(tool_id, {"title": tool_id, "manual": "Установи вручную."})
+        QMessageBox.information(
+            self,
+            f"Установка — {info['title']}",
+            f"{info['manual']}\n\nЛибо нажми кнопку «Установить» рядом с компонентом для автоматической установки.",
+        )
+
+    def _install_tool(self, tool_id: str) -> None:
+        dlg = ToolInstallerDialog(tool_id, self)
+        dlg.exec()
+        self._rescan_pc()
+
     def _rescan_pc(self) -> None:
         detected = detect_pc_capabilities()
         for tool_id, sw in self._tool_switches.items():
@@ -1026,20 +1362,34 @@ class SetupWizard(QDialog):
                 badge.setObjectName("BadgeOk" if found else "BadgeNo")
                 badge.style().unpolish(badge)
                 badge.style().polish(badge)
+            if hasattr(self, "_tool_info_btns") and tool_id in self._tool_info_btns:
+                self._tool_info_btns[tool_id].setVisible(not found)
+            if hasattr(self, "_tool_install_btns") and tool_id in self._tool_install_btns:
+                self._tool_install_btns[tool_id].setVisible(not found)
 
     def _on_auto_setup(self) -> None:
         self._rescan_pc()
+        self.rb_eng_ds.setChecked(True)
+        self.rb_voice_local.setChecked(True)
         self.rb_owner_only.setChecked(True)
-        # Плавно заполняем розовую шкалу до 100% с частицами и переходим на финальный экран с выбором инструкции
         self.progress_bar._anim.setDuration(750)
-        self._go_to_step(4, burst=True)
+        self._go_to_step(5, burst=True)
         QTimer.singleShot(800, lambda: self.progress_bar._anim.setDuration(420))
 
     def _on_manual_save(self) -> None:
         set_assistant_name(self.name_input.text())
+        if self.rb_eng_local.isChecked():
+            set_base_module("local_llm")
+        elif self.rb_eng_api.isChecked():
+            set_base_module("api_llm")
+        else:
+            set_base_module("deepseek_web")
+
+        voice_mode = "api" if self.rb_voice_api.isChecked() else "local"
         mode = "owner_only" if self.rb_owner_only.isChecked() else "everyone"
         update_settings(
             access_mode=mode,
+            voice_engine_mode=voice_mode,
             owner_tg_name=self.owner_nick_input.text().strip(),
         )
         tools = {tid: sw.isChecked() for tid, sw in self._tool_switches.items()}

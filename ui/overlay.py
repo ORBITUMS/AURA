@@ -16,6 +16,7 @@ from PyQt6.QtCore import (
     QThread,
     pyqtSignal,
     QPoint,
+    QParallelAnimationGroup,
     QPropertyAnimation,
     QEasingCurve,
     QTimer,
@@ -39,6 +40,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QGridLayout,
     QVBoxLayout,
     QHBoxLayout,
     QMenu,
@@ -53,7 +55,12 @@ import config
 from config import (
     BUBBLE_AUTOHIDE_MS,
     CHAT_URL_FILE,
+    DEFAULT_SPRITE_SCALE,
     DELAYED_SCREEN_SEC,
+    LOG_FILE,
+    SC_PLAYER,
+    SLOTS_DIR,
+    get_slot_file,
     HEADLESS,
     LONG_TEXT_SIDE,
     LONG_TEXT_THRESHOLD,
@@ -65,6 +72,7 @@ from config import (
     NOTES_PING_MINUTES,
     SETTINGS_FILE,
     TIMERS_FILE,
+    REACTIONS_DIR,
     RVC_DIR,
     RVC_PITCH_SHIFT,
     SECOND_BRAIN_EVERY,
@@ -85,6 +93,10 @@ from config import (
     YT_WINDOW_SIZE,
 )
 from core.deepseek_client import DeepSeekClient
+from core.event_bus import event_bus
+from core.quick_router import QuickCommandRouter
+from core.reaction_sounds import ensure_reactions_dir, play_reaction_sound, split_speech_and_reactions
+from core.tts_cache import TTSAudioCache
 from core.memory import archive_and_reset_memory, ensure_memory_file, restore_last_archive
 from core.module_manager import (
     get_assistant_name,
@@ -97,6 +109,7 @@ from core.module_manager import (
 )
 from core.settings import load_settings, update_settings
 from core.tts import VoiceEngine
+from modules.api_llm import CustomVoiceApiEngine, load_custom_api_config
 from modules.eye_care import EyeCareTracker
 from modules.global_hotkey import GlobalHotkeyController
 from modules.idle_chat import IdleChatTracker
@@ -316,6 +329,10 @@ class BrainWorker(QThread):
         self._queue_lock = threading.Lock()
         self._user_tasks_queued = 0
         self._tts = VoiceEngine(on_speaking_changed=self.speaking_changed.emit)
+        self._tts_cache = TTSAudioCache()
+        self._voice_api = CustomVoiceApiEngine()
+        ensure_reactions_dir()
+        self._quick_router: QuickCommandRouter | None = None
         self._client: DeepSeekClient | None = None
         self._busy = True
         self._pending_show_browser: bool | None = None
@@ -354,13 +371,84 @@ class BrainWorker(QThread):
     def _on_setting_changed(self, key: str, value: object) -> None:
         self.setting_changed.emit(key, value)
 
+    def _speak_segments(self, cleaned: str, emotion: str = "neutral", cached: bool = False) -> None:
+        if not cleaned or getattr(self._tts, "muted", False):
+            return
+
+        voice_mode = load_custom_api_config().voice_mode
+        segments = split_speech_and_reactions(cleaned)
+        has_reactions = any(kind == "sound" for kind, _ in segments)
+
+        # Быстрый путь без звуковых реакций
+        if not has_reactions:
+            if voice_mode == "api" and self._voice_api.is_configured():
+                threading.Thread(
+                    target=self._voice_api.speak,
+                    args=(cleaned, int(getattr(self._tts, "volume", 100)), self.speaking_changed.emit),
+                    daemon=True,
+                ).start()
+                return
+            if cached:
+                self._tts_cache.speak_cached(
+                    self._tts, cleaned, emotion=emotion, on_speaking=self.speaking_changed.emit
+                )
+            else:
+                self._tts.speak(cleaned, emotion)
+            return
+
+        # Последовательно проигрываем речь и реальные аудиофайлы реакций (смех / ня) из assets/reactions/
+        def _seq_worker() -> None:
+            vol = int(getattr(self._tts, "volume", 100))
+            for seg_type, payload in segments:
+                if self._client and self._client._aborted:
+                    break
+                if seg_type == "sound":
+                    self.speaking_changed.emit(True)
+                    try:
+                        play_reaction_sound(payload, volume=vol)
+                    finally:
+                        self.speaking_changed.emit(False)
+                else:
+                    if voice_mode == "api" and self._voice_api.is_configured():
+                        self._voice_api.speak(payload, volume=vol, on_speaking=self.speaking_changed.emit)
+                    else:
+                        self._tts_cache.speak_cached(
+                            self._tts,
+                            payload,
+                            emotion=emotion,
+                            on_speaking=self.speaking_changed.emit,
+                            wait=True,
+                        )
+
+        threading.Thread(target=_seq_worker, daemon=True).start()
+
     def _speak(self, text: str, emotion: str = "neutral") -> None:
         cleaned = _clean_for_tts(text)
         if cleaned:
-            self._tts.speak(cleaned, emotion)
+            self._speak_segments(cleaned, emotion=emotion, cached=False)
 
-    def speak_local(self, text: str, emotion: str = "neutral") -> None:
-        self._speak(text, emotion)
+    def speak_local(self, text: str, emotion: str = "neutral", cached: bool = True) -> None:
+        cleaned = _clean_for_tts(text)
+        if cleaned:
+            self._speak_segments(cleaned, emotion=emotion, cached=cached)
+
+    def analyze_tg_full_history(self, chat_name: str, limit: int, task: str) -> None:
+        self._queue.put(("tg_full_history", (chat_name, int(limit), task)))
+
+    def clear_tts_cache(self) -> int:
+        return self._tts_cache.clear_cache()
+
+    def switch_memory_slot(self, slot: int) -> None:
+        self._queue.put(("switch_slot", int(slot)))
+
+    def clear_current_slot(self) -> None:
+        self._queue.put(("clear_slot", None))
+
+    def set_sc_player(self, player: str) -> None:
+        self._queue.put(("set_sc_player", str(player)))
+
+    def run_sys_cmd(self, cmd: str) -> None:
+        self._queue.put(("run_sys_cmd", str(cmd)))
 
     # --- Команды диалога и фоновых задач (строгая последовательная очередь) ---
 
@@ -497,6 +585,7 @@ class BrainWorker(QThread):
 
     def run(self) -> None:
         self._client = DeepSeekClient(screen_capturer=self._request_screen_capture)
+        self._quick_router = QuickCommandRouter(self._client._sys)
         self._client.set_interim_callback(self._on_interim_reply)
         self._client.set_setting_changed_callback(self._on_setting_changed)
         self._client.set_voice_synthesizer(lambda txt, emo: synthesize_voice_mp3(txt, emo, self._tts))
@@ -541,16 +630,47 @@ class BrainWorker(QThread):
                         if reply and not self._client._aborted:
                             self.reply_ready.emit(emotion, reply)
                             self._speak(reply, emotion)
-                    elif cmd == "ask" and isinstance(payload, str):
-                        self.status_changed.emit("Печатает...")
-                        emotion, reply = self._client.send_message(payload)
+                    elif cmd == "switch_slot" and isinstance(payload, int):
+                        self.status_changed.emit(f"Переключаюсь на ячейку памяти #{payload}...")
+                        emotion, reply = self._client.switch_memory_slot(payload)
                         if reply and not self._client._aborted:
                             self.reply_ready.emit(emotion, reply)
-                            if getattr(self._client, "last_error_kind", None) == "deepseek":
-                                self.error_action_requested.emit("deepseek", reply)
-                            else:
-                                self._speak(reply, emotion)
-                            self._check_chat_start_trigger()
+                            self._speak(reply, emotion)
+                    elif cmd == "clear_slot":
+                        self.status_changed.emit("Очищаю ячейку памяти и открываю новый чат...")
+                        emotion, reply = self._client.reset_memory(archive_facts=True)
+                        if reply and not self._client._aborted:
+                            self.reply_ready.emit(emotion, reply)
+                            self._speak(reply, emotion)
+                    elif cmd == "set_sc_player" and isinstance(payload, str):
+                        self._client.set_sc_player(payload)
+                    elif cmd == "tg_full_history" and isinstance(payload, tuple):
+                        chat_name, limit, task = payload
+                        self.status_changed.emit(f"Читаю переписку «{chat_name}»...")
+                        emotion, reply = self._client.analyze_tg_full_history(chat_name, limit=limit, user_task=task)
+                        if reply and not self._client._aborted:
+                            self.reply_ready.emit(emotion, reply)
+                            self._speak(reply, emotion)
+                    elif cmd == "run_sys_cmd" and isinstance(payload, str):
+                        ok, msg = self._client._sys.execute(payload)
+                        self.reply_ready.emit("wink" if ok else "sad", msg)
+                    elif cmd == "ask" and isinstance(payload, str):
+                        # 1. Локальный Zero-Latency роутер (сценарии, громкость, пауза, таймер, Google, закрытие окон, музыка)
+                        qr = self._quick_router.route(payload) if self._quick_router else None
+                        if qr and qr.handled:
+                            self.reply_ready.emit(qr.emotion, qr.reply)
+                            self.speak_local(qr.reply, qr.emotion, cached=qr.use_tts_cache)
+                        else:
+                            actual_prompt = qr.llm_prompt if (qr and qr.llm_prompt) else payload
+                            self.status_changed.emit("Печатает...")
+                            emotion, reply = self._client.send_message(actual_prompt)
+                            if reply and not self._client._aborted:
+                                self.reply_ready.emit(emotion, reply)
+                                if getattr(self._client, "last_error_kind", None) == "deepseek":
+                                    self.error_action_requested.emit("deepseek", reply)
+                                else:
+                                    self._speak(reply, emotion)
+                                self._check_chat_start_trigger()
                     elif cmd == "ask_screen" and isinstance(payload, tuple):
                         text, img_path = payload
                         self.status_changed.emit("Смотрит экран...")
@@ -657,7 +777,7 @@ class WaifuOverlay(QWidget):
     _stt_error_sig = pyqtSignal(str)
     _stt_state_sig = pyqtSignal(bool)
     _wake_only_sig = pyqtSignal()
-    _hotkey_toggle_sig = pyqtSignal()
+    _hotkey_action_sig = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
@@ -671,7 +791,7 @@ class WaifuOverlay(QWidget):
         # Дополнительные контроллеры
         self._idle_tracker = IdleChatTracker()
         self._eye_care = EyeCareTracker()
-        self._hotkey = GlobalHotkeyController(on_trigger=self._hotkey_toggle_sig.emit)
+        self._hotkey = GlobalHotkeyController(on_action=self._hotkey_action_sig.emit)
         self._hidden_by_hotkey = False
         self._was_long_panel_open = False
         self._resource_monitor = ResourceMonitor()
@@ -679,8 +799,10 @@ class WaifuOverlay(QWidget):
         self._long_panel = LongTextPanel()
         self._guide_window: GuideWindow | None = None
         self._settings_window: SettingsWindow | None = None
-        self._vn_box = PixelDialogueBox()
         self._chat_style = str(load_settings().get('chat_style', 'vn_pixel') or 'vn_pixel')
+        self._autohide_chat_input = bool(load_settings().get('autohide_chat_input', True))
+        self._hovered = False
+        self._vn_box: PixelDialogueBox | None = None
         self._input_placeholder = str(load_settings().get('input_placeholder', '') or '')
 
         # Состояние всех настроек (подгружается в _init_worker)
@@ -693,6 +815,9 @@ class WaifuOverlay(QWidget):
 
         self._music_volume = MUSIC_VOLUME
         self._yt_player = YT_PLAYER
+        self._sc_player = SC_PLAYER
+        self._sprite_scale = float(load_settings().get('sprite_scale', DEFAULT_SPRITE_SCALE) or DEFAULT_SPRITE_SCALE)
+        self._current_emotion = 'neutral'
         self._yt_audio_only = YT_AUDIO_ONLY
         self._yt_window_size = YT_WINDOW_SIZE
         self._yt_cookies_browser = YT_COOKIES_BROWSER
@@ -747,6 +872,11 @@ class WaifuOverlay(QWidget):
         self._bubble_hide_timer.setInterval(BUBBLE_AUTOHIDE_MS)
         self._bubble_hide_timer.timeout.connect(self._fade_out_bubble)
 
+        self._chat_hide_timer = QTimer(self)
+        self._chat_hide_timer.setSingleShot(True)
+        self._chat_hide_timer.setInterval(4000)
+        self._chat_hide_timer.timeout.connect(self._maybe_hide_chat_input)
+
         self._watch_timer = QTimer(self)
         self._watch_timer.timeout.connect(self._on_watch_tick)
 
@@ -774,7 +904,7 @@ class WaifuOverlay(QWidget):
         self._stt_error_sig.connect(self._set_bot_text)
         self._stt_state_sig.connect(self._set_mic_active)
         self._wake_only_sig.connect(self._on_wake_only)
-        self._hotkey_toggle_sig.connect(self._on_toggle_visibility_hotkey)
+        self._hotkey_action_sig.connect(self._on_global_hotkey_action)
 
         self._load_sprites()
         self._init_ui()
@@ -786,14 +916,28 @@ class WaifuOverlay(QWidget):
             pix = QPixmap(str(png))
             if png.stem != "heart":
                 pix = _trim_bottom_alpha(pix)
-                scaled = pix.scaled(
-                    285,
-                    300,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                self._scaled_sprites[png.stem] = scaled
             self._sprites[png.stem] = pix
+        self._rebuild_scaled_sprites()
+
+    def _rebuild_scaled_sprites(self) -> None:
+        scale = max(0.7, min(1.6, float(self._sprite_scale)))
+        tw = int(round(285 * scale))
+        th = int(round(300 * scale))
+        self._scaled_sprites.clear()
+        for stem, pix in self._sprites.items():
+            if stem == "heart":
+                continue
+            self._scaled_sprites[stem] = pix.scaled(
+                tw,
+                th,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        if hasattr(self, "sprite_label"):
+            self.sprite_label.setFixedHeight(th)
+            self.setFixedWidth(max(WINDOW_WIDTH, tw + 40))
+            self.set_emotion(self._current_emotion)
+            self.adjustSize()
 
     def _init_ui(self) -> None:
         self.setWindowFlags(
@@ -808,91 +952,51 @@ class WaifuOverlay(QWidget):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(0)
 
-        # 1. НАД НЕЙ: фиксированный по высоте слот, баббл прижат к низу слота -> спрайт НИКОГДА не прыгает!
-        self._bubble_slot = QWidget()
-        self._bubble_slot.setFixedHeight(_BUBBLE_SLOT_HEIGHT)
-        self._bubble_slot.setStyleSheet("background: transparent;")
-        slot_lay = QVBoxLayout(self._bubble_slot)
-        slot_lay.setContentsMargins(0, 0, 0, 0)
-        slot_lay.setSpacing(0)
-        slot_lay.addStretch(1)
-
-        self.bot_scroll = QScrollArea()
-        self.bot_scroll.setWidgetResizable(True)
-        self.bot_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.bot_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.bot_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.bot_scroll.setStyleSheet(
-            """
-            QScrollArea {
-                background-color: rgba(28, 28, 30, 220);
-                border: 1px solid rgba(255, 255, 255, 42);
-                border-radius: 16px;
-            }
-            QScrollArea > QWidget > QWidget {
-                background: transparent;
-            }
-            QScrollBar:vertical {
-                background: transparent;
-                width: 5px;
-                margin: 6px 3px 6px 0px;
-            }
-            QScrollBar::handle:vertical {
-                background: rgba(255, 255, 255, 70);
-                border-radius: 2px;
-                min-height: 20px;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0px;
-            }
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-                background: transparent;
-            }
-            """
-        )
-
+        # Скрытый буфер текста для совместимости
         self.bot_bubble = QLabel("Загружаюсь...")
-        self.bot_bubble.setWordWrap(True)
-        self.bot_bubble.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.bot_bubble.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.bot_bubble.setStyleSheet(
-            f"""
-            QLabel {{
-                background: transparent;
-                color: #F5F5F7;
-                padding: 9px 14px;
-                font-size: 13px;
-                font-family: {_FONT_STACK};
-            }}
-            """
-        )
-        self.bot_scroll.setWidget(self.bot_bubble)
-        self.bot_scroll.setFixedHeight(42)
-        slot_lay.addWidget(self.bot_scroll)
+        self.bot_bubble.hide()
 
-        # На Windows QGraphicsOpacityEffect поверх WA_TranslucentBackground вызывает моргание DWM
+        # 1 + 2. Спрайт и окно ответа в одной сетке с перекрытием 10px:
+        # нижний край персонажа прилегает вплотную к верхней рамке окна ответа во всех стилях!
+        hero_grid = QGridLayout()
+        hero_grid.setContentsMargins(0, 0, 0, 0)
+        hero_grid.setSpacing(0)
+
+        self.sprite_label = QLabel(self)
+        self.sprite_label.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom)
+        self.sprite_label.setFixedHeight(int(round(300 * max(0.7, min(1.6, self._sprite_scale)))))
+        self.sprite_label.setContentsMargins(0, 0, 0, 0)
+        self.sprite_label.setStyleSheet("background: transparent; margin: 0px; padding: 0px;")
+        self.set_emotion("neutral")
+
+        self._vn_box = PixelDialogueBox(self, theme=self._chat_style)
+        self._vn_box.typing_finished.connect(self._on_dialogue_typing_finished)
+        self._vn_box.set_text("Загружаюсь...", animate=False)
+
+        hero_grid.addWidget(self.sprite_label, 0, 0, 2, 1)
+        hero_grid.addWidget(self._vn_box, 1, 0, 2, 1)
+        hero_grid.setRowMinimumHeight(1, 10)
+        layout.addLayout(hero_grid)
+        # ВАЖНО: меняем z-order ПОСЛЕ addLayout, чтобы окно ответа всегда было строго ПОВЕРХ спрайта!
+        self.sprite_label.lower()
+        self._vn_box.raise_()
+
         if not IS_WINDOWS:
-            self._bubble_opacity = QGraphicsOpacityEffect(self.bot_scroll)
+            self._bubble_opacity = QGraphicsOpacityEffect(self._vn_box)
             self._bubble_opacity.setOpacity(1.0)
-            self.bot_scroll.setGraphicsEffect(self._bubble_opacity)
+            self._vn_box.setGraphicsEffect(self._bubble_opacity)
             self._bubble_fade = QPropertyAnimation(self._bubble_opacity, b"opacity", self)
         else:
             self._bubble_opacity = None
             self._bubble_fade = None
 
-        layout.addWidget(self._bubble_slot)
-        layout.addSpacing(8)
+        # 3. ПОД ОКНОМ С ЕЁ ОТВЕТОМ: чат общения с ней (поле ввода + кнопки + твоё сообщение)
+        self._chat_container = QWidget(self)
+        self._chat_container.setStyleSheet("background: transparent;")
+        chat_lay = QVBoxLayout(self._chat_container)
+        chat_lay.setContentsMargins(0, 6, 0, 0)
+        chat_lay.setSpacing(6)
 
-        # 2. В ЦЕНТРЕ: статичный спрайт вплотную к полю ввода
-        self.sprite_label = QLabel()
-        self.sprite_label.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom)
-        self.sprite_label.setFixedHeight(300)
-        self.sprite_label.setContentsMargins(0, 0, 0, 0)
-        self.sprite_label.setStyleSheet("background: transparent; margin: 0px; padding: 0px;")
-        layout.addWidget(self.sprite_label)
-        self.set_emotion("neutral")
-
-        # 3. ПОД НЕЙ: значок таймера очереди слева + поле ввода + микрофон + глазик + фотоаппарат
         input_row = QHBoxLayout()
         input_row.setContentsMargins(0, 0, 0, 0)
         input_row.setSpacing(5)
@@ -939,18 +1043,42 @@ class WaifuOverlay(QWidget):
         self.red_eye_btn.clicked.connect(self._on_delayed_screen)
         input_row.addWidget(self.red_eye_btn)
 
-        layout.addLayout(input_row)
-        layout.addSpacing(6)
+        chat_lay.addLayout(input_row)
 
-        # 4. ПОД ПОЛЕМ ВВОДА: твоё последнее сообщение
         self.user_bubble = QLabel("")
         self.user_bubble.setWordWrap(True)
         self.user_bubble.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.user_bubble.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.user_bubble.setMaximumHeight(64)
         self.user_bubble.hide()
-        layout.addWidget(self.user_bubble)
-        layout.addSpacing(6)
+        chat_lay.addWidget(self.user_bubble)
+
+        self._chat_anim_group = QParallelAnimationGroup(self)
+        self._chat_h_anim = QPropertyAnimation(self._chat_container, b"maximumHeight", self)
+        self._chat_h_anim.setDuration(280)
+        self._chat_h_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._chat_h_anim.valueChanged.connect(lambda _v: self.adjustSize())
+        self._chat_anim_group.addAnimation(self._chat_h_anim)
+
+        if not IS_WINDOWS:
+            self._chat_opacity = QGraphicsOpacityEffect(self._chat_container)
+            self._chat_opacity.setOpacity(0.0 if self._autohide_chat_input else 1.0)
+            self._chat_container.setGraphicsEffect(self._chat_opacity)
+            self._chat_op_anim = QPropertyAnimation(self._chat_opacity, b"opacity", self)
+            self._chat_op_anim.setDuration(260)
+            self._chat_op_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._chat_anim_group.addAnimation(self._chat_op_anim)
+        else:
+            self._chat_opacity = None
+            self._chat_op_anim = None
+
+        layout.addWidget(self._chat_container)
+        layout.addSpacing(4)
+        if self._autohide_chat_input:
+            self._chat_container.setMaximumHeight(0)
+            self._chat_container.hide()
+        else:
+            self._chat_container.setMaximumHeight(16777215)
 
         # 5. КНОПКА ПРОДЛЕНИЯ РЕЖИМА ОБЩЕНИЯ
         self.continue_bar = QWidget()
@@ -1074,6 +1202,7 @@ class WaifuOverlay(QWidget):
             self.heart_label.setText("❤️")
             self.heart_label.setStyleSheet("font-size: 38px; background: transparent;")
         self.heart_label.resize(60, 60)
+        self.heart_label.raise_()
         self.heart_label.hide()
 
         self._heart_opacity = QGraphicsOpacityEffect(self.heart_label)
@@ -1161,26 +1290,41 @@ class WaifuOverlay(QWidget):
         else:
             self._hotkey.stop()
 
-    def _on_toggle_visibility_hotkey(self) -> None:
+    def _on_global_hotkey_action(self, action: str) -> None:
         if self._exiting:
             return
-        if not self._hidden_by_hotkey and self.isVisible():
-            self._hidden_by_hotkey = True
-            self._was_long_panel_open = self._long_panel.isVisible()
-            self._long_panel.hide()
-            self._vn_box.hide()
-            self.hide()
-            print("[Hotkey] Оверлей скрыт.")
-        else:
-            self._hidden_by_hotkey = False
-            self.show()
+        if action == "toggle_overlay":
+            if not self._hidden_by_hotkey and self.isVisible():
+                self._hidden_by_hotkey = True
+                self._was_long_panel_open = self._long_panel.isVisible()
+                self._long_panel.hide()
+                self.hide()
+                print("[Hotkey] Оверлей скрыт.")
+            else:
+                self._hidden_by_hotkey = False
+                self.show()
+                self.raise_()
+                if self._was_long_panel_open:
+                    self._long_panel.show()
+                print("[Hotkey] Оверлей показан.")
+        elif action == "focus_chat":
+            if self._hidden_by_hotkey or not self.isVisible():
+                self._hidden_by_hotkey = False
+                self.show()
             self.raise_()
-            if self._chat_style == "vn_pixel":
-                self._vn_box.reposition(self)
-                self._vn_box.show()
-            if self._was_long_panel_open:
-                self._long_panel.show()
-            print("[Hotkey] Оверлей показан.")
+            self.activateWindow()
+            self._show_chat_input()
+            QTimer.singleShot(60, self.input_box.setFocus)
+        elif action == "mic":
+            if self._hidden_by_hotkey or not self.isVisible():
+                self._hidden_by_hotkey = False
+                self.show()
+            self._show_chat_input()
+            self._on_mic_clicked()
+        elif action == "screen":
+            self._on_send_screen()
+        elif action == "delayed_screen":
+            self._on_delayed_screen()
 
     def _on_eye_care_tick(self) -> None:
         if self._exiting or self._is_speaking or self._chat_mode_active or self._hidden_by_hotkey:
@@ -1220,6 +1364,8 @@ class WaifuOverlay(QWidget):
         self._wake_word_enabled = bool(settings.get("wake_word_enabled", WAKE_WORD_ENABLED))
         saved_yt = str(settings.get("yt_player", YT_PLAYER)).strip().lower()
         self._yt_player = saved_yt if saved_yt in ("browser", "ffplay", "mpv") else YT_PLAYER
+        saved_sc = str(settings.get("sc_player", SC_PLAYER)).strip().lower()
+        self._sc_player = saved_sc if saved_sc in ("auto", "mpv", "ffplay", "browser") else SC_PLAYER
         self._music_volume = int(settings.get("music_volume", MUSIC_VOLUME))
         self._yt_audio_only = bool(settings.get("yt_audio_only", YT_AUDIO_ONLY))
         self._yt_window_size = str(settings.get("yt_window_size", YT_WINDOW_SIZE))
@@ -1268,6 +1414,7 @@ class WaifuOverlay(QWidget):
     # --- Синхронизация настроек, изменённых моделью через [SET_OPT] ---
 
     def _on_agent_setting_changed(self, key: str, value: object) -> None:
+        event_bus.on_setting_changed.emit(key, value)
         if key == "assistant_name":
             self.input_box.setPlaceholderText(self._get_input_placeholder())
             self._vn_box.refresh_name()
@@ -1343,13 +1490,14 @@ class WaifuOverlay(QWidget):
         elif key.startswith("module_"):
             self._refresh_module_ui()
 
-    # --- Баббл без сдвига спрайта и без моргания на Windows ---
+    # --- Окно ответа под спрайтом, плавное появление букв и автоскрытие ---
 
     def _schedule_bubble_hide(self) -> None:
-        if self._bubble_autohide_ms > 0:
-            self._bubble_hide_timer.start(self._bubble_autohide_ms)
-        else:
-            self._bubble_hide_timer.stop()
+        # Окно ответа персонажа больше не скрывается автоматически
+        self._bubble_hide_timer.stop()
+
+    def _on_dialogue_typing_finished(self) -> None:
+        pass
 
     def _on_auto_screen_capture(self) -> None:
         img_path, geo = self._capture_current_screen(hide_self=True)
@@ -1358,39 +1506,130 @@ class WaifuOverlay(QWidget):
     def _on_speaking_changed(self, speaking: bool) -> None:
         self._is_speaking = speaking
         if speaking:
-            self._bubble_hide_timer.stop()
             self._fade_in_bubble()
-        else:
-            self._schedule_bubble_hide()
 
     def _fade_in_bubble(self) -> None:
-        if self._chat_style == "vn_pixel":
-            self.bot_scroll.hide()
-            self._bubble_slot.hide()
+        if not self._vn_box:
             return
-        self._bubble_slot.show()
-        self.bot_scroll.show()
-        if self._bubble_fade and self._bubble_opacity:
-            self._bubble_fade.stop()
-            self._bubble_fade.setDuration(200)
-            self._bubble_fade.setStartValue(self._bubble_opacity.opacity())
-            self._bubble_fade.setEndValue(1.0)
-            self._bubble_fade.start()
+        if not self._vn_box.isVisible():
+            self._vn_box.show()
+        if self._bubble_opacity:
+            self._bubble_opacity.setOpacity(1.0)
+        self.adjustSize()
 
     def _fade_out_bubble(self) -> None:
-        if self._chat_style == "vn_pixel" or self._bubble_autohide_ms <= 0:
+        # Отключено: окно ответа всегда остаётся видимым под персонажем
+        pass
+
+    # --- Плавное автоскрытие поля ввода чата (под окном ответа) ---
+
+    def _chat_target_height(self) -> int:
+        base_h = 46
+        if self.user_bubble.isVisible():
+            ub_h = self.user_bubble.sizeHint().height()
+            base_h += max(30, min(64, ub_h)) + 6
+        return base_h
+
+    def _show_chat_input(self) -> None:
+        self._chat_hide_timer.stop()
+        target_h = self._chat_target_height()
+        if (
+            self._chat_container.isVisible()
+            and self._chat_anim_group.state() == QParallelAnimationGroup.State.Stopped
+            and self._chat_container.height() >= target_h - 2
+            and (self._chat_opacity is None or self._chat_opacity.opacity() >= 0.98)
+        ):
+            self._chat_container.setMaximumHeight(16777215)
             return
-        if self._is_speaking or self.worker.is_busy():
-            self._schedule_bubble_hide()
+
+        self._chat_anim_group.stop()
+        try:
+            self._chat_anim_group.finished.disconnect()
+        except Exception:
+            pass
+
+        cur_h = self._chat_container.height() if self._chat_container.isVisible() else 0
+        self._chat_container.setMaximumHeight(cur_h)
+        self._chat_container.show()
+
+        self._chat_h_anim.setDuration(280)
+        self._chat_h_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._chat_h_anim.setStartValue(cur_h)
+        self._chat_h_anim.setEndValue(target_h)
+
+        if self._chat_op_anim and self._chat_opacity:
+            self._chat_op_anim.setDuration(260)
+            self._chat_op_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._chat_op_anim.setStartValue(self._chat_opacity.opacity() if cur_h > 0 else 0.0)
+            self._chat_op_anim.setEndValue(1.0)
+
+        self._chat_anim_group.finished.connect(self._finish_show_chat_input)
+        self._chat_anim_group.start()
+
+    def _finish_show_chat_input(self) -> None:
+        self._chat_container.setMaximumHeight(16777215)
+        if self._chat_opacity:
+            self._chat_opacity.setOpacity(1.0)
+        self.adjustSize()
+
+    def _maybe_hide_chat_input(self) -> None:
+        if not self._autohide_chat_input:
             return
-        if self._bubble_fade and self._bubble_opacity:
-            self._bubble_fade.stop()
-            self._bubble_fade.setDuration(600)
-            self._bubble_fade.setStartValue(self._bubble_opacity.opacity())
-            self._bubble_fade.setEndValue(0.0)
-            self._bubble_fade.start()
+        if (
+            self._hovered
+            or self.input_box.hasFocus()
+            or bool(self.input_box.text().strip())
+            or self._queued_count > 0
+            or self._voice_input.is_listening()
+        ):
+            return
+        if not self._chat_container.isVisible():
+            return
+
+        self._chat_anim_group.stop()
+        try:
+            self._chat_anim_group.finished.disconnect()
+        except Exception:
+            pass
+
+        cur_h = max(1, self._chat_container.height())
+        self._chat_h_anim.setDuration(260)
+        self._chat_h_anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._chat_h_anim.setStartValue(cur_h)
+        self._chat_h_anim.setEndValue(0)
+
+        if self._chat_op_anim and self._chat_opacity:
+            self._chat_op_anim.setDuration(220)
+            self._chat_op_anim.setEasingCurve(QEasingCurve.Type.InCubic)
+            self._chat_op_anim.setStartValue(self._chat_opacity.opacity())
+            self._chat_op_anim.setEndValue(0.0)
+
+        self._chat_anim_group.finished.connect(self._finish_hide_chat_input)
+        self._chat_anim_group.start()
+
+    def _finish_hide_chat_input(self) -> None:
+        if self._chat_container.maximumHeight() <= 1:
+            self._chat_container.hide()
+            self.adjustSize()
+
+    def _toggle_autohide_chat_input(self, checked: bool) -> None:
+        self._autohide_chat_input = bool(checked)
+        update_settings(autohide_chat_input=self._autohide_chat_input)
+        if not self._autohide_chat_input:
+            self._show_chat_input()
         else:
-            self.bot_scroll.hide()
+            self._chat_hide_timer.start(1500)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self._show_chat_input()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        if self._autohide_chat_input:
+            self._chat_hide_timer.start(3500)
+        super().leaveEvent(event)
 
     def _get_input_placeholder(self) -> str:
         custom = self._input_placeholder.strip()
@@ -1403,48 +1642,52 @@ class WaifuOverlay(QWidget):
 
     def _apply_input_and_bubble_theme(self) -> None:
         style = self._chat_style
+        if self._vn_box:
+            self._vn_box.set_theme(style)
+
         if style == "vn_pixel":
             self.input_box.setStyleSheet(
-                f"""
-                QLineEdit {{
-                    background-color: rgba(34, 24, 38, 236);
+                """
+                QLineEdit {
+                    background-color: rgba(34, 24, 38, 240);
                     color: #FFF5FA;
                     border: 2px solid #F9B5D0;
-                    border-radius: 6px;
-                    padding: 7px 12px;
-                    font-size: 13px;
-                    font-family: 'JetBrains Mono', 'Consolas', {_FONT_STACK};
-                }}
-                QLineEdit:focus {{
+                    border-radius: 0px;
+                    padding: 7px 10px;
+                    font-size: 12.5px;
+                    font-family: 'JetBrains Mono', 'Consolas', monospace;
+                }
+                QLineEdit:focus {
                     border: 2px solid #FFD8E8;
-                    background-color: rgba(44, 30, 50, 246);
-                }}
+                    background-color: rgba(44, 30, 50, 248);
+                }
                 """
             )
             self.user_bubble.setStyleSheet(
-                f"""
-                QLabel {{
-                    background-color: rgba(46, 30, 52, 224);
+                """
+                QLabel {
+                    background-color: rgba(46, 30, 52, 232);
                     color: #FFE4F0;
-                    border: 1.5px solid rgba(249, 181, 208, 170);
-                    border-radius: 6px;
-                    padding: 7px 12px;
-                    font-size: 12px;
-                    font-family: 'JetBrains Mono', 'Consolas', {_FONT_STACK};
-                }}
+                    border: 2px solid rgba(249, 181, 208, 185);
+                    border-radius: 0px;
+                    padding: 6px 10px;
+                    font-size: 11.5px;
+                    font-family: 'JetBrains Mono', 'Consolas', monospace;
+                }
                 """
             )
             btn_vn = """
                 QPushButton {
-                    background-color: rgba(34, 24, 38, 236);
+                    background-color: rgba(34, 24, 38, 240);
                     border: 2px solid #F9B5D0;
-                    border-radius: 6px;
+                    border-radius: 0px;
                     color: #F9B5D0;
                     font-size: 11.5px;
                     font-weight: 700;
+                    font-family: 'JetBrains Mono', 'Consolas', monospace;
                 }
                 QPushButton:hover {
-                    background-color: rgba(56, 36, 62, 245);
+                    background-color: rgba(58, 36, 64, 248);
                     border: 2px solid #FFD8E8;
                 }
             """
@@ -1456,31 +1699,125 @@ class WaifuOverlay(QWidget):
             self.eye_btn.setIcon(_make_eye_icon("#F9B5D0"))
             self.red_eye_btn.setIcon(_make_camera_icon("#F9B5D0"))
             self.mic_btn.setIcon(_make_mic_icon("#F9B5D0"))
-        elif style == "sakura_glass":
-            self.bot_scroll.setStyleSheet(
+
+        elif style == "neko_pixel":
+            self.input_box.setStyleSheet(
                 """
-                QScrollArea {
-                    background-color: rgba(48, 24, 40, 218);
-                    border: 1.5px solid rgba(255, 174, 212, 135);
-                    border-radius: 18px;
+                QLineEdit {
+                    background-color: rgba(40, 28, 34, 242);
+                    color: #FFF6EE;
+                    border: 2px solid #FFB7C5;
+                    border-radius: 0px;
+                    padding: 7px 10px;
+                    font-size: 12.5px;
+                    font-family: 'JetBrains Mono', 'Consolas', monospace;
                 }
-                QScrollArea > QWidget > QWidget { background: transparent; }
-                QScrollBar:vertical { background: transparent; width: 5px; margin: 6px 3px 6px 0px; }
-                QScrollBar::handle:vertical { background: rgba(255, 174, 212, 120); border-radius: 2px; min-height: 20px; }
-                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
-                QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+                QLineEdit:focus {
+                    border: 2px solid #FFD8A8;
+                    background-color: rgba(54, 36, 44, 248);
+                }
                 """
             )
-            self.bot_bubble.setStyleSheet(
-                f"QLabel {{ background: transparent; color: #FFF0F7; padding: 9px 14px; font-size: 13px; font-family: {_FONT_STACK}; }}"
+            self.user_bubble.setStyleSheet(
+                """
+                QLabel {
+                    background-color: rgba(52, 34, 42, 232);
+                    color: #FFEAD6;
+                    border: 2px solid #FFD8A8;
+                    border-radius: 0px;
+                    padding: 6px 10px;
+                    font-size: 11.5px;
+                    font-family: 'JetBrains Mono', 'Consolas', monospace;
+                }
+                """
             )
+            btn_neko = """
+                QPushButton {
+                    background-color: rgba(40, 28, 34, 242);
+                    border: 2px solid #FFB7C5;
+                    border-radius: 0px;
+                    color: #FFD8A8;
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    font-family: 'JetBrains Mono', 'Consolas', monospace;
+                }
+                QPushButton:hover {
+                    background-color: rgba(64, 40, 50, 248);
+                    border: 2px solid #FFD8A8;
+                }
+            """
+            self.queue_badge.setStyleSheet(btn_neko)
+            self.queue_badge.setIcon(_make_timer_icon("#FFD8A8"))
+            self.mic_btn.setStyleSheet(btn_neko)
+            self.eye_btn.setStyleSheet(btn_neko)
+            self.red_eye_btn.setStyleSheet(btn_neko)
+            self.eye_btn.setIcon(_make_eye_icon("#FFB7C5"))
+            self.red_eye_btn.setIcon(_make_camera_icon("#FFD8A8"))
+            self.mic_btn.setIcon(_make_mic_icon("#FFB7C5"))
+
+        elif style == "cyber_mono":
+            self.input_box.setStyleSheet(
+                """
+                QLineEdit {
+                    background-color: rgba(13, 13, 15, 246);
+                    color: #F5F5F7;
+                    border: 2px solid #F5F5F7;
+                    border-radius: 0px;
+                    padding: 7px 10px;
+                    font-size: 12.5px;
+                    font-family: 'JetBrains Mono', 'Consolas', monospace;
+                }
+                QLineEdit:focus {
+                    border: 2px solid #FFFFFF;
+                    background-color: rgba(24, 24, 28, 250);
+                }
+                """
+            )
+            self.user_bubble.setStyleSheet(
+                """
+                QLabel {
+                    background-color: rgba(20, 20, 24, 238);
+                    color: #E5E5EA;
+                    border: 2px solid rgba(245, 245, 247, 160);
+                    border-radius: 0px;
+                    padding: 6px 10px;
+                    font-size: 11.5px;
+                    font-family: 'JetBrains Mono', 'Consolas', monospace;
+                }
+                """
+            )
+            btn_mono = """
+                QPushButton {
+                    background-color: rgba(13, 13, 15, 246);
+                    border: 2px solid #F5F5F7;
+                    border-radius: 0px;
+                    color: #FFFFFF;
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    font-family: 'JetBrains Mono', 'Consolas', monospace;
+                }
+                QPushButton:hover {
+                    background-color: rgba(42, 42, 48, 250);
+                    border: 2px solid #FFFFFF;
+                }
+            """
+            self.queue_badge.setStyleSheet(btn_mono)
+            self.queue_badge.setIcon(_make_timer_icon("#FFFFFF"))
+            self.mic_btn.setStyleSheet(btn_mono)
+            self.eye_btn.setStyleSheet(btn_mono)
+            self.red_eye_btn.setStyleSheet(btn_mono)
+            self.eye_btn.setIcon(_make_eye_icon("#FFFFFF"))
+            self.red_eye_btn.setIcon(_make_camera_icon("#FFFFFF"))
+            self.mic_btn.setIcon(_make_mic_icon("#FFFFFF"))
+
+        elif style == "sakura_glass":
             self.input_box.setStyleSheet(
                 f"""
                 QLineEdit {{
                     background-color: rgba(48, 24, 40, 224);
                     color: #FFF5FA;
-                    border: 1.5px solid rgba(255, 174, 212, 130);
-                    border-radius: 17px;
+                    border: 1.5px solid rgba(255, 174, 212, 135);
+                    border-radius: 16px;
                     padding: 8px 12px;
                     font-size: 13px;
                     font-family: {_FONT_STACK};
@@ -1497,7 +1834,7 @@ class WaifuOverlay(QWidget):
                     background-color: rgba(66, 34, 54, 210);
                     color: #FFE2F0;
                     border: 1px solid rgba(255, 174, 212, 100);
-                    border-radius: 15px;
+                    border-radius: 14px;
                     padding: 7px 14px;
                     font-size: 12px;
                     font-family: {_FONT_STACK};
@@ -1507,7 +1844,7 @@ class WaifuOverlay(QWidget):
             btn_sakura = """
                 QPushButton {
                     background-color: rgba(48, 24, 40, 224);
-                    border: 1.5px solid rgba(255, 174, 212, 130);
+                    border: 1.5px solid rgba(255, 174, 212, 135);
                     border-radius: 16px;
                     color: #FFD1E6;
                     font-size: 11.5px;
@@ -1526,95 +1863,8 @@ class WaifuOverlay(QWidget):
             self.eye_btn.setIcon(_make_eye_icon("#FFD1E6"))
             self.red_eye_btn.setIcon(_make_camera_icon("#FF8EC0"))
             self.mic_btn.setIcon(_make_mic_icon("#FFD1E6"))
-        elif style == "cyber_mono":
-            self.bot_scroll.setStyleSheet(
-                """
-                QScrollArea {
-                    background-color: rgba(12, 12, 14, 242);
-                    border: 1px solid #E5E5EA;
-                    border-radius: 4px;
-                }
-                QScrollArea > QWidget > QWidget { background: transparent; }
-                QScrollBar:vertical { background: transparent; width: 4px; margin: 4px 2px 4px 0px; }
-                QScrollBar::handle:vertical { background: #E5E5EA; border-radius: 0px; min-height: 20px; }
-                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
-                QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-                """
-            )
-            self.bot_bubble.setStyleSheet(
-                "QLabel { background: transparent; color: #FFFFFF; padding: 9px 14px; font-size: 12.5px; font-family: 'JetBrains Mono', 'Consolas', monospace; }"
-            )
-            self.input_box.setStyleSheet(
-                """
-                QLineEdit {
-                    background-color: rgba(12, 12, 14, 244);
-                    color: #FFFFFF;
-                    border: 1px solid #D1D1D6;
-                    border-radius: 4px;
-                    padding: 8px 10px;
-                    font-size: 12.5px;
-                    font-family: 'JetBrains Mono', 'Consolas', monospace;
-                }
-                QLineEdit:focus {
-                    border: 1.5px solid #FFFFFF;
-                    background-color: rgba(20, 20, 24, 250);
-                }
-                """
-            )
-            self.user_bubble.setStyleSheet(
-                """
-                QLabel {
-                    background-color: rgba(20, 20, 24, 232);
-                    color: #E5E5EA;
-                    border: 1px solid rgba(255, 255, 255, 90);
-                    border-radius: 4px;
-                    padding: 7px 12px;
-                    font-size: 11.5px;
-                    font-family: 'JetBrains Mono', 'Consolas', monospace;
-                }
-                """
-            )
-            btn_mono = """
-                QPushButton {
-                    background-color: rgba(12, 12, 14, 244);
-                    border: 1px solid #D1D1D6;
-                    border-radius: 4px;
-                    color: #FFFFFF;
-                    font-size: 11.5px;
-                    font-weight: 700;
-                    font-family: 'JetBrains Mono', 'Consolas', monospace;
-                }
-                QPushButton:hover {
-                    background-color: rgba(34, 34, 38, 250);
-                    border: 1px solid #FFFFFF;
-                }
-            """
-            self.queue_badge.setStyleSheet(btn_mono)
-            self.queue_badge.setIcon(_make_timer_icon("#FFFFFF"))
-            self.mic_btn.setStyleSheet(btn_mono)
-            self.eye_btn.setStyleSheet(btn_mono)
-            self.red_eye_btn.setStyleSheet(btn_mono)
-            self.eye_btn.setIcon(_make_eye_icon("#FFFFFF"))
-            self.red_eye_btn.setIcon(_make_camera_icon("#FFFFFF"))
-            self.mic_btn.setIcon(_make_mic_icon("#FFFFFF"))
+
         else:
-            self.bot_scroll.setStyleSheet(
-                """
-                QScrollArea {
-                    background-color: rgba(28, 28, 30, 220);
-                    border: 1px solid rgba(255, 255, 255, 42);
-                    border-radius: 16px;
-                }
-                QScrollArea > QWidget > QWidget { background: transparent; }
-                QScrollBar:vertical { background: transparent; width: 5px; margin: 6px 3px 6px 0px; }
-                QScrollBar::handle:vertical { background: rgba(255, 255, 255, 70); border-radius: 2px; min-height: 20px; }
-                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
-                QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-                """
-            )
-            self.bot_bubble.setStyleSheet(
-                f"QLabel {{ background: transparent; color: #F5F5F7; padding: 9px 14px; font-size: 13px; font-family: {_FONT_STACK}; }}"
-            )
             self.input_box.setStyleSheet(
                 f"""
                 QLineEdit {{
@@ -1700,33 +1950,23 @@ class WaifuOverlay(QWidget):
 
     def _apply_chat_style(self) -> None:
         self._apply_input_and_bubble_theme()
-        is_vn = (self._chat_style == "vn_pixel")
-        if is_vn:
-            self._bubble_hide_timer.stop()
-            self.bot_scroll.hide()
-            self._bubble_slot.hide()
-            self.adjustSize()
+        if self._vn_box:
             self._vn_box.refresh_name()
-            self._vn_box.set_text(self.bot_bubble.text())
-            if self.isVisible():
-                self._vn_box.reposition(self)
-                self._vn_box.show()
-        else:
-            self._vn_box.hide()
-            self._bubble_slot.show()
-            self.bot_scroll.show()
-            self.adjustSize()
+            self.sprite_label.lower()
+            self._vn_box.raise_()
+            self.heart_label.raise_()
+        self.adjustSize()
 
     def _select_chat_style(self, style: str) -> None:
-        clean = style if style in ("vn_pixel", "classic", "sakura_glass", "cyber_mono") else "vn_pixel"
+        valid = ("vn_pixel", "neko_pixel", "cyber_mono", "sakura_glass", "classic")
+        clean = style if style in valid else "vn_pixel"
         self._chat_style = clean
         update_settings(chat_style=clean)
         self._apply_chat_style()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if self._chat_style == "vn_pixel":
-            QTimer.singleShot(80, self._apply_chat_style)
+        self._apply_chat_style()
 
     def _show_error_bar(self, kind: str, _msg: str = "") -> None:
         self.err_browser_btn.show()
@@ -1800,6 +2040,12 @@ class WaifuOverlay(QWidget):
         self.worker.stop()
         self.worker.wait(2000)
 
+        if SLOTS_DIR.exists():
+            try:
+                shutil.rmtree(SLOTS_DIR, ignore_errors=True)
+            except Exception as e:
+                print(f"[FactoryReset] Не удалось очистить slots: {e}")
+
         for target_file in (
             SETTINGS_FILE,
             MEMORY_FILE,
@@ -1830,28 +2076,14 @@ class WaifuOverlay(QWidget):
         else:
             self._set_bot_text("memory.json уже содержит только базовый шаблон.")
 
-    def _set_bot_text(self, text: str) -> None:
+    def _set_bot_text(self, text: str, animate: bool = True) -> None:
         self.bot_bubble.setText(text)
-        if self._chat_style == "vn_pixel":
-            self.bot_scroll.hide()
-            self._bubble_slot.hide()
-            self._vn_box.set_text(text)
-            if self.isVisible():
-                if not self._vn_box.isVisible():
-                    self._vn_box.reposition(self)
-                self._vn_box.show()
-            return
-
-        inner_width = WINDOW_WIDTH - 28
-        content_h = self.bot_bubble.heightForWidth(inner_width)
-        if content_h <= 0:
-            content_h = self.bot_bubble.sizeHint().height()
-
-        target_h = max(40, min(_BUBBLE_SLOT_HEIGHT, content_h + 6))
-        self.bot_scroll.setFixedHeight(target_h)
-        self.bot_scroll.verticalScrollBar().setValue(0)
-        self._fade_in_bubble()
-        self._schedule_bubble_hide()
+        if self._vn_box:
+            self._fade_in_bubble()
+            self._vn_box.set_text(text, animate=animate)
+            self.adjustSize()
+            if not animate and not self._is_speaking:
+                self._schedule_bubble_hide()
 
     # --- Фоновые тики: локальные таймеры, бездействие, заметки, наблюдение, стрим ---
 
@@ -1947,6 +2179,7 @@ class WaifuOverlay(QWidget):
             return
         self._idle_tracker.touch()
         self.user_bubble.setText(f"🎙 {clean}")
+        self._show_chat_input()
         self.user_bubble.show()
         self._fade_in_bubble()
         self.worker.ask(clean)
@@ -2025,6 +2258,14 @@ class WaifuOverlay(QWidget):
 
         duration = max(2, min(30, minutes)) if minutes > 0 else self._chat_duration_min
         self._hide_continue_bar()
+
+        # Если режим общения уже активен в этом же чате — просто продлеваем таймер без переоткрытия!
+        if self._chat_mode_active and self._chat_mode_target and self._chat_mode_target.lower() == chat_name.lower():
+            self._chat_session_min = duration
+            self._chat_replies_sent = 0
+            self._chat_end_timer.start(duration * 60 * 1000)
+            print(f"[TG Chat] Таймер общения в «{self._chat_mode_target}» продлён на {duration} мин.")
+            return
         self._chat_mode_target = chat_name
         self._chat_session_min = duration
         self._chat_mode_active = True
@@ -2136,6 +2377,7 @@ class WaifuOverlay(QWidget):
     # --- Спрайты и обработчики UI ---
 
     def set_emotion(self, emotion: str) -> None:
+        self._current_emotion = emotion
         scaled = (
             self._scaled_sprites.get(emotion)
             or self._scaled_sprites.get("neutral")
@@ -2192,8 +2434,10 @@ class WaifuOverlay(QWidget):
             self.user_bubble.setText(f"⏱ В очереди: {text}")
         else:
             self.user_bubble.setText(text)
+        self._show_chat_input()
         self.user_bubble.show()
         self._fade_in_bubble()
+        event_bus.on_user_message.emit(text)
         self.worker.ask(text)
 
     def _do_send_screen(self, user_text: str) -> None:
@@ -2206,6 +2450,7 @@ class WaifuOverlay(QWidget):
         bubble_text = f"👁 {user_text}" if user_text else "👁 [Показал экран]"
 
         self.user_bubble.setText(bubble_text)
+        self._show_chat_input()
         self.user_bubble.show()
         self._fade_in_bubble()
         self.worker.ask_with_screen(prompt, str(img_path))
@@ -2218,6 +2463,7 @@ class WaifuOverlay(QWidget):
 
     def _on_reply(self, emotion: str, text: str) -> None:
         self._idle_tracker.touch()
+        event_bus.on_reply.emit(emotion, text)
         if emotion not in ("angry", "sad"):
             self._hide_error_bar()
         is_long = (emotion == "explain") or (len(text) >= LONG_TEXT_THRESHOLD)
@@ -2268,6 +2514,14 @@ class WaifuOverlay(QWidget):
     def _open_rvc_dir(self) -> None:
         RVC_DIR.mkdir(parents=True, exist_ok=True)
         _open_file_native(RVC_DIR)
+
+    def _open_reactions_dir(self) -> None:
+        ensure_reactions_dir()
+        _open_file_native(REACTIONS_DIR)
+
+    def _run_tg_full_history(self, chat_name: str, limit: int, task: str) -> None:
+        self._set_bot_text(f"Выгружаю переписку «{chat_name}»…")
+        self.worker.analyze_tg_full_history(chat_name, limit, task)
 
     def _select_music_volume(self, vol: int) -> None:
         self._music_volume = vol
@@ -2359,9 +2613,47 @@ class WaifuOverlay(QWidget):
         self._long_text_side = side
         self._long_panel.set_side(side)
 
+    def _select_sprite_scale(self, scale: float) -> None:
+        self._sprite_scale = max(0.75, min(1.5, float(scale)))
+        update_settings(sprite_scale=self._sprite_scale)
+        self._rebuild_scaled_sprites()
+
+    def _select_sc_player(self, player: str) -> None:
+        self._sc_player = str(player)
+        self.worker.set_sc_player(self._sc_player)
+
+    def _run_quick_sys_cmd(self, cmd: str) -> None:
+        self.worker.run_sys_cmd(cmd)
+
+    def _open_log_file(self) -> None:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if not LOG_FILE.exists():
+            LOG_FILE.write_text("", encoding="utf-8")
+        _open_file_native(LOG_FILE)
+
+    def _test_laugh_phrase(self, phrase: str) -> None:
+        # TODO(5.8): убрать временный тест смеха после выбора лучшего варианта
+        self.set_emotion("happy")
+        self._set_bot_text(phrase)
+        self.worker.speak_local(phrase, "happy", cached=True)
+
+    def _clear_tts_cache(self) -> None:
+        cnt = self.worker.clear_tts_cache()
+        self._set_bot_text(f"Кэш голоса очищен (удалено файлов: {cnt}).")
+
+    def _switch_memory_slot(self, slot: int) -> None:
+        self._stop_tg_chat_mode(show_prompt=False)
+        self._long_panel.hide()
+        self.worker.switch_memory_slot(int(slot))
+
+    def _clear_current_slot_memory(self) -> None:
+        self._stop_tg_chat_mode(show_prompt=False)
+        self._long_panel.hide()
+        self.worker.clear_current_slot()
+
     def _open_memory_file(self) -> None:
         ensure_memory_file()
-        _open_file_native(MEMORY_FILE)
+        _open_file_native(get_slot_file("memory.json"))
 
     def _open_old_memory_file(self) -> None:
         if MEMORY_OLD_FILE.exists():
@@ -2377,10 +2669,11 @@ class WaifuOverlay(QWidget):
             self._set_bot_text("В memory_old.json пока нет сохранённых архивов.")
 
     def _open_notes_file(self) -> None:
-        if not NOTES_FILE.exists():
-            NOTES_FILE.parent.mkdir(parents=True, exist_ok=True)
-            NOTES_FILE.write_text("[]", encoding="utf-8")
-        _open_file_native(NOTES_FILE)
+        nf = get_slot_file('notes.json')
+        if not nf.exists():
+            nf.parent.mkdir(parents=True, exist_ok=True)
+            nf.write_text('[]', encoding='utf-8')
+        _open_file_native(nf)
 
     def _toggle_watch_mode(self, checked: bool) -> None:
         self._watch_mode = bool(checked)
@@ -2414,8 +2707,12 @@ class WaifuOverlay(QWidget):
 
     def _select_base_module(self, mod_id: str) -> None:
         set_base_module(mod_id)
-        if mod_id == "api_llm":
-            self._set_bot_text("Своя LLM + API голоса сейчас в режиме заглушки (активен DeepSeek Web).")
+        labels = {
+            "deepseek_web": "DeepSeek Web (Chromium)",
+            "local_llm": "Локальная LLM (Ollama / LM Studio)",
+            "api_llm": "LLM по API (OpenAI-совместимый)",
+        }
+        self._set_bot_text(f"Ядро ИИ переключено: {labels.get(mod_id, mod_id)}!")
 
     def _toggle_extra_module(self, mod_id: str, checked: bool) -> None:
         set_module_enabled(mod_id, checked)
@@ -2526,7 +2823,7 @@ class WaifuOverlay(QWidget):
                 self._set_bot_text(bye_text)
                 if emo == "love":
                     self.show_heart()
-            self.worker.speak_local(bye_text, emo)
+            self.worker.speak_local(bye_text, emo, cached=True)
             print(f"[Exit] 2/4 Прощание [{emo.upper()}]: {bye_text} — OK")
         except Exception as e:
             print(f"[Exit] 2/4 Ошибка прощания: {e}")
@@ -2538,7 +2835,6 @@ class WaifuOverlay(QWidget):
     def _start_exit_slide(self) -> None:
         try:
             self._animate_widget_slide_down(self, duration=700, offset_y=85)
-            self._animate_widget_slide_down(self._vn_box, duration=650, offset_y=85)
             self._animate_widget_slide_down(self._long_panel, duration=650, offset_y=85)
         except Exception as e:
             print(f"[Exit] Ошибка анимации ухода: {e}")
@@ -2565,6 +2861,7 @@ class WaifuOverlay(QWidget):
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            self._show_chat_input()
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
 
@@ -2573,8 +2870,6 @@ class WaifuOverlay(QWidget):
             self.move(event.globalPosition().toPoint() - self._drag_pos)
             if self._long_panel.isVisible():
                 self._long_panel.follow_anchor(self)
-            if self._vn_box.isVisible():
-                self._vn_box.reposition(self)
             event.accept()
 
     def mouseReleaseEvent(self, event) -> None:

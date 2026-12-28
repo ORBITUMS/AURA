@@ -1,10 +1,10 @@
 <div align="center">
 
-# AURA 5.6
+# AURA 5.7
 
 **Cross-Platform Modular Desktop AI Overlay, Vision, Automation & Local Voice Pipeline**
 
-![Version](https://img.shields.io/badge/version-5.6-111111?style=flat-square)
+![Version](https://img.shields.io/badge/version-5.7-111111?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-111111?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.12+-111111?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-PyQt6-111111?style=flat-square)
@@ -17,18 +17,20 @@
 
 ## Обзор
 
-**AURA 5.6** — кроссплатформенный (Linux и Windows) модульный аниме-оверлей поверх всех окон. Объединяет веб-автоматизацию DeepSeek (без платных API-ключей), компьютерное зрение, управление мышью по координатной сетке, автоматизацию Telegram Web (текст, голосовые MP3, отправка файлов с ПК, inline-боты и разграничение прав доступа), поиск в Google AI Mode, непрерывное воспроизведение музыки (локальные файлы, YouTube, SoundCloud с очередью до 25 треков), локальные таймеры/заметки и заботу о глазах 20-20-20, глобальный хоткей скрытия, автообновление из GitHub (ZIP), систему самостоятельных пользовательских модулей (`MODULE_META`), долгосрочную память Memory-First, «Второй мозг» и офлайн-озвучку `Silero TTS v4 + RVC v2`.
+**AURA 5.7** — кроссплатформенный (Linux и Windows) модульный аниме-оверлей поверх всех окон. Объединяет веб-автоматизацию DeepSeek (без платных API-ключей), компьютерное зрение, управление мышью по координатной сетке, автоматизацию Telegram Web (текст, голосовые MP3, отправка файлов с ПК, inline-боты и разграничение прав доступа), поиск в Google AI Mode, непрерывное воспроизведение музыки (локальные файлы, YouTube, SoundCloud с очередью до 25 треков), локальные таймеры/заметки и заботу о глазах 20-20-20, глобальный хоткей скрытия, автообновление из GitHub (ZIP), систему самостоятельных пользовательских модулей (`MODULE_META`), долгосрочную память Memory-First, «Второй мозг» и офлайн-озвучку `Silero TTS v4 + RVC v2`.
 
 ---
 
-## Ключевые возможности AURA 5.6
+## Ключевые возможности AURA 5.7
 
 - **Мастер первого запуска (`SetupWizard`)** — широкое окно по центру экрана со спрайтом на фоне (плавный кроссфейд по шагам), розовой шкалой прогресса с частицами, выбором имени, прав управления в чатах (**Только хозяин** / **Все собеседники**) и автопроверкой программ на ПК. Оба сценария (пошаговая настройка и «Настроить автоматически») ведут к финальному экрану с выбором показа инструкции.
-- **Четыре стиля интерфейса и плавный выход (`WaifuOverlay`)**:
-  - *Пиксельный розовый VN-чат (`vn_pixel`, по умолчанию)* — растягиваемое окно снизу в стиле визуальной новеллы с плашкой имени `Аура ♡`.
-  - *Классический тёмный (`classic`)* — стабильный верхний баббл в фиксированном слоте (без дёрганья на Windows).
+- **Пять стилей интерфейса, плавное появление букв и плавный выход (`WaifuOverlay` + `PixelDialogueBox`)**:
+  - Во всех стилях окно её ответа находится **прямо под спрайтом** с плавным посимвольным появлением текста (клик по окну мгновенно допечатывает фразу), а **чат общения (поле ввода и кнопки)** расположен прямо под окном ответа. По умолчанию включено автоскрытие окна чата (появляется при наведении или клике) и окна ответа (`20 сек`).
+  - *Пиксельный розовый VN (`vn_pixel`, по умолчанию)* — пиксельная ступенчатая рамка `#F9B5D0` и плашка `Аура ♡`.
+  - *Пиксельный Неко (`neko_pixel`)* — пиксельная рамка с кошачьими ушками над плашкой `Аура ฅ^•ﻌ•^ฅ`.
+  - *Пиксельный Монохром / Терминал (`cyber_mono`)* — чёрно-белый пиксельный терминал с плашкой `> Аура_` и мигающим курсором `█`.
   - *Нежная сакура (`sakura_glass`)* — полупрозрачное пастельно-розовое стекло.
-  - *Монохром / Терминал (`cyber_mono`)* — строгий чёрно-белый моноширинный интерфейс.
+  - *Классический тёмный (`classic`)* — строгий тёмный стиль macOS.
   - *Большие ответы (`LongTextPanel`)* — выезжающая боковая панель с пружинной физикой и спрайтом `explain.png`.
   - *Плавное завершение* — прощальная фраза в образе, плавное опускание всех окон, пошаговые логи `[Exit] 1/4..4/4` и гарантированное закрытие процесса.
 - **Самостоятельные модули (`MODULE_META`) и кнопка `+`** — каждый встроенный и пользовательский `.py`-модуль хранит название, описание, инструкцию, промпт-подсказки и схему настроек внутри себя. В **Настройки → Модули** можно подключить свой `.py` одной кнопкой — его раздел автоматически появится в **Инструкции** и **Настройках**.
@@ -136,7 +138,7 @@ patchright install chromium
 # Разрешить управление мышью в текущей X11-сессии:
 xhost +local: || true
 
-python -c "print('[HAPPY] Хи-хи, все зависимости AURA 5.6 установлены — OK! <3')"
+python -c "print('[HAPPY] Хи-хи, все зависимости AURA 5.7 установлены — OK! <3')"
 python main.py
 ```
 
@@ -162,12 +164,15 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
 pip install --upgrade "pip>=24" "setuptools<=80.6.0"
+
+# Ставим готовый wheel pyworld-prebuilt (чтобы не требовался Microsoft Visual C++ Build Tools!)
+pip install pyworld-prebuilt
 pip install -r requirements.txt
 pip install PyAudio
 pip install --force-reinstall --no-deps torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
 patchright install chromium
 
-python -c "print('[HAPPY] Хи-хи, все зависимости AURA 5.6 установлены — OK! <3')"
+python -c "print('[HAPPY] Хи-хи, все зависимости AURA 5.7 установлены — OK! <3')"
 
 # Запуск (с консолью или в фоне без консоли):
 python main.py
@@ -175,10 +180,12 @@ python main.py
 pythonw main.py
 ```
 
-> **Если на Windows `pyworld` требует C++ Build Tools:** установите готовый wheel без компилятора:
+> **Если `pip install -r requirements.txt` на Windows всё равно падает на сборке `pyworld` (ошибка `Microsoft Visual C++ 14.0 or greater is required`):**
+> Установите зависимости без сборки `pyworld` из исходников (используя готовый `pyworld-prebuilt`):
 > ```powershell
 > pip install pyworld-prebuilt soundfile "transformers<5" av faiss-cpu librosa praat-parselmouth scipy tqdm ffmpeg-python torchcrepe torchfcpe resampy pydub einops local-attention typeguard==4.2.0
 > pip install --no-deps infer_rvc_python
+> pip install PyQt6 patchright yt-dlp psutil pyautogui SpeechRecognition PyAudio
 > ```
 
 ---

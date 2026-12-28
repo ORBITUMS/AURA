@@ -2,7 +2,7 @@ from pathlib import Path
 import sys
 
 # --- Версия ---
-APP_VERSION = "5.6"
+APP_VERSION = "5.7"
 
 # --- Пути ---
 BASE_DIR = Path(__file__).resolve().parent
@@ -10,15 +10,64 @@ SPRITES_DIR = BASE_DIR / "assets" / "sprites"
 MODELS_DIR = BASE_DIR / "assets" / "models"
 MUSIC_DIR = BASE_DIR / "assets" / "music"
 RVC_DIR = BASE_DIR / "assets" / "rvc"
+REACTIONS_DIR = BASE_DIR / "assets" / "reactions"
 USER_MODULES_DIR = BASE_DIR / "modules" / "custom"
 
+TTS_CACHE_DIR = MODELS_DIR / "tts_cache"
+
 BROWSER_PROFILE_DIR = BASE_DIR / "browser_profile"
-CHAT_URL_FILE = BROWSER_PROFILE_DIR / "last_chat_url.txt"
+SLOTS_DIR = BROWSER_PROFILE_DIR / "slots"
+MEMORY_SLOTS_COUNT = 3
+LOG_FILE = BROWSER_PROFILE_DIR / "aura.log"
 SETTINGS_FILE = BROWSER_PROFILE_DIR / "settings.json"
-MEMORY_FILE = BROWSER_PROFILE_DIR / "memory.json"
+
+# Базовые пути (совместимость); актуальные файлы слотов читаются через get_slot_file()
+CHAT_URL_FILE = SLOTS_DIR / "slot_1" / "last_chat_url.txt"
+MEMORY_FILE = SLOTS_DIR / "slot_1" / "memory.json"
 MEMORY_OLD_FILE = BROWSER_PROFILE_DIR / "memory_old.json"
-NOTES_FILE = BROWSER_PROFILE_DIR / "notes.json"
-TIMERS_FILE = BROWSER_PROFILE_DIR / "timers.json"
+NOTES_FILE = SLOTS_DIR / "slot_1" / "notes.json"
+TIMERS_FILE = SLOTS_DIR / "slot_1" / "timers.json"
+
+
+def _migrate_legacy_to_slot1() -> None:
+    """Один раз переносит старые memory.json / notes.json / timers.json / last_chat_url.txt в Ячейку 1."""
+    slot1 = SLOTS_DIR / "slot_1"
+    slot1.mkdir(parents=True, exist_ok=True)
+    for name in ("memory.json", "notes.json", "timers.json", "last_chat_url.txt"):
+        legacy = BROWSER_PROFILE_DIR / name
+        target = slot1 / name
+        if legacy.is_file() and not target.exists():
+            try:
+                legacy.replace(target)
+            except Exception:
+                pass
+
+
+def get_active_memory_slot() -> int:
+    import json
+
+    if SETTINGS_FILE.exists():
+        try:
+            raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                val = int(raw.get("memory_slot", 1))
+                return max(1, min(MEMORY_SLOTS_COUNT, val))
+        except Exception:
+            pass
+    return 1
+
+
+def get_slot_dir(slot: int | None = None) -> Path:
+    s = get_active_memory_slot() if slot is None else max(1, min(MEMORY_SLOTS_COUNT, int(slot)))
+    if s == 1:
+        _migrate_legacy_to_slot1()
+    d = SLOTS_DIR / f"slot_{s}"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_slot_file(filename: str, slot: int | None = None) -> Path:
+    return get_slot_dir(slot) / filename
 
 # --- Идентичность, титры и доступ ---
 DEFAULT_ASSISTANT_NAME = "Аура"
@@ -62,6 +111,8 @@ TG_PREFIX_STYLES = [
 # --- Музыка, YouTube и SoundCloud ---
 MUSIC_VOLUME = 40              # громкость музыки, YouTube и SoundCloud (0..100)
 YT_PLAYER = "browser" if sys.platform == "win32" else "ffplay"
+SC_PLAYER = "auto"             # "auto" | "mpv" | "ffplay" | "browser"
+DEFAULT_SPRITE_SCALE = 1.0     # 0.75 .. 1.5
 YT_AUDIO_ONLY = False          # False = окно с видео, True = только звук в фоне
 YT_WINDOW_SIZE = "640x360"
 YT_COOKIES_BROWSER = "" if sys.platform == "win32" else "firefox"

@@ -18,6 +18,7 @@ import config
 from config import (
     BASE_DIR,
     GOOGLE_AI_SEARCH_URL,
+    LOG_FILE,
     MEMORY_FILE,
     MEMORY_OLD_FILE,
     MUSIC_DIR,
@@ -27,6 +28,7 @@ from config import (
     SPRITES_DIR,
     TIMERS_FILE,
     USER_MODULES_DIR,
+    get_slot_file,
 )
 from core.settings import load_settings, update_settings
 
@@ -151,6 +153,7 @@ class SystemController:
         default_cookies = "" if IS_WINDOWS else getattr(config, "YT_COOKIES_BROWSER", "firefox")
         self.volume = self._clamp_volume(settings.get("music_volume", getattr(config, "MUSIC_VOLUME", 40)))
         self.yt_player = str(settings.get("yt_player", getattr(config, "YT_PLAYER", "ffplay"))).strip().lower()
+        self.sc_player = str(settings.get("sc_player", getattr(config, "SC_PLAYER", "auto"))).strip().lower()
         self.yt_audio_only = bool(settings.get("yt_audio_only", getattr(config, "YT_AUDIO_ONLY", False)))
         self.yt_window_size = str(settings.get("yt_window_size", getattr(config, "YT_WINDOW_SIZE", "640x360"))).strip()
         self.yt_cookies_browser = str(settings.get("yt_cookies_browser", default_cookies) or "").strip()
@@ -223,6 +226,13 @@ class SystemController:
             self.yt_player = clean
             update_settings(yt_player=self.yt_player)
             print(f"[YouTube] Плеер: {self.yt_player}")
+
+    def set_sc_player(self, player: str) -> None:
+        clean = player.strip().lower()
+        if clean in ("auto", "mpv", "ffplay", "browser"):
+            self.sc_player = clean
+            update_settings(sc_player=self.sc_player)
+            print(f"[SoundCloud] Плеер: {self.sc_player}")
 
     def set_yt_audio_only(self, audio_only: bool) -> None:
         self.yt_audio_only = bool(audio_only)
@@ -403,26 +413,29 @@ class SystemController:
 
         low = clean.lower()
         builtin_aliases: dict[str, Path] = {
-            "memory": MEMORY_FILE,
-            "memory.json": MEMORY_FILE,
-            "память": MEMORY_FILE,
-            "своя память": MEMORY_FILE,
-            "свою память": MEMORY_FILE,
+            "memory": get_slot_file("memory.json"),
+            "memory.json": get_slot_file("memory.json"),
+            "память": get_slot_file("memory.json"),
+            "своя память": get_slot_file("memory.json"),
+            "свою память": get_slot_file("memory.json"),
             "мемори": MEMORY_FILE,
             "memory_old": MEMORY_OLD_FILE,
             "memory_old.json": MEMORY_OLD_FILE,
             "old memory": MEMORY_OLD_FILE,
             "архив памяти": MEMORY_OLD_FILE,
             "старая память": MEMORY_OLD_FILE,
-            "notes": NOTES_FILE,
-            "notes.json": NOTES_FILE,
+            "notes": get_slot_file("notes.json"),
+            "notes.json": get_slot_file("notes.json"),
             "заметки": NOTES_FILE,
             "дела": NOTES_FILE,
-            "timers": TIMERS_FILE,
-            "timers.json": TIMERS_FILE,
+            "timers": get_slot_file("timers.json"),
+            "timers.json": get_slot_file("timers.json"),
             "таймеры": TIMERS_FILE,
             "settings": SETTINGS_FILE,
             "settings.json": SETTINGS_FILE,
+            "log": LOG_FILE,
+            "aura.log": LOG_FILE,
+            "логи": LOG_FILE,
             "настройки": SETTINGS_FILE,
             "rvc": RVC_DIR,
             "голоса": RVC_DIR,
@@ -808,12 +821,69 @@ class SystemController:
         self._sc_index %= len(self._sc_queue)
         title, webpage_url = self._sc_queue[self._sc_index]
 
+        if self.sc_player == "browser":
+            self._sc_active = False
+            self._open_url(webpage_url)
+            return True, f"Включила SoundCloud в браузере: {title}"
+
         if not self._ffplay:
             self._ffplay = _find_binary("ffplay")
         if not self._mpv:
             self._mpv = _find_binary("mpv")
 
         if not (self._mpv or self._ffplay):
+            self._sc_active = False
+            self._open_url(webpage_url)
+            return True, f"Включила SoundCloud в браузере: {title}"
+
+        # На Windows при выборе ffplay (или auto без mpv) передаём прямой URL потока в ffplay,
+        # т.к. yt-dlp pipe:0 на Windows часто не отдаёт HLS-аудио в stdin ffplay
+        prefer_mpv = (self.sc_player == "mpv" and bool(self._mpv)) or (self.sc_player == "auto" and bool(self._mpv))
+        if IS_WINDOWS and not prefer_mpv and self._ffplay:
+            try:
+                res_u = subprocess.run(
+                    [
+                        sys.executable, "-m", "yt_dlp",
+                        "--no-playlist", "--no-warnings",
+                        "-f", "http_mp3_1_0/bestaudio[ext=mp3]/bestaudio/best",
+                        "-g", webpage_url,
+                    ],
+                    capture_output=True, text=True, timeout=15, check=False,
+                    **_popen_kwargs(hide_window=True),
+                )
+                direct_url = next((ln.strip() for ln in res_u.stdout.splitlines() if ln.strip().startswith("http")), "")
+                if direct_url:
+                    self._manual_stop = True
+                    self._kill_proc_locked()
+                    self._manual_stop = False
+                    self._sc_active = True
+                    started_at = time.monotonic()
+                    player_proc = subprocess.Popen(
+                        [
+                            self._ffplay, "-nodisp", "-autoexit", "-loglevel", "error",
+                            "-volume", str(self.volume), direct_url,
+                        ],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                        **_popen_kwargs(hide_window=True),
+                    )
+                    self._proc = player_proc
+
+                    def _watch_win_sc(pp: subprocess.Popen, t0: float) -> None:
+                        pp.wait()
+                        elapsed = time.monotonic() - t0
+                        with self._lock:
+                            if self._proc is pp and not self._manual_stop and self._sc_active and len(self._sc_queue) > 1:
+                                self._sc_fast_fails = self._sc_fast_fails + 1 if elapsed < 2.5 else 0
+                                if self._sc_fast_fails >= 3:
+                                    self._sc_active = False
+                                    return
+                                self._sc_index = (self._sc_index + 1) % len(self._sc_queue)
+                                self._start_sc_index_locked()
+
+                    threading.Thread(target=_watch_win_sc, args=(player_proc, started_at), daemon=True).start()
+                    return True, f"Включила на SoundCloud: {title}"
+            except Exception as e:
+                print(f"[SoundCloud Win] Фоллбэк на браузер: {e}")
             self._sc_active = False
             self._open_url(webpage_url)
             return True, f"Включила SoundCloud в браузере: {title}"
@@ -833,7 +903,7 @@ class SystemController:
             webpage_url,
         ]
 
-        use_mpv = bool(self._mpv)
+        use_mpv = prefer_mpv
         if use_mpv:
             player_cmd = [
                 self._mpv,
@@ -956,6 +1026,10 @@ class SystemController:
 
         if action == "sc_play":
             return self._play_soundcloud(arg)
+
+        if action == "close_window":
+            from modules.window_control import close_window_or_app
+            return close_window_or_app(arg)
 
         if action == "open_vscode":
             code_bin = self._find_vscode()

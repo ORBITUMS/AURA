@@ -8,7 +8,7 @@ elif sys.platform == "win32":
     # Чтобы на панели задач Windows отображалась иконка AURA, а не стандартная иконка Python
     try:
         import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ApexNightshot.AURA.5.6")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ApexNightshot.AURA.5.7")
     except Exception:
         pass
 
@@ -17,6 +17,7 @@ from PyQt6.QtGui import QIcon, QPainter, QPainterPath, QPixmap
 from PyQt6.QtWidgets import QApplication, QDialog
 
 from config import APP_VERSION, SPRITES_DIR, USER_MODULES_DIR
+from core.logger import setup_logging
 from core.module_manager import is_setup_completed
 from ui.overlay import WaifuOverlay
 from ui.setup_wizard import SetupWizard
@@ -56,6 +57,7 @@ def _load_app_icon() -> QIcon:
 
 
 def main() -> None:
+    setup_logging()
     USER_MODULES_DIR.mkdir(parents=True, exist_ok=True)
 
     app = QApplication(sys.argv)

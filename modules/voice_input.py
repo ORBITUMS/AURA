@@ -142,7 +142,7 @@ class VoiceInputController:
                 self._recognizer.non_speaking_duration = min(0.6, pause_sec * 0.4)
 
                 if on_status:
-                    on_status("Слушаю... (говори спокойно, паузы разрешены)")
+                    on_status("Слушаю...")
                 with sr.Microphone() as source:
                     self._recognizer.adjust_for_ambient_noise(source, duration=0.35)
                     audio = self._recognizer.listen(

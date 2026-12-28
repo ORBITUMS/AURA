@@ -17,6 +17,8 @@ from config import (
     BROWSER_PROFILE_DIR,
     CHAT_URL_FILE,
     DEEPSEEK_URL,
+    get_active_memory_slot,
+    get_slot_file,
     HEADLESS,
     MEMORY_REMIND_EVERY,
     TG_CHAT_HISTORY_LIMIT,
@@ -35,7 +37,7 @@ from core.memory import (
     mark_memory_synced,
     was_modified_externally,
 )
-from core.module_manager import get_assistant_name, is_module_enabled, is_tool_available
+from core.module_manager import get_assistant_name, get_base_module, is_module_enabled, is_tool_available
 from core.prompts import (
     build_context_hints,
     build_notes_ping_prompt,
@@ -55,7 +57,9 @@ from core.system_control import SystemController
 from core.telegram_web import TelegramWebClient
 from modules.screen_control import ScreenController, is_mouse_available
 from modules.second_brain import SecondBrainManager
+from modules.api_llm import OpenAICompatibleLLMClient
 from modules.tg_files import format_candidates_for_llm, search_files_on_pc
+from modules.tg_full_history import format_full_history_prompt
 from modules.timers_notes import (
     add_note,
     add_timer,
@@ -80,6 +84,7 @@ _RE_TG_VOICE = re.compile(r"\[TG_VOICE:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", fla
 _RE_TG_VOICE_SAY = re.compile(r"\[TG_VOICE_SAY:\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
 _RE_TG_FILE = re.compile(r"\[TG_FILE:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
 _RE_TG_FILE_FIND = re.compile(r"\[TG_FILE_FIND:\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_TG_HISTORY = re.compile(r"\[TG_HISTORY:\s*([^|\]]+?)(?:\s*\|\s*([^|\]]+?))?(?:\s*\|\s*([^\]]+?))?\s*\]", flags=re.DOTALL | re.IGNORECASE)
 _RE_TG_INLINE = re.compile(r"\[TG_INLINE:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
 _RE_TG_CHAT_START = re.compile(
     r"\[TG_CHAT_START:\s*([^|\]]+?)(?:\s*\|\s*(\d+)[^\]]*)?\s*\]",
@@ -127,11 +132,19 @@ _STRANGER_BLOCKED_ACTIONS = {
     "key_press",
     "screen_grid",
     "open_file",
+    "close_window",
 }
 
-# Очистка мусорных сносок DeepSeek (вида " .-\n1\n-\n2\n-\n4\n-" или " -1-2-4")
-_RE_CITATIONS_BLOCK = re.compile(r"(?:\s*-\s*\n?\s*\d{1,3}(?:\s*\n?\s*-\s*\n?\s*\d{1,3})*\s*\n?\s*-?)")
-_RE_CITATIONS_LINES = re.compile(r"(?:\n\s*(?:-\s*\n\s*)?\d{1,3}\s*)+(?:\n\s*-\s*)?(?=\n|$)")
+# Очистка мусорных сносок DeepSeek (ТОЛЬКО цепочки из 2+ сносок вида " -1-2-4" или многострочные "\n-\n1\n-\n2",
+# НЕ трогает нормальные дефисы с цифрами вроде "Н-1", "Н-2", "20-20-20"!)
+_RE_CITATIONS_BLOCK = re.compile(
+    r"(?:(?<=[\s.!?…])(?:-\s*\n?\s*\d{1,3}){2,}\s*-?|(?<=[.!?…])\s*-\s*\n\s*\d{1,3}(?:\s*\n?\s*-\s*\n?\s*\d{1,3})*\s*-?)"
+)
+_RE_CITATIONS_LINES = re.compile(r"(?:\n\s*-\s*\n\s*\d{1,3}\s*)+(?:\n\s*-\s*)?(?=\n|$)")
+_RE_PROMISE_CHECK = re.compile(
+    r"\b(?:сейчас|щас|секунду|минутку)\s+(?:гляну|уточню|проверю|посмотрю|поищу|перепроверю)\b",
+    flags=re.IGNORECASE,
+)
 _RE_SPACE_BEFORE_PUNCT = re.compile(r"[ \t]+([.,!?;:])")
 _RE_MULTI_BLANK = re.compile(r"\n{3,}")
 
@@ -302,6 +315,27 @@ def extract_tg_file_find(text: str) -> tuple[str, str | None]:
     return clean, (query or None)
 
 
+def extract_tg_history(text: str) -> tuple[str, tuple[str, int, str] | None]:
+    m = _RE_TG_HISTORY.search(text)
+    if not m:
+        return text, None
+    chat_name = m.group(1).strip().strip("«»\"'")
+    raw_lim = (m.group(2) or "all").strip().lower()
+    task = (m.group(3) or "").strip()
+    if raw_lim in ("all", "все", "всё", "0", ""):
+        limit = 0
+    elif raw_lim.isdigit():
+        limit = int(raw_lim)
+    else:
+        limit = 0
+        if not task:
+            task = raw_lim
+    clean = (text[:m.start()] + text[m.end():]).strip()
+    if chat_name.lower() in _PLACEHOLDER_CHATS:
+        return clean, None
+    return clean, (chat_name, limit, task)
+
+
 def extract_tg_inline(text: str) -> tuple[str, list[str]]:
     inlines = [m.strip() for m in _RE_TG_INLINE.findall(text) if m.strip()]
     clean = _RE_TG_INLINE.sub("", text).strip()
@@ -414,6 +448,7 @@ class DeepSeekClient:
         self._sys = SystemController()
         self._screen_ctrl = ScreenController()
         self._second_brain = SecondBrainManager()
+        self._api_llm: OpenAICompatibleLLMClient | None = None
         self._initialized = False
         self._aborted = False
         self._cancel_current = False
@@ -492,6 +527,9 @@ class DeepSeekClient:
     def set_yt_player(self, player: str) -> None:
         self._sys.set_yt_player(player)
 
+    def set_sc_player(self, player: str) -> None:
+        self._sys.set_sc_player(player)
+
     def set_music_volume(self, volume: int) -> None:
         self._sys.set_volume(volume)
 
@@ -523,6 +561,8 @@ class DeepSeekClient:
             self._sys.set_volume(int(value))
         elif key == "yt_player":
             self._sys.set_yt_player(str(value))
+        elif key == "sc_player":
+            self._sys.set_sc_player(str(value))
         elif key == "yt_audio_only":
             self._sys.set_yt_audio_only(bool(value))
         elif key == "yt_window_size":
@@ -583,17 +623,96 @@ class DeepSeekClient:
         every = max(2, min(10, int(self.remind_every)))
         return self._msg_counter > 0 and (self._msg_counter % every == 0)
 
-    def _load_saved_url(self) -> str | None:
-        if CHAT_URL_FILE.exists():
-            url = CHAT_URL_FILE.read_text(encoding="utf-8").strip()
+    def _slot_chat_url_file(self, slot: int | None = None) -> Path:
+        return get_slot_file("last_chat_url.txt", slot=slot)
+
+    def _load_saved_url(self, slot: int | None = None) -> str | None:
+        url_file = self._slot_chat_url_file(slot)
+        if url_file.exists():
+            url = url_file.read_text(encoding="utf-8").strip()
             if url.startswith("https://chat.deepseek.com/") and "/chat/s/" in url:
                 return url
         return None
 
-    def _save_chat_url(self) -> None:
+    def _save_chat_url(self, slot: int | None = None) -> None:
         if self._page and "/chat/s/" in self._page.url:
-            CHAT_URL_FILE.parent.mkdir(parents=True, exist_ok=True)
-            CHAT_URL_FILE.write_text(self._page.url, encoding="utf-8")
+            url_file = self._slot_chat_url_file(slot)
+            url_file.parent.mkdir(parents=True, exist_ok=True)
+            url_file.write_text(self._page.url, encoding="utf-8")
+
+    def _rename_active_chat(self, new_title: str) -> bool:
+        """Переименовывает текущий открытый чат в левой панели DeepSeek (best-effort)."""
+        if not self._page or "/chat/s/" not in self._page.url:
+            return False
+        try:
+            chat_id = self._page.url.split("/chat/s/")[-1].split("?")[0].strip("/")
+            if not chat_id:
+                return False
+            link = self._page.locator(f"a[href*='{chat_id}']").first
+            if link.count() == 0 or not link.is_visible():
+                return False
+            link.hover()
+            time.sleep(0.25)
+            # Ищем кнопку «...» внутри строки активного чата
+            more_btn = link.locator("xpath=..").locator("div[role='button'], button").last
+            if more_btn.count() == 0 or not more_btn.is_visible():
+                return False
+            more_btn.click()
+            time.sleep(0.25)
+            ren_item = self._page.locator(
+                "div[role='menuitem']:has-text('Переименовать'), "
+                "div[role='menuitem']:has-text('Rename'), "
+                "button:has-text('Переименовать'), button:has-text('Rename')"
+            ).first
+            if ren_item.count() == 0 or not ren_item.is_visible():
+                self._page.keyboard.press("Escape")
+                return False
+            ren_item.click()
+            time.sleep(0.25)
+            inp = self._page.locator("input[type='text']:visible, input:not([type='file']):visible").last
+            if inp.count() > 0 and inp.is_visible():
+                inp.fill(new_title)
+                inp.press("Enter")
+                time.sleep(0.35)
+                print(f"[DeepSeek] Чат переименован -> «{new_title}»")
+                return True
+        except Exception as e:
+            print(f"[DeepSeek] Не удалось переименовать чат ({new_title}): {e}")
+        return False
+
+    def switch_memory_slot(self, slot: int) -> tuple[str, str]:
+        """Переключает ячейку памяти (1..3): сохраняет текущий чат и открывает чат целевой ячейки."""
+        target_slot = max(1, min(3, int(slot)))
+        self._save_chat_url()
+        update_settings(memory_slot=target_slot)
+        print(f"[Memory] Переключение на ячейку #{target_slot}")
+
+        self._page.bring_to_front()
+        saved_url = self._load_saved_url(target_slot)
+        resuming = False
+        if saved_url:
+            self._goto_with_retry(saved_url)
+            if self._wait_textarea(20.0):
+                resuming = self._wait_for_history(timeout=4.0)
+
+        if not resuming:
+            self._goto_with_retry(DEEPSEEK_URL)
+            if not self._wait_textarea(25.0):
+                return "sad", "Не вижу поле ввода DeepSeek — проверь вкладку Chromium."
+            time.sleep(0.8)
+
+        self._disable_thinking_and_search(self._page)
+        self._msg_counter = 0
+        self._tg_msg_counter = 0
+        self._tg_rules_chat = None
+        self._second_brain.reset_buffer()
+
+        prompt = build_resume_prompt() if resuming else self._build_persona_prompt()
+        emo, reply = self.send_message(prompt, include_time=True, include_memory=resuming, include_hints=False)
+        self._save_chat_url(target_slot)
+        if not resuming:
+            self._rename_active_chat(f"Чат с {get_assistant_name()} {target_slot}")
+        return emo, reply
 
     @staticmethod
     def _get_page_response_state(page) -> tuple[int, str]:
@@ -722,7 +841,51 @@ class DeepSeekClient:
         self._initialized = True
         print(f"[Browser] Режим Chromium: {'скрытый' if self._headless else 'видимый'}")
 
+    def _using_api_engine(self) -> bool:
+        return get_base_module() in ("local_llm", "api_llm")
+
+    def _ensure_api_llm(self) -> OpenAICompatibleLLMClient:
+        mode = get_base_module()
+        if self._api_llm is None or self._api_llm.mode != mode:
+            self._api_llm = OpenAICompatibleLLMClient(mode=mode)
+        return self._api_llm
+
+    def _ensure_browser_for_tg(self) -> bool:
+        if self._context is None:
+            try:
+                self._launch_browser()
+            except Exception as e:
+                print(f"[Browser] Не удалось запустить Chromium для Telegram: {e}")
+                return False
+        return self._tg is not None
+
+    def analyze_tg_full_history(self, chat_name: str, limit: int = 0, user_task: str = "") -> tuple[str, str]:
+        """Выгружает текстовую переписку из Telegram и отправляет в текущую LLM на анализ."""
+        if not (self.tg_enabled and is_module_enabled("telegram") and is_module_enabled("tg_full_history")):
+            return "shy", "Включи модули Telegram и «Анализ всей переписки Telegram» в настройках!"
+        if not self._ensure_browser_for_tg():
+            return "sad", "Браузер для Telegram Web не запущен."
+        ok, err, lines = self._tg.read_full_chat_history(chat_name, limit=limit)
+        if not ok:
+            return "sad", err
+        prompt = format_full_history_prompt(chat_name, lines, user_task=user_task)
+        return self.send_message(prompt, include_time=False, include_memory=False, include_hints=False)
+
     def start(self) -> tuple[str, str]:
+        if self._using_api_engine():
+            llm = self._ensure_api_llm()
+            llm.reset_history(self._build_persona_prompt())
+            self._initialized = True
+            if self.tg_enabled and is_module_enabled("telegram"):
+                self._ensure_browser_for_tg()
+            print(f"[LLM] Активно ядро: {llm.mode}")
+            return self.send_message(
+                "Поприветствуй меня коротко и тепло в образе с учётом времени суток.",
+                include_time=True,
+                include_memory=False,
+                include_hints=False,
+            )
+
         self._launch_browser()
 
         if self.is_first_run and self._tg and is_module_enabled("telegram"):
@@ -750,14 +913,42 @@ class DeepSeekClient:
         prompt = build_resume_prompt() if resuming else self._build_persona_prompt()
         emotion, reply = self.send_message(prompt, include_time=True, include_memory=resuming, include_hints=False)
         self._save_chat_url()
+        if not resuming:
+            self._rename_active_chat(f'Чат с {get_assistant_name()} {get_active_memory_slot()}')
         return emotion, reply
 
     def reset_memory(self, archive_facts: bool = False) -> tuple[str, str]:
+        slot = get_active_memory_slot()
+        if self._using_api_engine():
+            if archive_facts:
+                archive_and_reset_memory()
+                for fname in ("notes.json", "timers.json"):
+                    try:
+                        get_slot_file(fname, slot).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            llm = self._ensure_api_llm()
+            llm.reset_history(self._build_persona_prompt())
+            self._msg_counter = 0
+            return self.send_message(
+                "Начали новый диалог! Тепло поприветствуй меня в образе.",
+                include_time=True,
+                include_memory=False,
+                include_hints=False,
+            )
         if archive_facts:
+            # Переименовываем старый чат в случайный хэш и очищаем файлы текущей ячейки
+            self._rename_active_chat(f"#{random.randint(100000, 999999)}")
             archive_and_reset_memory()
+            for fname in ("notes.json", "timers.json"):
+                try:
+                    get_slot_file(fname, slot).unlink(missing_ok=True)
+                except Exception:
+                    pass
 
-        if CHAT_URL_FILE.exists():
-            CHAT_URL_FILE.unlink()
+        url_file = self._slot_chat_url_file(slot)
+        if url_file.exists():
+            url_file.unlink()
 
         self._page.bring_to_front()
         self._goto_with_retry(DEEPSEEK_URL)
@@ -778,7 +969,8 @@ class DeepSeekClient:
             include_memory=False,
             include_hints=False,
         )
-        self._save_chat_url()
+        self._save_chat_url(slot)
+        self._rename_active_chat(f"Чат с {get_assistant_name()} {slot}")
         return emotion, reply
 
     def _disable_thinking_and_search(self, page=None) -> None:
@@ -1093,6 +1285,26 @@ class DeepSeekClient:
                 include_memory=False,
             )
 
+        # Полный анализ переписки Telegram (только текст, без медиа и файлов)
+        clean_text, tg_hist = extract_tg_history(clean_text)
+        if tg_hist and steps_left > 0:
+            chat_name, hist_limit, hist_task = tg_hist
+            if not (self.tg_enabled and is_module_enabled("telegram") and is_module_enabled("tg_full_history")):
+                return "shy", "Включи модули Telegram и «Анализ всей переписки Telegram» в настройках!"
+            if self._ensure_browser_for_tg() and not self._aborted and not self._cancel_current:
+                print(f"[Cmd] TG_HISTORY -> «{chat_name}» (лимит={hist_limit or 'все'})")
+                ok, err, lines = self._tg.read_full_chat_history(chat_name, limit=hist_limit)
+                if not ok:
+                    return "sad", err
+                followup = format_full_history_prompt(chat_name, lines, user_task=hist_task)
+                return self.send_message(
+                    followup,
+                    include_time=False,
+                    steps_left=steps_left - 1,
+                    include_memory=False,
+                    include_hints=False,
+                )
+
         # Чтение чатов Telegram
         clean_text, tg_read = extract_tg_read(clean_text)
 
@@ -1363,14 +1575,41 @@ class DeepSeekClient:
         if wants_note_list:
             step_notes.append(format_notes_block(only_active=False))
 
+        # Поддержка продления таймера режима общения прямо из чата ([TG_CHAT_START: чат | 10])
+        clean_reply, tg_chat_ext = extract_tg_chat_start(clean_reply)
+        if tg_chat_ext and allow_commands:
+            ext_chat, ext_min = tg_chat_ext
+            self.pending_chat_start = (ext_chat or chat_name, ext_min or 10)
+            step_notes.append(f"Таймер общения в «{ext_chat or chat_name}» установлен на {ext_min or 10} мин.")
+            print(f"[TG Chat] Продление режима общения -> «{ext_chat or chat_name}» на {ext_min or 10} мин")
+
+        clean_reply, tg_send = extract_tg_command(clean_reply)
         clean_reply, tg_says = extract_tg_say(clean_reply)
         clean_reply, tg_inlines = extract_tg_inline(clean_reply)
         clean_reply, tg_voice_says = extract_tg_voice_say(clean_reply)
 
         sent_summaries: list[str] = []
+
+        # 1. Сначала выполняем [TG_SEND] в другой чат и возвращаемся обратно в chat_name!
+        if tg_send and self._tg and not self._aborted and not self._cancel_current:
+            target_send, msg_text = tg_send
+            if target_send.lower() != chat_name.lower():
+                if from_owner:
+                    ok, status_msg = self._tg.send_message(
+                        target_send, self._format_tg_text(msg_text), return_to=chat_name
+                    )
+                    print(f"[Telegram] {status_msg}")
+                    step_notes.append(f"Отправка в «{target_send}»: {status_msg}")
+                    time.sleep(0.5)
+            else:
+                ok, _ = self._tg.send_to_current_chat(self._format_tg_text(msg_text))
+                if ok:
+                    sent_summaries.append(msg_text)
+
+        # 2. Затем отправляем [TG_SAY] строго в текущий чат chat_name
         if tg_says and self._tg and not self._aborted and not self._cancel_current:
             for say_text in tg_says:
-                time.sleep(random.uniform(1.0, 2.5))
+                time.sleep(random.uniform(0.8, 1.8))
                 ok, err = self._tg.send_to_current_chat(self._format_tg_text(say_text))
                 if ok:
                     sent_summaries.append(say_text)
@@ -1407,20 +1646,17 @@ class DeepSeekClient:
                 else:
                     step_notes.append(synth_msg)
 
-        clean_reply, tg_send = extract_tg_command(clean_reply)
-        if tg_send and self._tg:
-            target_send, msg_text = tg_send
-            if target_send.lower() != chat_name.lower():
-                if from_owner:
-                    ok, status_msg = self._tg.send_message(
-                        target_send, self._format_tg_text(msg_text), return_to=chat_name
-                    )
-                    print(f"[Telegram] {status_msg}")
-                    step_notes.append(f"Отправка в «{target_send}»: {status_msg}")
-            else:
-                ok, _ = self._tg.send_to_current_chat(self._format_tg_text(msg_text))
-                if ok:
-                    sent_summaries.append(msg_text)
+        # Авто-подстраховка: если пообещала «сейчас гляну/уточню/проверю», но забыла [SYS_CMD: next]
+        if (
+            next_hint is None
+            and not wants_screen
+            and not wants_grid
+            and steps_left > 0
+            and tg_says
+            and any(_RE_PROMISE_CHECK.search(s) for s in tg_says)
+        ):
+            next_hint = "Ты только что пообещала уточнить/проверить информацию — дай точный ответ в чат через [TG_SAY: ...]."
+            print("[TG Chat] Авто-next: обнаружено обещание уточнить информацию.")
 
         clean_reply, tg_read = extract_tg_read(clean_reply)
         if not tg_read:
@@ -1543,6 +1779,42 @@ class DeepSeekClient:
     ) -> tuple[str, str]:
         if not self._initialized:
             raise RuntimeError("DeepSeekClient не запущен")
+
+        if self._using_api_engine():
+            llm = self._ensure_api_llm()
+            prefix_parts: list[str] = []
+            if include_time:
+                self._msg_counter += 1
+                prefix_parts.append(get_time_context())
+            if include_memory and self.memory_enabled and not raw_mode and include_time:
+                mem_first = format_memory_first_context(text)
+                if mem_first:
+                    prefix_parts.append(mem_first)
+            if not raw_mode and include_time and include_hints:
+                hints_note = build_context_hints(
+                    text,
+                    include_full_card=self._should_remind_now(text),
+                    tg_enabled=self.tg_enabled,
+                    tg_auto=self.tg_auto,
+                    has_image=bool(image_path),
+                )
+                if hints_note:
+                    prefix_parts.append(hints_note)
+            payload = f"{' '.join(prefix_parts)}\n{text}" if prefix_parts else text
+            req_t0 = time.monotonic()
+            if include_time and not raw_mode:
+                print(f"[User/{llm.mode}] {' '.join(text.split())[:120]}")
+            raw_reply = llm.complete(payload, system_prompt=self._build_persona_prompt() if not llm._system_prompt else "", image_path=image_path)
+            if raw_mode:
+                return parse_emotion(raw_reply)
+            emo, final = self._handle_reply(raw_reply, steps_left=steps_left, allow_more_retry=allow_more_retry)
+            if include_time:
+                print(f"[Reply/{llm.mode}] [{emo.upper()}] ({time.monotonic() - req_t0:.1f}s) {' '.join((final or '').split())[:110]}")
+            return emo, final
+
+        if self._page is None:
+            self._launch_browser()
+            self._open_deepseek_page()
 
         self._page.bring_to_front()
         self.last_error_kind = None

@@ -1,9 +1,10 @@
-"""Кастомный пиксельный VN-чат (как в визуальной новелле) с плашкой имени и растягиванием мышкой."""
+"""Универсальное диалоговое окно ответа AURA 5.7 прямо под персонажем:
+пиксельные стили (Розовый VN, Неко, Монохром Терминал) + Стекло Сакуры и Классический macOS,
+с плавным появлением букв (typewriter)."""
 
-from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
-from PyQt6.QtGui import QColor, QFont, QPainter, QPolygonF
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt6.QtWidgets import (
-    QApplication,
     QFrame,
     QLabel,
     QScrollArea,
@@ -13,306 +14,392 @@ from PyQt6.QtWidgets import (
 )
 
 from core.module_manager import get_assistant_name
-from core.settings import load_settings, update_settings
 
-_FONT_STACK = "'JetBrains Mono', 'Cascadia Mono', 'Consolas', 'Segoe UI', 'Ubuntu', monospace"
-_MIN_W, _MAX_W = 340, 860
-_MIN_H, _MAX_H = 128, 420
-_EDGE_MARGIN = 10
+_SANS_FONT = "'Segoe UI', -apple-system, 'SF Pro Text', 'Inter', 'Ubuntu', sans-serif"
+_MONO_FONT = "'JetBrains Mono', 'Cascadia Mono', 'Consolas', 'DejaVu Sans Mono', monospace"
+
+PIXEL_STYLES = {"vn_pixel", "neko_pixel", "cyber_mono"}
+
+_THEME_PALETTES: dict[str, dict[str, str]] = {
+    "vn_pixel": {
+        "bg": "#221826",
+        "bg_alpha": "240",
+        "border": "#F9B5D0",
+        "border_inner": "#6E3B59",
+        "badge_bg": "#FF6FA8",
+        "badge_border": "#FFD8E8",
+        "badge_text": "#FFFFFF",
+        "text": "#FFF5FA",
+        "accent": "#F9B5D0",
+        "scroll_handle": "rgba(249, 181, 208, 130)",
+        "font": _MONO_FONT,
+        "badge_suffix": " ♡",
+        "cursor": " ▼",
+    },
+    "neko_pixel": {
+        "bg": "#281C22",
+        "bg_alpha": "242",
+        "border": "#FFB7C5",
+        "border_inner": "#FFD8A8",
+        "badge_bg": "#FF85A1",
+        "badge_border": "#FFE5B4",
+        "badge_text": "#FFFDF9",
+        "text": "#FFF6EE",
+        "accent": "#FFD8A8",
+        "scroll_handle": "rgba(255, 183, 197, 145)",
+        "font": _MONO_FONT,
+        "badge_suffix": " ฅ^•ﻌ•^ฅ",
+        "cursor": " ♡",
+    },
+    "cyber_mono": {
+        "bg": "#0D0D0F",
+        "bg_alpha": "246",
+        "border": "#F5F5F7",
+        "border_inner": "#52525A",
+        "badge_bg": "#F5F5F7",
+        "badge_border": "#FFFFFF",
+        "badge_text": "#0D0D0F",
+        "text": "#F5F5F7",
+        "accent": "#FFFFFF",
+        "scroll_handle": "rgba(245, 245, 247, 150)",
+        "font": _MONO_FONT,
+        "badge_prefix": "> ",
+        "badge_suffix": "_",
+        "cursor": " █",
+    },
+    "sakura_glass": {
+        "bg": "#301828",
+        "bg_alpha": "224",
+        "border": "#FFAAD4",
+        "border_inner": "#7A3B5E",
+        "badge_bg": "#FF6FA8",
+        "badge_border": "#FFD1E6",
+        "badge_text": "#FFFFFF",
+        "text": "#FFF0F7",
+        "accent": "#FFB8DA",
+        "scroll_handle": "rgba(255, 174, 212, 125)",
+        "font": _SANS_FONT,
+        "badge_suffix": " ✿",
+        "cursor": "",
+    },
+    "classic": {
+        "bg": "#1C1C1E",
+        "bg_alpha": "230",
+        "border": "#5A5A60",
+        "border_inner": "#3A3A3E",
+        "badge_bg": "#3A3A3E",
+        "badge_border": "#7A7A82",
+        "badge_text": "#F5F5F7",
+        "text": "#F5F5F7",
+        "accent": "#AEAEB2",
+        "scroll_handle": "rgba(255, 255, 255, 80)",
+        "font": _SANS_FONT,
+        "badge_suffix": "",
+        "cursor": "",
+    },
+}
 
 
 class PixelDialogueBox(QWidget):
-    """
-    Растягиваемое диалоговое окно в пиксельном аниме-стиле:
-    - тёмный полупрозрачный фон с розовой пиксельно-ступенчатой рамкой;
-    - розовая пиксельная плашка с именем «Аура ♡» сверху слева;
-    - прокручиваемый текст внутри + розовый треугольник ▼ справа внизу;
-    - растягивается за левый, правый, нижний края и нижние углы (размер сохраняется).
-    """
+    """Окно реплики помощницы (встраивается прямо под спрайтом) с плавным появлением букв."""
 
-    def __init__(self, parent=None):
+    typing_finished = pyqtSignal()
+
+    def __init__(self, parent=None, theme: str = "vn_pixel"):
         super().__init__(parent)
-        self._anchor: QWidget | None = None
-        self._resize_mode: str = ""
-        self._press_global: QPoint | None = None
-        self._press_geom: QRect | None = None
-        self._drag_offset: QPoint | None = None
+        self._theme = theme if theme in _THEME_PALETTES else "vn_pixel"
+        self._full_text = ""
+        self._shown_len = 0
+        self._blink_on = True
 
-        settings = load_settings()
-        w = max(_MIN_W, min(_MAX_W, int(settings.get("vn_chat_width", 520))))
-        h = max(_MIN_H, min(_MAX_H, int(settings.get("vn_chat_height", 156))))
-
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-        )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setMouseTracking(True)
-        self.setMinimumSize(_MIN_W, _MIN_H)
-        self.setMaximumSize(_MAX_W, _MAX_H)
-        self.resize(w, h)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumHeight(88)
+        self.setMaximumHeight(178)
 
-        self._name_text = f"{get_assistant_name()} ♡"
+        self._type_timer = QTimer(self)
+        self._type_timer.setInterval(38)
+        self._type_timer.timeout.connect(self._on_type_tick)
+
+        self._blink_timer = QTimer(self)
+        self._blink_timer.setInterval(520)
+        self._blink_timer.timeout.connect(self._on_blink_tick)
+        self._blink_timer.start()
+
         self._build_ui()
+        self.set_theme(self._theme)
 
     def _build_ui(self) -> None:
-        # Отступы оставляют место сверху под пиксельную плашку имени и по краям под рамку + ресайз
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 40, 26, 20)
-        lay.setSpacing(0)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 18, 10, 8)
+        root.setSpacing(0)
 
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.scroll.setStyleSheet(
-            """
-            QScrollArea {
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+        self._label = QLabel("")
+        self._label.setWordWrap(True)
+        self._label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self._label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._scroll.setWidget(self._label)
+        root.addWidget(self._scroll)
+
+    def _palette(self) -> dict[str, str]:
+        return _THEME_PALETTES.get(self._theme, _THEME_PALETTES["vn_pixel"])
+
+    def is_typing(self) -> bool:
+        return self._type_timer.isActive()
+
+    def set_theme(self, theme: str) -> None:
+        self._theme = theme if theme in _THEME_PALETTES else "vn_pixel"
+        pal = self._palette()
+        font_size = "12.5px" if self._theme in PIXEL_STYLES else "13px"
+        radius = "0px" if self._theme in PIXEL_STYLES else "3px"
+
+        self._scroll.setStyleSheet(
+            f"""
+            QScrollArea {{
                 background: transparent;
                 border: none;
-            }
-            QScrollArea > QWidget > QWidget {
+            }}
+            QScrollArea > QWidget > QWidget {{
                 background: transparent;
-            }
-            QScrollBar:vertical {
+            }}
+            QScrollBar:vertical {{
                 background: transparent;
                 width: 5px;
                 margin: 2px 0px;
-            }
-            QScrollBar::handle:vertical {
-                background: rgba(249, 181, 208, 130);
-                border-radius: 2px;
-                min-height: 20px;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+            }}
+            QScrollBar::handle:vertical {{
+                background: {pal["scroll_handle"]};
+                border-radius: {radius};
+                min-height: 18px;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
                 height: 0px;
-            }
-            """
-        )
-
-        self.text_label = QLabel("Эй, я Аура! ♡")
-        self.text_label.setWordWrap(True)
-        self.text_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self.text_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.text_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.text_label.setStyleSheet(
-            f"""
-            QLabel {{
+            }}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
                 background: transparent;
-                color: #FFF5FA;
-                font-size: 14px;
-                line-height: 1.38;
-                padding: 2px 4px;
-                font-family: {_FONT_STACK};
             }}
             """
         )
-        self.scroll.setWidget(self.text_label)
-        lay.addWidget(self.scroll)
+        self._label.setStyleSheet(
+            f"""
+            QLabel {{
+                background: transparent;
+                color: {pal["text"]};
+                padding: 4px 6px;
+                font-size: {font_size};
+                font-family: {pal["font"]};
+            }}
+            """
+        )
+        self._refresh_displayed_text()
+        self.update()
 
     def refresh_name(self) -> None:
-        self._name_text = f"{get_assistant_name()} ♡"
         self.update()
 
-    def set_text(self, text: str) -> None:
-        self.refresh_name()
-        self.text_label.setText(text)
-        self.scroll.verticalScrollBar().setValue(0)
+    def reposition(self, _anchor=None) -> None:
+        """Оставлено для совместимости: виджет встроен прямо в layout оверлея под спрайтом."""
         self.update()
 
-    def reposition(self, anchor: QWidget) -> None:
-        self._anchor = anchor
-        ag = anchor.frameGeometry()
-        screen = (
-            QApplication.screenAt(ag.center())
-            or anchor.screen()
-            or QApplication.primaryScreen()
-        )
-        avail = screen.availableGeometry() if screen else None
+    def set_text(self, text: str, animate: bool = True) -> None:
+        clean = (text or "").strip()
+        if clean == self._full_text and not self._type_timer.isActive():
+            self._adjust_box_height()
+            return
 
-        x = ag.center().x() - self.width() // 2
-        y = ag.bottom() - 4
-        if avail:
-            x = max(avail.left() + 6, min(avail.right() - self.width() - 6, x))
-            if y + self.height() > avail.bottom() - 6:
-                y = avail.bottom() - self.height() - 6
-            y = max(avail.top() + 6, y)
+        self._full_text = clean
+        self._type_timer.stop()
 
-        self.move(QPoint(int(x), int(y)))
+        if not clean:
+            self._shown_len = 0
+            self._label.setText("")
+            self._adjust_box_height()
+            return
 
-    # --- Отрисовка пиксельной рамки, плашки имени и треугольника ▼ ---
+        if not animate:
+            self._shown_len = len(clean)
+            self._refresh_displayed_text()
+            self._adjust_box_height()
+            return
 
-    def _draw_pixel_box(
-        self,
-        p: QPainter,
-        x: int,
-        y: int,
-        w: int,
-        h: int,
-        fill: QColor,
-        border: QColor,
-        step: int = 4,
-    ) -> None:
-        """Рисует прямоугольник со ступенчатыми пиксельными углами (2 ступеньки)."""
-        s = step
-        s2 = step * 2
+        self._shown_len = 0
+        self._label.setText("")
+        self._adjust_box_height()
+        self._type_timer.start()
 
-        # 1. Внутренняя заливка (вырезаем угловые пиксели)
+    def finish_typewriter(self) -> None:
+        if self._type_timer.isActive():
+            self._type_timer.stop()
+            self._shown_len = len(self._full_text)
+            self._refresh_displayed_text()
+            self._adjust_box_height()
+            self.typing_finished.emit()
+
+    def _on_type_tick(self) -> None:
+        total = len(self._full_text)
+        if self._shown_len >= total:
+            self._type_timer.stop()
+            self._refresh_displayed_text()
+            self.typing_finished.emit()
+            return
+
+        step = 1 if total <= 180 else (2 if total <= 340 else 3)
+        self._shown_len = min(total, self._shown_len + step)
+        self._refresh_displayed_text()
+        sb = self._scroll.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+        if self._shown_len >= total:
+            self._type_timer.stop()
+            self._refresh_displayed_text()
+            self.typing_finished.emit()
+
+    def _on_blink_tick(self) -> None:
+        if not self.isVisible() or not self._full_text:
+            return
+        self._blink_on = not self._blink_on
+        if not self._type_timer.isActive():
+            self._refresh_displayed_text()
+
+    def _refresh_displayed_text(self) -> None:
+        pal = self._palette()
+        part = self._full_text[: self._shown_len]
+        cursor = pal.get("cursor", "")
+        if cursor:
+            if self._type_timer.isActive():
+                suffix = " ▌" if self._theme == "cyber_mono" else ""
+            else:
+                suffix = cursor if self._blink_on else (" " * len(cursor))
+            self._label.setText(part + suffix)
+        else:
+            self._label.setText(part)
+
+    def _adjust_box_height(self) -> None:
+        inner_w = max(220, self.width() - 36)
+        probe = QLabel(self._full_text or " ")
+        probe.setWordWrap(True)
+        probe.setFont(self._label.font())
+        probe.setStyleSheet(self._label.styleSheet())
+        text_h = probe.heightForWidth(inner_w)
+        if text_h <= 0:
+            text_h = probe.sizeHint().height()
+        target_h = max(84, min(176, text_h + 44))
+        self.setFixedHeight(target_h)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._type_timer.isActive():
+            self.finish_typewriter()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def _draw_pixel_frame(self, p: QPainter, rect: QRectF, bg: QColor, border: QColor, inner: QColor) -> None:
+        """Рисует аккуратную ступенчатую пиксельную рамку (pixel-art stepped corners)."""
+        s = 4.0  # размер пиксельного шага
+        x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+
+        poly = QPolygonF([
+            QPointF(x + s, y),
+            QPointF(x + w - s, y),
+            QPointF(x + w - s, y + s),
+            QPointF(x + w, y + s),
+            QPointF(x + w, y + h - s),
+            QPointF(x + w - s, y + h - s),
+            QPointF(x + w - s, y + h),
+            QPointF(x + s, y + h),
+            QPointF(x + s, y + h - s),
+            QPointF(x, y + h - s),
+            QPointF(x, y + s),
+            QPointF(x + s, y + s),
+        ])
+
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(fill)
-        p.drawRect(x + s2, y + s, w - s2 * 2, h - s * 2)
-        p.drawRect(x + s, y + s2, w - s * 2, h - s2 * 2)
+        p.setBrush(bg)
+        p.drawPolygon(poly)
 
-        # 2. Ступенчатая пиксельная обводка
+        # Внутренняя пиксельная обводка
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(inner, 2.0))
+        p.drawRect(QRectF(x + s + 1.0, y + s + 1.0, w - 2.0 * s - 2.0, h - 2.0 * s - 2.0))
+
+        # Внешняя ступенчатая пиксельная рамка
+        p.setPen(QPen(border, 2.0))
+        p.drawPolygon(poly)
+
+        # Угловые пиксели для чёткого ретро-эффекта
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(border)
-        # Верхняя и нижняя линии
-        p.drawRect(x + s2, y, w - s2 * 2, s)
-        p.drawRect(x + s2, y + h - s, w - s2 * 2, s)
-        # Левая и правая линии
-        p.drawRect(x, y + s2, s, h - s2 * 2)
-        p.drawRect(x + w - s, y + s2, s, h - s2 * 2)
-        # 4 угловых пикселя-ступеньки
-        p.drawRect(x + s, y + s, s, s)
-        p.drawRect(x + w - s2, y + s, s, s)
-        p.drawRect(x + s, y + h - s2, s, s)
-        p.drawRect(x + w - s2, y + h - s2, s, s)
+        for px, py in (
+            (x + s, y + s),
+            (x + w - 2.0 * s, y + s),
+            (x + s, y + h - 2.0 * s),
+            (x + w - 2.0 * s, y + h - 2.0 * s),
+        ):
+            p.drawRect(QRectF(px, py, s * 0.75, s * 0.75))
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        is_pixel = self._theme in PIXEL_STYLES
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, not is_pixel)
 
-        w, h = self.width(), self.height()
-        step = 4
-        box_top = 22
-        box_h = max(60, h - box_top - 4)
+        pal = self._palette()
+        bg = QColor(pal["bg"])
+        bg.setAlpha(int(pal["bg_alpha"]))
+        border = QColor(pal["border"])
+        inner = QColor(pal["border_inner"])
 
-        fill_color = QColor(30, 22, 34, 232)
-        pink_border = QColor("#F9B5D0")
-        pink_inner = QColor(249, 181, 208, 65)
-        tab_fill = QColor("#F9B5D0")
-        tab_edge = QColor("#FFD8E8")
-        tab_text = QColor("#2B1826")
+        top_offset = 8.0
+        box_rect = QRectF(2.0, top_offset, self.width() - 4.0, self.height() - top_offset - 2.0)
 
-        # 1. Основное пиксельное окно диалога
-        self._draw_pixel_box(p, 4, box_top, w - 8, box_h, fill_color, pink_border, step=step)
-
-        # Тонкая внутренняя кайма для глубины
-        p.setPen(pink_inner)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRect(10, box_top + 6, w - 21, box_h - 13)
-
-        # 2. Розовая пиксельная плашка имени сверху слева («Аура ♡»)
-        name_font = QFont("Sans Serif", 11, QFont.Weight.Bold)
-        p.setFont(name_font)
-        fm = p.fontMetrics()
-        tw = fm.horizontalAdvance(self._name_text)
-        tab_w = max(92, tw + 28)
-        tab_h = 30
-        tab_x = 24
-        tab_y = 6
-
-        self._draw_pixel_box(p, tab_x, tab_y, tab_w, tab_h, tab_fill, tab_edge, step=3)
-        p.setPen(tab_text)
-        p.drawText(QRectF(tab_x, tab_y, tab_w, tab_h), Qt.AlignmentFlag.AlignCenter, self._name_text)
-
-        # 3. Пиксельный треугольник ▼ справа внизу (и одновременно визуальный уголок растягивания)
-        tri_x = w - 28
-        tri_y = box_top + box_h - 20
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(pink_border)
-        poly = QPolygonF(
-            [
-                QPointF(tri_x, tri_y),
-                QPointF(tri_x + 12, tri_y),
-                QPointF(tri_x + 6, tri_y + 8),
-            ]
-        )
-        p.drawPolygon(poly)
-        p.end()
-
-    # --- Растягивание за края/углы и перетаскивание ---
-
-    def _hit_resize_edge(self, pos: QPoint) -> str:
-        x, y = pos.x(), pos.y()
-        w, h = self.width(), self.height()
-        left = x <= _EDGE_MARGIN
-        right = x >= w - _EDGE_MARGIN
-        bottom = y >= h - _EDGE_MARGIN
-
-        if bottom and right:
-            return "br"
-        if bottom and left:
-            return "bl"
-        if right:
-            return "r"
-        if left:
-            return "l"
-        if bottom:
-            return "b"
-        return ""
-
-    def _update_cursor(self, mode: str) -> None:
-        if mode in ("r", "l"):
-            self.setCursor(Qt.CursorShape.SizeHorCursor)
-        elif mode == "b":
-            self.setCursor(Qt.CursorShape.SizeVerCursor)
-        elif mode == "br":
-            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
-        elif mode == "bl":
-            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
+        if is_pixel:
+            self._draw_pixel_frame(p, box_rect, bg, border, inner)
         else:
-            self.setCursor(Qt.CursorShape.ArrowCursor)
+            radius = 16.0 if self._theme == "sakura_glass" else 14.0
+            path = QPainterPath()
+            path.addRoundedRect(box_rect, radius, radius)
+            p.setPen(QPen(border, 1.5))
+            p.setBrush(bg)
+            p.drawPath(path)
 
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            pos = event.position().toPoint()
-            mode = self._hit_resize_edge(pos)
-            if mode:
-                self._resize_mode = mode
-                self._press_global = event.globalPosition().toPoint()
-                self._press_geom = self.geometry()
-                event.accept()
-                return
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            event.accept()
+        # Плашка имени сверху слева
+        name = get_assistant_name()
+        badge_text = f"{pal.get('badge_prefix', '')}{name}{pal.get('badge_suffix', '')}"
+        fm = self.fontMetrics()
+        badge_w = max(76.0, float(fm.horizontalAdvance(badge_text)) + 26.0)
+        badge_h = 22.0
+        badge_rect = QRectF(14.0, 0.0, badge_w, badge_h)
 
-    def mouseMoveEvent(self, event) -> None:
-        if self._resize_mode and self._press_global and self._press_geom:
-            delta = event.globalPosition().toPoint() - self._press_global
-            g = QRect(self._press_geom)
+        # Для стиля neko_pixel рисуем маленькие пиксельные кошачьи ушки над плашкой имени!
+        if self._theme == "neko_pixel":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(pal["badge_bg"]))
+            for ear_x in (badge_rect.left() + 6.0, badge_rect.right() - 16.0):
+                p.drawRect(QRectF(ear_x, 0.0, 10.0, 4.0))
+                p.drawRect(QRectF(ear_x + 2.0, -2.0, 6.0, 3.0))
 
-            if "r" in self._resize_mode:
-                new_w = max(_MIN_W, min(_MAX_W, g.width() + delta.x()))
-                g.setWidth(new_w)
-            if "l" in self._resize_mode:
-                new_w = max(_MIN_W, min(_MAX_W, g.width() - delta.x()))
-                g.setLeft(g.right() - new_w + 1)
-            if "b" in self._resize_mode:
-                new_h = max(_MIN_H, min(_MAX_H, g.height() + delta.y()))
-                g.setHeight(new_h)
+        badge_bg = QColor(pal["badge_bg"])
+        badge_border = QColor(pal["badge_border"])
+        if is_pixel:
+            p.setPen(QPen(badge_border, 2.0))
+            p.setBrush(badge_bg)
+            p.drawRect(badge_rect)
+        else:
+            bpath = QPainterPath()
+            bpath.addRoundedRect(badge_rect, 9.0, 9.0)
+            p.setPen(QPen(badge_border, 1.2))
+            p.setBrush(badge_bg)
+            p.drawPath(bpath)
 
-            self.setGeometry(g)
-            event.accept()
-            return
-
-        if self._drag_offset and event.buttons() == Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
-            event.accept()
-            return
-
-        self._update_cursor(self._hit_resize_edge(event.position().toPoint()))
-
-    def mouseReleaseEvent(self, event) -> None:
-        if self._resize_mode:
-            self._resize_mode = ""
-            self._press_global = None
-            self._press_geom = None
-            update_settings(vn_chat_width=int(self.width()), vn_chat_height=int(self.height()))
-            event.accept()
-            return
-        if self._drag_offset is not None:
-            self._drag_offset = None
-            event.accept()
+        p.setPen(QColor(pal["badge_text"]))
+        f = p.font()
+        f.setBold(True)
+        f.setPointSize(9)
+        p.setFont(f)
+        p.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
+        p.end()

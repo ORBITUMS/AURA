@@ -1,4 +1,4 @@
-"""[Модуль] Таймеры/напоминалки без DeepSeek и менеджер заметок/дел."""
+"""[Модуль] Таймеры/напоминалки автономно и менеджер заметок/дел."""
 
 from datetime import datetime
 import json
@@ -8,30 +8,8 @@ import threading
 import time
 from typing import Any
 
-from config import NOTES_FILE, TIMERS_FILE
+from config import get_slot_file
 from core.prompts import get_timer_done_phrase
-
-MODULE_META = {
-    "id": "timers_notes",
-    "title": "Таймеры, напоминалки и заметки",
-    "description": "Локальные таймеры без DeepSeek, список дел на день и напоминания раз в час.",
-    "category": "extra",
-    "default_enabled": True,
-    "guide_title": "Таймеры и заметки",
-    "guide_body": (
-        "Примеры: «поставь таймер на 5 минут пельмени», «запиши дело сдать лабу», «покажи мои дела». "
-        "Таймеры тикают локально без запросов к DeepSeek, а о невыполненных делах она мягко напомнит раз в час."
-    ),
-    "settings": [
-        {
-            "key": "notes_ping_minutes",
-            "label": "Напоминать о делах каждые",
-            "type": "choice",
-            "default": 60,
-            "options": [(15, "15 минут"), (30, "30 минут"), (60, "60 минут"), (120, "120 минут")],
-        }
-    ],
-}
 
 _lock = threading.Lock()
 _RE_PART = re.compile(
@@ -80,6 +58,7 @@ def parse_duration_seconds(raw: str) -> tuple[int, str]:
         elif unit.startswith(("s", "с")):
             total_sec += val
         else:
+            # Без единицы измерения по умолчанию считаем минуты
             total_sec += val * 60
 
     if not matched_any:
@@ -103,6 +82,8 @@ def format_duration(seconds: int) -> str:
     return " ".join(parts) or "0 сек"
 
 
+# --- Таймеры ---
+
 def add_timer(duration_raw: str, label: str = "") -> tuple[bool, str]:
     seconds, readable = parse_duration_seconds(duration_raw)
     if seconds <= 0:
@@ -119,9 +100,9 @@ def add_timer(duration_raw: str, label: str = "") -> tuple[bool, str]:
     }
 
     with _lock:
-        timers = _read_json(TIMERS_FILE)
+        timers = _read_json(get_slot_file("timers.json"))
         timers.append(entry)
-        _write_json_atomic(TIMERS_FILE, timers)
+        _write_json_atomic(get_slot_file("timers.json"), timers)
 
     print(f"[Timer] Поставлен таймер «{clean_label}» на {readable}")
     return True, f"Поставила таймер «{clean_label}» на {readable}."
@@ -130,7 +111,7 @@ def add_timer(duration_raw: str, label: str = "") -> tuple[bool, str]:
 def list_active_timers() -> list[dict[str, Any]]:
     now = time.time()
     with _lock:
-        return [t for t in _read_json(TIMERS_FILE) if float(t.get("end_ts", 0)) > now]
+        return [t for t in _read_json(get_slot_file("timers.json")) if float(t.get("end_ts", 0)) > now]
 
 
 def poll_due_timers() -> list[tuple[str, str]]:
@@ -138,7 +119,7 @@ def poll_due_timers() -> list[tuple[str, str]]:
     now = time.time()
     due: list[dict[str, Any]] = []
     with _lock:
-        timers = _read_json(TIMERS_FILE)
+        timers = _read_json(get_slot_file("timers.json"))
         if not timers:
             return []
         remaining: list[dict[str, Any]] = []
@@ -148,7 +129,7 @@ def poll_due_timers() -> list[tuple[str, str]]:
             else:
                 remaining.append(t)
         if due:
-            _write_json_atomic(TIMERS_FILE, remaining)
+            _write_json_atomic(get_slot_file("timers.json"), remaining)
 
     messages: list[tuple[str, str]] = []
     for t in due:
@@ -160,9 +141,11 @@ def poll_due_timers() -> list[tuple[str, str]]:
     return messages
 
 
+# --- Заметки / список дел ---
+
 def load_notes() -> list[dict[str, Any]]:
     with _lock:
-        return _read_json(NOTES_FILE)
+        return _read_json(get_slot_file("notes.json"))
 
 
 def add_note(text: str) -> tuple[bool, str]:
@@ -170,7 +153,7 @@ def add_note(text: str) -> tuple[bool, str]:
     if not clean:
         return False, "Пустая заметка не добавлена."
     with _lock:
-        notes = _read_json(NOTES_FILE)
+        notes = _read_json(get_slot_file("notes.json"))
         if any(not n.get("done") and str(n.get("text", "")).lower() == clean.lower() for n in notes):
             return False, f"Заметка «{clean}» уже есть в списке."
         notes.append(
@@ -180,7 +163,7 @@ def add_note(text: str) -> tuple[bool, str]:
                 "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
             }
         )
-        _write_json_atomic(NOTES_FILE, notes)
+        _write_json_atomic(get_slot_file("notes.json"), notes)
         num = len(notes)
     print(f"[Notes] + #{num}: {clean}")
     return True, f"Записала дело #{num}: {clean}"
@@ -188,37 +171,37 @@ def add_note(text: str) -> tuple[bool, str]:
 
 def complete_note(index: int) -> tuple[bool, str]:
     with _lock:
-        notes = _read_json(NOTES_FILE)
+        notes = _read_json(get_slot_file("notes.json"))
         idx = index - 1
         if not (0 <= idx < len(notes)):
             return False, f"Нет заметки с номером #{index}."
         notes[idx]["done"] = True
         title = str(notes[idx].get("text", ""))
-        _write_json_atomic(NOTES_FILE, notes)
+        _write_json_atomic(get_slot_file("notes.json"), notes)
     print(f"[Notes] ✓ #{index}: {title}")
     return True, f"Отметила выполненным #{index}: {title}"
 
 
 def delete_note(index: int) -> tuple[bool, str]:
     with _lock:
-        notes = _read_json(NOTES_FILE)
+        notes = _read_json(get_slot_file("notes.json"))
         idx = index - 1
         if not (0 <= idx < len(notes)):
             return False, f"Нет заметки с номером #{index}."
         removed = notes.pop(idx)
         title = str(removed.get("text", ""))
-        _write_json_atomic(NOTES_FILE, notes)
+        _write_json_atomic(get_slot_file("notes.json"), notes)
     print(f"[Notes] - #{index}: {title}")
     return True, f"Удалила заметку #{index}: {title}"
 
 
 def clear_done_notes() -> int:
     with _lock:
-        notes = _read_json(NOTES_FILE)
+        notes = _read_json(get_slot_file("notes.json"))
         active = [n for n in notes if not n.get("done")]
         removed = len(notes) - len(active)
         if removed:
-            _write_json_atomic(NOTES_FILE, active)
+            _write_json_atomic(active)
         return removed
 
 

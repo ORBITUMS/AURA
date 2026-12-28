@@ -116,6 +116,19 @@ def _parse_prefix_text(raw: str) -> str:
     return clean
 
 
+def _parse_sc_player(raw: str) -> str:
+    low = raw.strip().lower()
+    if low in ("auto", "авто"):
+        return "auto"
+    if low in ("browser", "браузер"):
+        return "browser"
+    if low in ("mpv", "мпв"):
+        return "mpv"
+    if low in ("ffplay", "ffmpeg"):
+        return "ffplay"
+    raise ValueError("auto / mpv / ffplay / browser")
+
+
 def _parse_yt_player(raw: str) -> str:
     low = raw.strip().lower()
     if low in ("browser", "браузер"):
@@ -171,6 +184,8 @@ AGENT_SETTING_SPECS: dict[str, dict[str, Any]] = {
     "wake_word_enabled": {"label": "Отклик по имени", "parser": _parse_bool, "hint": "вкл/выкл"},
     "music_volume": {"label": "Громкость музыки", "parser": _make_int_range(0, 100), "hint": "0..100"},
     "yt_player": {"label": "Плеер YouTube", "parser": _parse_yt_player, "hint": "browser/ffplay/mpv"},
+    "sc_player": {"label": "Плеер SoundCloud", "parser": _parse_sc_player, "hint": "auto/mpv/ffplay/browser"},
+    "memory_slot": {"label": "Ячейка памяти", "parser": _make_int_range(1, 3), "hint": "1..3"},
     "yt_audio_only": {"label": "YouTube только звук", "parser": _parse_bool, "hint": "вкл/выкл"},
     "yt_window_size": {"label": "Размер окна YouTube", "parser": _parse_win_size, "hint": "640x360"},
     "yt_cookies_browser": {"label": "Куки yt-dlp", "parser": _parse_cookies_browser, "hint": "firefox/chrome/выкл"},

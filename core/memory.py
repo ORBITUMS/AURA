@@ -5,7 +5,7 @@ import re
 import threading
 from typing import Any
 
-from config import MEMORY_FILE, MEMORY_OLD_FILE
+from config import MEMORY_OLD_FILE, get_active_memory_slot, get_slot_file
 
 _lock = threading.Lock()
 _last_synced_mtime: float = -1.0
@@ -55,8 +55,13 @@ _FILE_QUERY_MARKERS = (
 )
 
 
+def get_current_memory_file(slot: int | None = None) -> Path:
+    return get_slot_file("memory.json", slot=slot)
+
+
 def _get_mtime() -> float:
-    return MEMORY_FILE.stat().st_mtime if MEMORY_FILE.exists() else 0.0
+    mf = get_current_memory_file()
+    return mf.stat().st_mtime if mf.exists() else 0.0
 
 
 def _write_json_atomic(path: Path, data: Any) -> None:
@@ -68,15 +73,16 @@ def _write_json_atomic(path: Path, data: Any) -> None:
 
 def _write_atomic(data: list[str]) -> None:
     global _last_synced_mtime
-    _write_json_atomic(MEMORY_FILE, data)
+    _write_json_atomic(get_current_memory_file(), data)
     _last_synced_mtime = _get_mtime()
 
 
 def _read_list_unlocked() -> list[str]:
-    if not MEMORY_FILE.exists():
+    mf = get_current_memory_file()
+    if not mf.exists():
         return []
     try:
-        data = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+        data = json.loads(mf.read_text(encoding="utf-8"))
         if isinstance(data, list):
             return [str(x).strip() for x in data if str(x).strip()]
     except Exception as e:
@@ -227,30 +233,21 @@ def delete_facts(indices: list[int]) -> int:
         return removed
 
 
-def archive_and_reset_memory() -> tuple[int, int]:
-    """Сохраняет текущий memory.json в memory_old.json и создаёт новый memory.json из шаблона."""
+def clear_current_slot_memory() -> tuple[int, int]:
+    """Очищает текущую ячейку памяти до базового шаблона (без memory_old.json)."""
     with _lock:
+        slot = get_active_memory_slot()
         current = _read_list_unlocked()
-        archived_count = 0
-
-        if current and current != DEFAULT_TEMPLATE:
-            archives = _read_archives_unlocked()
-            if not archives or archives[-1]["facts"] != current:
-                snapshot = {
-                    "archived_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "facts": list(current),
-                }
-                archives.append(snapshot)
-                _write_json_atomic(MEMORY_OLD_FILE, archives)
-                archived_count = len(current)
-                print(f"[Memory] Архив обновлён: сохранено {archived_count} записей в {MEMORY_OLD_FILE.name}")
-            else:
-                print(f"[Memory] Такой снимок уже есть в {MEMORY_OLD_FILE.name} — пропуск дубля.")
-
+        old_count = len(current)
         fresh = list(DEFAULT_TEMPLATE)
         _write_atomic(fresh)
-        print(f"[Memory] Создан новый memory.json ({len(fresh)} базовых записей).")
-        return archived_count, len(fresh)
+        print(f"[Memory] Ячейка #{slot} очищена ({old_count} -> {len(fresh)} базовых записей).")
+        return old_count, len(fresh)
+
+
+def archive_and_reset_memory() -> tuple[int, int]:
+    """Совместимость: очищает текущую ячейку памяти (в 5.7 используются слоты 1–3)."""
+    return clear_current_slot_memory()
 
 
 def restore_last_archive() -> int:

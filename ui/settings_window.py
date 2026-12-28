@@ -1,9 +1,10 @@
-"""Отдельное окно настроек AURA 5.6 в стиле macOS: динамические темы, кнопка + для своих модулей и права доступа."""
+"""Отдельное окно настроек AURA 5.7 в стиле macOS: динамические темы, кнопка + для своих модулей и права доступа."""
 
 import threading
 
 from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QComboBox,
     QDialog,
@@ -22,7 +23,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from config import APP_VERSION, CREDITS_COMPANIES, IDLE_TIMEOUT_MIN, TG_PREFIX_STYLES, USER_MODULES_DIR
+from config import APP_VERSION, CREDITS_COMPANIES, IDLE_TIMEOUT_MIN, MEMORY_SLOTS_COUNT, TG_PREFIX_STYLES, USER_MODULES_DIR, get_active_memory_slot
+from core.event_bus import event_bus
+from core.logger import get_recent_logs
 from core.module_manager import (
     ModuleSpec,
     TELEGRAM_MODULE_IDS,
@@ -38,19 +41,21 @@ from core.settings import get_access_mode, load_settings, update_settings
 from modules.wedding import get_wedding_pet_name, is_married, reset_marriage, set_wedding_pet_name
 from modules.auto_updater import check_for_updates, download_and_apply_zip_update, get_installed_commit
 from modules.eye_care import EyeCareTracker
-from modules.global_hotkey import get_hotkey_combo, set_hotkey_combo
+from modules.api_llm import load_custom_api_config, save_custom_api_config
+from modules.global_hotkey import HOTKEY_LABELS, get_all_hotkeys, get_hotkey_combo, set_hotkey_combo
+from modules.scenarios import add_scenario, delete_scenario, load_scenarios
 from ui.setup_wizard import MacToggleSwitch
 
 _FONT_STACK = "'SF Pro Text', 'Segoe UI', -apple-system, 'Inter', 'Ubuntu', sans-serif"
 
 _SETTINGS_STYLE = f"""
 QWidget#SettingsRoot, QDialog#AddModDialog {{
-    background-color: #1C1C1E;
+    background-color: #1A181E;
     color: #F5F5F7;
     font-family: {_FONT_STACK};
 }}
 QFrame#Sidebar {{
-    background-color: #242426;
+    background-color: #221D26;
     border-right: 1px solid rgba(255, 255, 255, 18);
 }}
 QLabel {{
@@ -85,21 +90,21 @@ QLabel#Hint {{
     color: #8E8E93;
 }}
 QLabel#ResBadge {{
-    background-color: rgba(10, 132, 255, 26);
-    border: 1px solid rgba(10, 132, 255, 80);
+    background-color: rgba(255, 111, 168, 34);
+    border: 1px solid rgba(255, 142, 192, 115);
     border-radius: 10px;
     padding: 8px 12px;
     font-size: 12px;
     font-weight: 600;
-    color: #D8ECFF;
+    color: #FFE4F0;
 }}
 QLabel#Credits {{
     font-size: 10.5px;
     color: #636366;
 }}
 QFrame#Card {{
-    background-color: #2C2C2E;
-    border: 1px solid rgba(255, 255, 255, 20);
+    background-color: #2B2430;
+    border: 1px solid rgba(255, 174, 212, 42);
     border-radius: 14px;
 }}
 QFrame#Divider {{
@@ -118,16 +123,16 @@ QPushButton.NavBtn {{
     font-weight: 500;
 }}
 QPushButton.NavBtn:hover {{
-    background-color: rgba(255, 255, 255, 16);
+    background-color: rgba(255, 111, 168, 36);
     color: #FFFFFF;
 }}
 QPushButton.NavBtn:checked {{
-    background-color: #0A84FF;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #FF5C9E, stop:1 #FF85B6);
     color: #FFFFFF;
     font-weight: 600;
 }}
 QPushButton#MacPrimary {{
-    background-color: #0A84FF;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #FF5C9E, stop:1 #FF85B6);
     color: #FFFFFF;
     border: none;
     border-radius: 9px;
@@ -136,7 +141,7 @@ QPushButton#MacPrimary {{
     font-weight: 600;
 }}
 QPushButton#MacPrimary:hover {{
-    background-color: #2894FF;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #FF6FA8, stop:1 #FF99C2);
 }}
 QPushButton#PlusBtn {{
     background-color: #FF6FA8;
@@ -153,7 +158,7 @@ QPushButton#PlusBtn:hover {{
 QPushButton#MacSecondary {{
     background-color: #3A3A3C;
     color: #F5F5F7;
-    border: 1px solid rgba(255, 255, 255, 20);
+    border: 1px solid rgba(255, 174, 212, 42);
     border-radius: 9px;
     padding: 8px 14px;
     font-size: 12.5px;
@@ -188,7 +193,7 @@ QPushButton#MiniDel:hover {{
     color: #FFFFFF;
 }}
 QLineEdit, QPlainTextEdit {{
-    background-color: #1C1C1E;
+    background-color: #1A181E;
     color: #FFFFFF;
     border: 1px solid rgba(255, 255, 255, 30);
     border-radius: 9px;
@@ -196,7 +201,7 @@ QLineEdit, QPlainTextEdit {{
     font-size: 12.5px;
 }}
 QLineEdit:focus, QPlainTextEdit:focus {{
-    border: 1.5px solid #0A84FF;
+    border: 1.5px solid #FF8EC0;
 }}
 QComboBox {{
     background-color: #3A3A3C;
@@ -212,16 +217,27 @@ QComboBox::drop-down {{
     width: 22px;
 }}
 QComboBox QAbstractItemView {{
-    background-color: #2C2C2E;
+    background-color: #2B2430;
     color: #FFFFFF;
     border: 1px solid rgba(255, 255, 255, 30);
-    selection-background-color: #0A84FF;
+    selection-background-color: #FF6FA8;
     outline: 0;
 }}
 QRadioButton {{
     color: #F5F5F7;
     font-size: 12.5px;
-    spacing: 8px;
+    spacing: 10px;
+}}
+QRadioButton::indicator {{
+    width: 16px;
+    height: 16px;
+    border-radius: 8px;
+    border: 2px solid #FF8EC0;
+    background-color: rgba(34, 24, 34, 220);
+}}
+QRadioButton::indicator:checked {{
+    border: 2px solid #FFB3D4;
+    background-color: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5, stop:0.0 #FFFFFF, stop:0.38 #FFE4F0, stop:0.46 #FF6FA8, stop:1.0 #FF5C9E);
 }}
 QScrollArea {{
     background: transparent;
@@ -352,7 +368,7 @@ def _wrap_page(title: str, widgets: list[QWidget], header_extra: QWidget | None 
 
 
 class SettingsWindow(QWidget):
-    """Окно настроек AURA 5.6: базовые разделы + плавно появляющиеся темы для включённых модулей."""
+    """Окно настроек AURA 5.7: базовые разделы + плавно появляющиеся темы для включённых модулей."""
     _upd_check_sig = pyqtSignal(bool, dict)
     _upd_apply_sig = pyqtSignal(bool, str, int)
 
@@ -454,6 +470,7 @@ class SettingsWindow(QWidget):
             ("telegram", "Telegram", self._build_telegram_page()),
             ("tg_voice", "Голосовые в ТГ", self._build_tg_voice_page()),
             ("tg_files", "Файлы в ТГ", self._build_tg_files_page()),
+            ("tg_full_history", "Анализ чата ТГ", self._build_tg_full_history_page()),
             ("second_brain", "Второй мозг", self._build_second_brain_page()),
             ("voice_mic", "Микрофон и Отклик", self._build_mic_page()),
             ("timers_notes", "Таймеры и Заметки", self._build_timers_notes_page()),
@@ -462,6 +479,8 @@ class SettingsWindow(QWidget):
             ("global_hotkey", "Глобальный хоткей", self._build_hotkey_page()),
             ("eye_care", "Забота о глазах", self._build_eye_care_page()),
             ("auto_updater", "Автообновление", self._build_updater_page()),
+            ("scenarios", "Сценарии", self._build_scenarios_page()),
+            ("window_control", "Закрытие окон", self._build_window_control_page()),
         ]
         for tab_key, label, widget in dynamic_defs:
             btn, page_idx = self._add_nav_item(nav_lay, label, widget, checked=False)
@@ -618,6 +637,7 @@ class SettingsWindow(QWidget):
 
     def _on_module_toggled(self, mod_id: str, checked: bool) -> None:
         self._ov._toggle_extra_module(mod_id, checked)
+        event_bus.on_module_toggled.emit(mod_id, bool(checked))
         self._sync_dynamic_tabs(animated=True)
         self._update_resources_label()
 
@@ -654,6 +674,15 @@ class SettingsWindow(QWidget):
         ph_row.addWidget(self._ph_edit, stretch=1)
         ph_row.addWidget(save_ph_btn)
         n_lay.addLayout(ph_row)
+
+        _add_divider(n_lay)
+        _add_combo_row(
+            n_lay,
+            "Размер персонажа на экране",
+            [(0.75, "75% (компактный)"), (0.85, "85%"), (1.0, "100% (стандарт)"), (1.15, "115%"), (1.3, "130%"), (1.5, "150% (крупный)")],
+            self._ov._sprite_scale,
+            self._ov._select_sprite_scale,
+        )
 
         # Права управления (кто может отдавать команды)
         sec_card, sec_lay = _make_card("Кто может управлять помощницей")
@@ -714,9 +743,32 @@ class SettingsWindow(QWidget):
         factory_btn.setObjectName("MacDanger")
         factory_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         factory_btn.clicked.connect(self._on_factory_reset_clicked)
+        log_row = QHBoxLayout()
+        log_row.setSpacing(8)
+        open_log_btn = QPushButton("Открыть лог (aura.log)")
+        open_log_btn.setObjectName("MacSecondary")
+        open_log_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_log_btn.clicked.connect(self._ov._open_log_file)
+        log_row.addWidget(open_log_btn, stretch=1)
+
+        copy_log_btn = QPushButton("Скопировать последние логи")
+        copy_log_btn.setObjectName("MacSecondary")
+        copy_log_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        copy_log_btn.clicked.connect(self._on_copy_logs_clicked)
+        log_row.addWidget(copy_log_btn, stretch=1)
+        d_lay.addLayout(log_row)
+
+        _add_divider(d_lay)
         d_lay.addWidget(factory_btn)
 
         return _wrap_page("Общие", [name_card, sec_card, res_card, pc_card, debug_card])
+
+    def _on_copy_logs_clicked(self) -> None:
+        text = get_recent_logs(max_lines=140)
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+        self._ov._set_bot_text("Скопировала последние логи в буфер обмена!")
 
     def _on_factory_reset_clicked(self) -> None:
         res = QMessageBox.question(
@@ -762,6 +814,47 @@ class SettingsWindow(QWidget):
             desc.setObjectName("Hint")
             desc.setWordWrap(True)
             b_lay.addWidget(desc)
+
+        _add_divider(b_lay)
+        cfg = load_custom_api_config()
+        loc_lbl = QLabel("Настройки Локальной LLM (Ollama / LM Studio)")
+        loc_lbl.setObjectName("Hint")
+        b_lay.addWidget(loc_lbl)
+        loc_row = QHBoxLayout()
+        loc_row.setSpacing(6)
+        self._local_url_edit = QLineEdit(cfg.local_llm_url)
+        self._local_url_edit.setPlaceholderText("http://localhost:11434/v1")
+        self._local_model_edit = QLineEdit(cfg.local_llm_model)
+        self._local_model_edit.setPlaceholderText("Модель (например llama3.2 / qwen2.5)")
+        loc_row.addWidget(self._local_url_edit, stretch=2)
+        loc_row.addWidget(self._local_model_edit, stretch=1)
+        b_lay.addLayout(loc_row)
+
+        api_lbl = QLabel("Настройки LLM по API (OpenAI-совместимый)")
+        api_lbl.setObjectName("Hint")
+        b_lay.addWidget(api_lbl)
+        api_row = QHBoxLayout()
+        api_row.setSpacing(6)
+        self._api_url_edit = QLineEdit(cfg.llm_url)
+        self._api_url_edit.setPlaceholderText("https://api.openai.com/v1")
+        self._api_model_edit = QLineEdit(cfg.llm_model)
+        self._api_model_edit.setPlaceholderText("Модель (например gpt-4o-mini)")
+        api_row.addWidget(self._api_url_edit, stretch=2)
+        api_row.addWidget(self._api_model_edit, stretch=1)
+        b_lay.addLayout(api_row)
+
+        key_row = QHBoxLayout()
+        key_row.setSpacing(6)
+        self._api_key_edit = QLineEdit(cfg.llm_api_key)
+        self._api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._api_key_edit.setPlaceholderText("API-ключ (sk-...)")
+        save_llm_btn = QPushButton("Сохранить настройки ядра")
+        save_llm_btn.setObjectName("MacPrimary")
+        save_llm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_llm_btn.clicked.connect(self._save_llm_api_settings)
+        key_row.addWidget(self._api_key_edit, stretch=1)
+        key_row.addWidget(save_llm_btn)
+        b_lay.addLayout(key_row)
 
         all_extras = get_modules_by_category("extra")
         tg_specs = [m for m in all_extras if m.id in TELEGRAM_MODULE_IDS]
@@ -883,6 +976,17 @@ class SettingsWindow(QWidget):
         else:
             QMessageBox.warning(self, "Ошибка подключения", msg)
 
+
+    def _save_llm_api_settings(self) -> None:
+        cfg = load_custom_api_config()
+        cfg.local_llm_url = self._local_url_edit.text().strip()
+        cfg.local_llm_model = self._local_model_edit.text().strip()
+        cfg.llm_url = self._api_url_edit.text().strip()
+        cfg.llm_model = self._api_model_edit.text().strip()
+        cfg.llm_api_key = self._api_key_edit.text().strip()
+        save_custom_api_config(cfg)
+        self._ov._set_bot_text("Настройки ядра ИИ сохранены!")
+
     def _delete_custom_module(self, mod_id: str) -> None:
         ok, _msg = remove_custom_module(mod_id)
         if ok:
@@ -892,7 +996,19 @@ class SettingsWindow(QWidget):
     # --- 3. Голос (TTS / RVC) ---
 
     def _build_voice_page(self) -> QWidget:
-        tts_card, t_lay = _make_card("Синтез речи (TTS / RVC)")
+        cfg_v = load_custom_api_config()
+        tts_card, t_lay = _make_card("Синтез речи и выбор способа озвучки")
+        _add_combo_row(
+            t_lay,
+            "Способ озвучки",
+            [
+                ("local", "Локальный синтез (Silero TTS / RVC v2)"),
+                ("api", "Голос по API (OpenAI-совместимый TTS)"),
+            ],
+            cfg_v.voice_mode if cfg_v.voice_mode in ("local", "api") else "local",
+            lambda val: update_settings(voice_engine_mode=str(val)),
+        )
+        _add_divider(t_lay)
         _add_toggle_row(
             t_lay,
             "Включить озвучку",
@@ -939,7 +1055,76 @@ class SettingsWindow(QWidget):
         rvc_btn.clicked.connect(self._ov._open_rvc_dir)
         t_lay.addWidget(rvc_btn)
 
-        return _wrap_page("Голос (TTS / RVC)", [tts_card])
+        react_btn = QPushButton("Открыть папку звуковых реакций (assets/reactions: смех и ня)")
+        react_btn.setObjectName("MacSecondary")
+        react_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        react_btn.clicked.connect(self._ov._open_reactions_dir)
+        t_lay.addWidget(react_btn)
+
+        _add_divider(t_lay)
+        vapi_lbl = QLabel("Настройки голоса по API (/v1/audio/speech)")
+        vapi_lbl.setObjectName("Hint")
+        t_lay.addWidget(vapi_lbl)
+
+        self._vapi_url = QLineEdit(cfg_v.voice_url)
+        self._vapi_url.setPlaceholderText("https://api.openai.com/v1/audio/speech")
+        t_lay.addWidget(self._vapi_url)
+
+        vrow2 = QHBoxLayout()
+        vrow2.setSpacing(6)
+        self._vapi_key = QLineEdit(cfg_v.voice_api_key)
+        self._vapi_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self._vapi_key.setPlaceholderText("API-ключ голоса")
+        self._vapi_model = QLineEdit(cfg_v.voice_model)
+        self._vapi_model.setPlaceholderText("tts-1")
+        self._vapi_name = QLineEdit(cfg_v.voice_name)
+        self._vapi_name.setPlaceholderText("nova")
+        save_vapi = QPushButton("Сохранить")
+        save_vapi.setObjectName("MacPrimary")
+        save_vapi.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_vapi.clicked.connect(self._save_voice_api_settings)
+        vrow2.addWidget(self._vapi_key, stretch=2)
+        vrow2.addWidget(self._vapi_model, stretch=1)
+        vrow2.addWidget(self._vapi_name, stretch=1)
+        vrow2.addWidget(save_vapi)
+        t_lay.addLayout(vrow2)
+
+        # TODO(5.8): убрать временный блок теста смеха (ха-ха / хи-хи / ха-ха-ха) после выбора лучшего варианта
+        laugh_card, l_lay = _make_card("Тест смеха и кэш голоса (временно в 5.7)")
+        l_hint = QLabel(
+            "Нажми на вариант, чтобы проверить, как синтезируется смех текущим голосом (результат кэшируется в tts_cache)."
+        )
+        l_hint.setObjectName("Hint")
+        l_hint.setWordWrap(True)
+        l_lay.addWidget(l_hint)
+
+        l_row = QHBoxLayout()
+        l_row.setSpacing(8)
+        for lbl_txt, phrase in (("Ха-ха", "Ха-ха!"), ("Хи-хи", "Хи-хи!"), ("Ха-ха-ха", "Ха-ха-ха!")):
+            b = QPushButton(f"Тест: {lbl_txt}")
+            b.setObjectName("MacSecondary")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c, p=phrase: self._ov._test_laugh_phrase(p))
+            l_row.addWidget(b, stretch=1)
+        l_lay.addLayout(l_row)
+
+        _add_divider(l_lay)
+        clr_cache_btn = QPushButton("Очистить кэш аудиофраз (tts_cache)")
+        clr_cache_btn.setObjectName("MacSecondary")
+        clr_cache_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clr_cache_btn.clicked.connect(self._ov._clear_tts_cache)
+        l_lay.addWidget(clr_cache_btn)
+
+        return _wrap_page("Голос (TTS / RVC)", [tts_card, laugh_card])
+
+    def _save_voice_api_settings(self) -> None:
+        cfg = load_custom_api_config()
+        cfg.voice_url = self._vapi_url.text().strip()
+        cfg.voice_api_key = self._vapi_key.text().strip()
+        cfg.voice_model = self._vapi_model.text().strip() or "tts-1"
+        cfg.voice_name = self._vapi_name.text().strip() or "nova"
+        save_custom_api_config(cfg)
+        self._ov._set_bot_text("Настройки API голоса сохранены!")
 
     def _set_voice_enabled(self, enabled: bool) -> None:
         self._ov._voice_muted = not bool(enabled)
@@ -1022,13 +1207,28 @@ class SettingsWindow(QWidget):
             self._ov._select_remind_every,
         )
 
-        actions_card, a_lay = _make_card("Управление памятью и диалогом")
+        slot_card, sl_lay = _make_card("Ячейки памяти (1 / 2 / 3)")
+        sl_hint = QLabel(
+            "У каждой ячейки свой отдельный memory.json, заметки, таймеры, сценарии и свой чат в DeepSeek "
+            "(«Чат с Аурой 1 / 2 / 3»). При очистке ячейки старый чат переименовывается в случайный #хэш."
+        )
+        sl_hint.setObjectName("Hint")
+        sl_hint.setWordWrap(True)
+        sl_lay.addWidget(sl_hint)
+        _add_divider(sl_lay)
+        _add_combo_row(
+            sl_lay,
+            "Активная ячейка памяти",
+            [(i, f"Ячейка #{i} (Чат с {get_assistant_name()} {i})") for i in range(1, MEMORY_SLOTS_COUNT + 1)],
+            get_active_memory_slot(),
+            self._on_memory_slot_selected,
+        )
+
+        actions_card, a_lay = _make_card("Управление текущей ячейкой")
         buttons = [
-            ("Новый чат DeepSeek (memory.json сохранится)", "MacPrimary", self._ov._on_reset_memory),
-            ("Открыть memory.json", "MacSecondary", self._ov._open_memory_file),
-            ("Открыть архив памяти (memory_old.json)", "MacSecondary", self._ov._open_old_memory_file),
-            ("Восстановить последний архив памяти", "MacSecondary", self._ov._restore_old_memory),
-            ("Очистить memory.json в архив", "MacDanger", self._ov._archive_memory_only),
+            ("Новый чат DeepSeek (факты ячейки сохранятся)", "MacPrimary", self._ov._on_reset_memory),
+            ("Открыть memory.json текущей ячейки", "MacSecondary", self._ov._open_memory_file),
+            ("Стереть память ячейки (чат → #хэш и начать заново)", "MacDanger", self._ov._clear_current_slot_memory),
         ]
         for title, obj_name, fn in buttons:
             btn = QPushButton(title)
@@ -1037,7 +1237,11 @@ class SettingsWindow(QWidget):
             btn.clicked.connect(fn)
             a_lay.addWidget(btn)
 
-        return _wrap_page("Память", [mem_card, actions_card])
+        return _wrap_page("Память", [slot_card, mem_card, actions_card])
+
+    def _on_memory_slot_selected(self, slot: int) -> None:
+        self._ov._switch_memory_slot(int(slot))
+        event_bus.on_memory_slot_changed.emit(int(slot))
 
     # --- 6. Экран и Интерфейс ---
 
@@ -1047,13 +1251,22 @@ class SettingsWindow(QWidget):
             lay,
             "Стиль интерфейса",
             [
-                ("vn_pixel", "Пиксельный розовый VN-чат (по умолчанию)"),
-                ("classic", "Классический тёмный (macOS)"),
+                ("vn_pixel", "Пиксельный розовый VN (по умолчанию)"),
+                ("neko_pixel", "Пиксельный Неко (Котик)"),
+                ("cyber_mono", "Пиксельный Монохром / Терминал"),
                 ("sakura_glass", "Нежная сакура (пастельное стекло)"),
-                ("cyber_mono", "Монохром / Терминал (чёрно-белый)"),
+                ("classic", "Классический тёмный (macOS)"),
             ],
             self._ov._chat_style,
             self._ov._select_chat_style,
+        )
+        _add_divider(lay)
+        _add_toggle_row(
+            lay,
+            "Скрывать окно чата (поле ввода)",
+            "По умолчанию включено: строка ввода под ответом скрывается сама и появляется при наведении или клике на персонажа.",
+            self._ov._autohide_chat_input,
+            self._ov._toggle_autohide_chat_input,
         )
         _add_divider(lay)
         _add_combo_row(
@@ -1063,14 +1276,7 @@ class SettingsWindow(QWidget):
             self._ov._delayed_screen_sec,
             self._ov._select_delayed_screen_sec,
         )
-        _add_divider(lay)
-        _add_combo_row(
-            lay,
-            "Автоскрытие баббла реплик",
-            [(0, "Не скрывать"), (10_000, "10 секунд"), (20_000, "20 секунд"), (40_000, "40 секунд"), (60_000, "60 секунд")],
-            self._ov._bubble_autohide_ms,
-            self._ov._select_bubble_autohide,
-        )
+
         _add_divider(lay)
         _add_toggle_row(
             lay,
@@ -1340,15 +1546,45 @@ class SettingsWindow(QWidget):
         card, lay = _make_card("Модуль SoundCloud")
         _add_combo_row(
             lay,
+            "Способ воспроизведения SoundCloud",
+            [
+                ("auto", "Авто (mpv / прямой поток ffplay / браузер)"),
+                ("mpv", "mpv (лучше всего на Linux и Windows)"),
+                ("ffplay", "ffplay (прямой поток, без окна)"),
+                ("browser", "Браузер (100% надёжно на Windows)"),
+            ],
+            self._ov._sc_player,
+            self._ov._select_sc_player,
+        )
+        _add_divider(lay)
+        _add_combo_row(
+            lay,
             "Громкость SoundCloud (общая с музыкой)",
             [(v, f"{v}%") for v in (10, 20, 30, 40, 60, 80, 100)],
             self._ov._music_volume,
             self._ov._select_music_volume,
         )
         _add_divider(lay)
+
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(8)
+        for lbl_txt, cmd_name in (
+            ("⏮ Предыдущий", "music_prev"),
+            ("⏯ Пауза", "music_pause"),
+            ("⏭ Следующий", "music_next"),
+            ("⏹ Стоп", "music_stop"),
+        ):
+            b = QPushButton(lbl_txt)
+            b.setObjectName("MacSecondary")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c, cn=cmd_name: self._ov._run_quick_sys_cmd(cn))
+            ctrl_row.addWidget(b, stretch=1)
+        lay.addLayout(ctrl_row)
+
+        _add_divider(lay)
         hint = QLabel(
-            "Изменение громкости применяется на лету к играющему треку SoundCloud (через mpv IPC / PulseAudio). "
-            "Включается фразой вроде «включи на саундклауд ...»."
+            "Если на Windows не слышно SoundCloud в фоне — выбери «Браузер» или установи mpv (`winget install mpv.net`). "
+            "Включается фразой «включи музыку в ск фонк» или «включи на саундклауд ...»."
         )
         hint.setObjectName("Hint")
         hint.setWordWrap(True)
@@ -1356,59 +1592,54 @@ class SettingsWindow(QWidget):
         return _wrap_page("SoundCloud", [card])
 
     def _build_hotkey_page(self) -> QWidget:
-        card, lay = _make_card("Глобальный хоткей вызова / скрытия")
+        card, lay = _make_card("Глобальные горячие клавиши")
         desc = QLabel(
-            "Быстро прячет оверлей и все его диалоговые окна во время игры или демонстрации экрана "
-            "и возвращает их обратно одной комбинацией клавиш.\n"
-            "На Linux для работы глобальных клавиш нужен пакет pynput (pip install pynput)."
+            "Работают из любого окна или игры. Введи комбинацию вида alt+a, ctrl+alt+m, f9 и нажми «Сохранить».\n"
+            "На Linux требуется пакет pynput (pip install pynput)."
         )
         desc.setObjectName("Hint")
         desc.setWordWrap(True)
         lay.addWidget(desc)
         _add_divider(lay)
 
-        cur_combo = get_hotkey_combo()
-        presets = [
-            ("alt+a", "Alt + A (по умолчанию)"),
-            ("ctrl+alt+a", "Ctrl + Alt + A"),
-            ("alt+q", "Alt + Q"),
-            ("ctrl+shift+a", "Ctrl + Shift + A"),
-            ("f9", "F9"),
-        ]
-        _add_combo_row(
-            lay,
-            "Быстрый выбор комбинации",
-            presets,
-            cur_combo if any(p[0] == cur_combo for p in presets) else "alt+a",
-            self._apply_hotkey_combo,
-        )
+        self._hk_edits: dict[str, QLineEdit] = {}
+        current_all = get_all_hotkeys()
+        for idx, (action, label) in enumerate(HOTKEY_LABELS.items()):
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            lbl = QLabel(label)
+            lbl.setStyleSheet("font-size: 12.5px; color: #F5F5F7;")
+            row.addWidget(lbl, stretch=1)
+
+            ed = QLineEdit(current_all.get(action, ""))
+            ed.setFixedWidth(160)
+            ed.setPlaceholderText("alt+a")
+            self._hk_edits[action] = ed
+            row.addWidget(ed)
+            lay.addLayout(row)
+            if idx < len(HOTKEY_LABELS) - 1:
+                _add_divider(lay)
+
         _add_divider(lay)
+        save_all = QPushButton("Сохранить все горячие клавиши")
+        save_all.setObjectName("MacPrimary")
+        save_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_all.clicked.connect(self._apply_all_hotkeys)
+        lay.addWidget(save_all)
 
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        self._hotkey_edit = QLineEdit(cur_combo)
-        self._hotkey_edit.setPlaceholderText("Например: alt+a или ctrl+alt+x")
-        save_btn = QPushButton("Применить")
-        save_btn.setObjectName("MacPrimary")
-        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        save_btn.clicked.connect(lambda: self._apply_hotkey_combo(self._hotkey_edit.text()))
-        row.addWidget(self._hotkey_edit, stretch=1)
-        row.addWidget(save_btn)
-        lay.addLayout(row)
+        return _wrap_page("Глобальные хоткеи", [card])
 
-        return _wrap_page("Глобальный хоткей", [card])
-
-    def _apply_hotkey_combo(self, combo: str) -> None:
-        clean = set_hotkey_combo(str(combo))
-        if hasattr(self, "_hotkey_edit"):
-            self._hotkey_edit.setText(clean)
+    def _apply_all_hotkeys(self) -> None:
+        for action, ed in self._hk_edits.items():
+            clean = set_hotkey_combo(ed.text(), action=action)
+            ed.setText(clean)
         self._ov._reload_global_hotkey()
-        self._ov._set_bot_text(f"Глобальный хоткей обновлён: {clean.upper()}")
+        self._ov._set_bot_text("Горячие клавиши обновлены!")
 
     def _build_eye_care_page(self) -> QWidget:
         card, lay = _make_card("Таймер 20-20-20 и забота о глазах")
         desc = QLabel(
-            "Мягкое локальное напоминание (без запросов к DeepSeek) со спрайтом sleepy.png или idea.png: "
+            "Мягкое напоминание со спрайтом sleepy.png или idea.png: "
             "каждые 20 минут предлагает отвести взгляд от монитора на 20 секунд."
         )
         desc.setObjectName("Hint")
@@ -1529,3 +1760,144 @@ class SettingsWindow(QWidget):
             self._upd_restart_btn.show()
             self._ov.set_emotion("happy")
             self._ov._set_bot_text("Обновление скачано и установлено! Нажми «Перезапустить AURA» в настройках.")
+
+    def _build_scenarios_page(self) -> QWidget:
+        add_card, a_lay = _make_card("Добавить сценарий (ответ без ИИ)")
+        self._scen_trigger = QLineEdit()
+        self._scen_trigger.setPlaceholderText("Фраза-триггер (например: доброе утро аура)")
+        a_lay.addWidget(self._scen_trigger)
+
+        self._scen_reply = QLineEdit()
+        self._scen_reply.setPlaceholderText("Готовый ответ помощницы (сработает мгновенно за 0.05 сек)")
+        a_lay.addWidget(self._scen_reply)
+
+        emo_row = QHBoxLayout()
+        emo_row.setSpacing(8)
+        self._scen_emo = QComboBox()
+        for em in ("happy", "love", "wink", "shy", "neko", "smug", "neutral", "sleepy", "surprised", "angry"):
+            self._scen_emo.addItem(em, em)
+        add_btn = QPushButton("Добавить сценарий")
+        add_btn.setObjectName("MacPrimary")
+        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_btn.clicked.connect(self._on_add_scenario_clicked)
+        emo_row.addWidget(self._scen_emo)
+        emo_row.addWidget(add_btn, stretch=1)
+        a_lay.addLayout(emo_row)
+
+        list_card, l_lay = _make_card("Сохранённые сценарии текущей ячейки")
+        self._scen_list_layout = QVBoxLayout()
+        self._scen_list_layout.setSpacing(8)
+        l_lay.addLayout(self._scen_list_layout)
+        self._rebuild_scenarios_list()
+
+        return _wrap_page("Сценарии", [add_card, list_card])
+
+    def _rebuild_scenarios_list(self) -> None:
+        if not hasattr(self, "_scen_list_layout"):
+            return
+        while self._scen_list_layout.count():
+            item = self._scen_list_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        items = load_scenarios()
+        if not items:
+            lbl = QLabel("Сценариев пока нет — добавь первый выше!")
+            lbl.setObjectName("Hint")
+            self._scen_list_layout.addWidget(lbl)
+            return
+        for idx, it in enumerate(items):
+            row_w = QWidget()
+            row = QHBoxLayout(row_w)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
+            txt = QLabel(f"«{it['trigger']}» → [{it['emotion']}] {it['reply']}")
+            txt.setWordWrap(True)
+            txt.setStyleSheet("font-size: 12px; color: #F5F5F7;")
+            row.addWidget(txt, stretch=1)
+            del_b = QPushButton("Удалить")
+            del_b.setObjectName("MiniDel")
+            del_b.setCursor(Qt.CursorShape.PointingHandCursor)
+            del_b.clicked.connect(lambda _c, i=idx: self._on_del_scenario_clicked(i))
+            row.addWidget(del_b)
+            self._scen_list_layout.addWidget(row_w)
+
+    def _on_add_scenario_clicked(self) -> None:
+        ok, msg = add_scenario(
+            self._scen_trigger.text(),
+            self._scen_reply.text(),
+            str(self._scen_emo.currentData() or "happy"),
+        )
+        if ok:
+            self._scen_trigger.clear()
+            self._scen_reply.clear()
+            self._rebuild_scenarios_list()
+        self._ov._set_bot_text(msg)
+
+    def _on_del_scenario_clicked(self, idx: int) -> None:
+        ok, msg = delete_scenario(idx)
+        if ok:
+            self._rebuild_scenarios_list()
+        self._ov._set_bot_text(msg)
+
+    def _build_window_control_page(self) -> QWidget:
+        card, lay = _make_card("Закрытие окон и программ")
+        desc = QLabel(
+            "Помощница может закрывать открытые окна и приложения по фразам вроде:\n"
+            "• «закрой браузер» / «закрой хром»\n"
+            "• «закрой блокнот» / «выключи спотифай»\n"
+            "• «закрой VS Code»\n\n"
+            "Системные процессы, сама AURA и её браузер DeepSeek защищены от случайного закрытия."
+        )
+        desc.setObjectName("Hint")
+        desc.setWordWrap(True)
+        lay.addWidget(desc)
+        return _wrap_page("Закрытие окон", [card])
+
+    def _build_tg_full_history_page(self) -> QWidget:
+        card, lay = _make_card("Анализ всей переписки Telegram (только текст, без файлов)")
+        desc = QLabel(
+            "Выгружает выбранное число текстовых сообщений (или всю доступную переписку) из чата Telegram "
+            "без картинок и файлов и отправляет помощнице на разбор."
+        )
+        desc.setObjectName("Hint")
+        desc.setWordWrap(True)
+        lay.addWidget(desc)
+        _add_divider(lay)
+
+        self._tgh_chat_edit = QLineEdit()
+        self._tgh_chat_edit.setPlaceholderText("Название чата или имя собеседника в Telegram")
+        lay.addWidget(self._tgh_chat_edit)
+
+        self._tgh_limit_cb = QComboBox()
+        for val, text in (
+            (50, "Последние 50 сообщений"),
+            (100, "Последние 100 сообщений"),
+            (200, "Последние 200 сообщений"),
+            (500, "Последние 500 сообщений"),
+            (0, "Вся доступная переписка"),
+        ):
+            self._tgh_limit_cb.addItem(text, val)
+        self._tgh_limit_cb.setCurrentIndex(2)
+        lay.addWidget(self._tgh_limit_cb)
+
+        self._tgh_task_edit = QLineEdit()
+        self._tgh_task_edit.setPlaceholderText("Задача (например: расскажи об этом человеке / было ли что-то про экзамен)")
+        lay.addWidget(self._tgh_task_edit)
+
+        run_btn = QPushButton("Проанализировать переписку")
+        run_btn.setObjectName("MacPrimary")
+        run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        run_btn.clicked.connect(self._on_run_tg_full_history)
+        lay.addWidget(run_btn)
+
+        return _wrap_page("Анализ чата ТГ", [card])
+
+    def _on_run_tg_full_history(self) -> None:
+        chat = self._tgh_chat_edit.text().strip()
+        if not chat:
+            self._ov._set_bot_text("Укажи название чата в Telegram!")
+            return
+        limit = int(self._tgh_limit_cb.currentData() or 0)
+        task = self._tgh_task_edit.text().strip()
+        self._ov._run_tg_full_history(chat, limit, task)

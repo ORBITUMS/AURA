@@ -76,7 +76,7 @@ def check_for_updates(timeout: float = 10.0) -> tuple[bool, dict]:
     req = urllib.request.Request(
         COMMIT_API_URL,
         headers={
-            "User-Agent": "AURA-Updater/5.6",
+            "User-Agent": "AURA-Updater/5.7",
             "Accept": "application/vnd.github+json",
         },
     )
@@ -112,7 +112,7 @@ def download_and_apply_zip_update(timeout: float = 35.0) -> tuple[bool, str, int
 
     req = urllib.request.Request(
         ARCHIVE_ZIP_URL,
-        headers={"User-Agent": "AURA-Updater/5.6"},
+        headers={"User-Agent": "AURA-Updater/5.7"},
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:

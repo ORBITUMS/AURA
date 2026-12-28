@@ -678,3 +678,65 @@ class TelegramWebClient:
         except Exception as e:
             print(f"[Telegram File] Ошибка отправки {path.name}: {e}")
             return False, f"Не удалось отправить файл «{path.name}» в Telegram: {e}"
+
+    def read_full_chat_history(
+        self,
+        chat_name: str,
+        limit: int = 0,
+        max_scrolls: int = 28,
+    ) -> tuple[bool, str, list[str]]:
+        """
+        Выгружает большое число сообщений (или всю переписку при limit=0) из чата Telegram Web K.
+        Берутся ТОЛЬКО текстовые сообщения (без файлов, фото, стикеров и голосовых).
+        """
+        page = self._ensure_page()
+        page.bring_to_front()
+
+        ok, err = self._select_chat(page, chat_name)
+        if not ok:
+            return False, err, []
+
+        target = 2500 if limit <= 0 else max(10, min(2500, int(limit)))
+        collected: dict[int, str] = {}
+        stagnant = 0
+        prev_count = 0
+
+        for _ in range(max_scrolls):
+            batch = self._read_history_dom(page, limit=max(120, target))
+            for mid, _role, txt in batch:
+                if txt:
+                    collected[mid] = txt
+
+            if len(collected) >= target:
+                break
+            if len(collected) == prev_count:
+                stagnant += 1
+                if stagnant >= 3:
+                    break
+            else:
+                stagnant = 0
+                prev_count = len(collected)
+
+            # Прокручиваем вверх ленту сообщений
+            try:
+                page.evaluate(
+                    """
+                    () => {
+                        const sc =
+                            document.querySelector('.chat.tabs-tab.active .bubbles .scrollable') ||
+                            document.querySelector('.chat.active .bubbles .scrollable') ||
+                            document.querySelector('.bubbles .scrollable');
+                        if (sc) sc.scrollTop = 0;
+                    }
+                    """
+                )
+            except Exception:
+                break
+            time.sleep(0.55)
+
+        ordered = [collected[m] for m in sorted(collected.keys())]
+        if limit > 0 and len(ordered) > limit:
+            ordered = ordered[-limit:]
+
+        print(f"[Telegram FullHistory] «{chat_name}»: выгружено {len(ordered)} текстовых сообщ. (лимит={limit or 'все'})")
+        return True, "OK", ordered
