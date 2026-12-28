@@ -1,4 +1,5 @@
 import base64
+import mimetypes
 from pathlib import Path
 import random
 import time
@@ -10,7 +11,7 @@ except ImportError:
 
 from config import TELEGRAM_WEB_URL, TG_CHAT_HISTORY_LIMIT, TG_PREFIX_STYLES, TG_PREFIX_TEXT
 from core.module_manager import get_assistant_name
-from core.settings import load_settings
+from core.settings import get_owner_aliases, load_settings
 
 _MSG_BOX_SELECTORS = (
     ".chat.active .input-message-container .input-message-input[contenteditable='true']:not(.input-field-input-fake)",
@@ -80,6 +81,7 @@ class TelegramWebClient:
         self._page: Page | None = None
         self._last_seen_mid: int = 0
         self._active_chat: str | None = None
+        self.last_poll_from_owner: bool = True
 
     def _default_limit(self) -> int:
         saved = load_settings().get("tg_history_limit", TG_CHAT_HISTORY_LIMIT)
@@ -104,6 +106,16 @@ class TelegramWebClient:
             if p and (first_line == p or first_line.startswith(p)):
                 return True
         return False
+
+    @staticmethod
+    def _is_owner_sender(side: str, sender: str) -> bool:
+        if side == "out":
+            return True
+        aliases = get_owner_aliases()
+        if not aliases:
+            return False
+        low_sender = sender.strip().lower()
+        return any(a == low_sender or a in low_sender for a in aliases)
 
     def _ensure_page(self) -> Page:
         if self._page is None or self._page.is_closed():
@@ -174,7 +186,6 @@ class TelegramWebClient:
         if "web.telegram.org" not in page.url:
             page.goto(TELEGRAM_WEB_URL, wait_until="domcontentloaded")
 
-        # 1. Уже открыт нужный чат
         current_title = self._get_open_chat_title(page)
         if current_title and clean_name.lower() in current_title.lower():
             return True, "OK"
@@ -185,7 +196,6 @@ class TelegramWebClient:
         except Exception:
             return False, "Сначала войди в Telegram Web (включи показ браузера и отсканируй QR)."
 
-        # 2. Ищем в левом списке чатов строго по .peer-title
         title_filter = page.locator(".peer-title", has_text=clean_name)
         local_chat = (
             page.locator("#folders-container .chatlist-chat, .chatlist-top .chatlist-chat")
@@ -202,7 +212,6 @@ class TelegramWebClient:
             except Exception:
                 pass
 
-        # 3. Ищем через строку поиска
         search_input.click()
         search_input.fill("")
         search_input.press_sequentially(clean_name, delay=random.randint(30, 65))
@@ -255,7 +264,10 @@ class TelegramWebClient:
                 else:
                     result.append((mid_int, "user", f"Пользователь: {txt}"))
             else:
-                result.append((mid_int, "in", f"{sender}: {txt}"))
+                if self._is_owner_sender(side, sender):
+                    result.append((mid_int, "user", f"Пользователь: {txt}"))
+                else:
+                    result.append((mid_int, "in", f"{sender}: {txt}"))
         return result
 
     def _mark_latest_as_aura(self, page: Page) -> None:
@@ -298,6 +310,7 @@ class TelegramWebClient:
         """Сразу сбрасывает активный чат, чтобы фоновые опросы мгновенно прекратились."""
         self._active_chat = None
         self._last_seen_mid = 0
+        self.last_poll_from_owner = True
 
     def open_chat_for_mode(self, chat_name: str) -> tuple[bool, str, list[str], bool]:
         page = self._ensure_page()
@@ -312,10 +325,11 @@ class TelegramWebClient:
 
         lines = [txt for _, _, txt in history]
         last_needs_reply = bool(history) and history[-1][1] != "aura"
+        self.last_poll_from_owner = bool(history) and history[-1][1] == "user"
 
         print(
             f"[TG Chat] Открыт «{chat_name}», сообщений в контексте: {len(lines)}, "
-            f"нужен ответ: {last_needs_reply}"
+            f"нужен ответ: {last_needs_reply}, от хозяина: {self.last_poll_from_owner}"
         )
         return True, f"Открыла «{chat_name}», читаю переписку.", lines, last_needs_reply
 
@@ -325,6 +339,7 @@ class TelegramWebClient:
             return []
         history = self._read_history_dom(self._page, limit=self._default_limit())
         new_texts: list[str] = []
+        has_owner = False
         max_mid = self._last_seen_mid
         for mid, role, txt in history:
             if mid > self._last_seen_mid:
@@ -332,7 +347,11 @@ class TelegramWebClient:
                     max_mid = mid
                 if role != "aura":
                     new_texts.append(txt)
+                    if role == "user":
+                        has_owner = True
         self._last_seen_mid = max_mid
+        if new_texts:
+            self.last_poll_from_owner = has_owner
         return new_texts
 
     def send_to_current_chat(self, text: str) -> tuple[bool, str]:
@@ -450,17 +469,17 @@ class TelegramWebClient:
         history = self._read_history_dom(page, limit=5)
         return max((mid for mid, _, _ in history), default=0)
 
-    def _drop_file_into_chat(self, page: Page, path: Path) -> bool:
+    def _drop_file_into_chat(self, page: Page, path: Path, mime_type: str = "application/octet-stream") -> bool:
         """Эмулирует перетаскивание (Drag & Drop) файла прямо в активный чат Telegram Web K."""
         b64 = base64.b64encode(path.read_bytes()).decode("ascii")
         return bool(
             page.evaluate(
                 """
-                ([b64, filename]) => {
+                ([b64, filename, mimeType]) => {
                     const bin = atob(b64);
                     const bytes = new Uint8Array(bin.length);
                     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-                    const file = new File([bytes], filename, { type: "audio/mpeg" });
+                    const file = new File([bytes], filename, { type: mimeType || "application/octet-stream" });
                     const dt = new DataTransfer();
                     dt.items.add(file);
 
@@ -481,7 +500,7 @@ class TelegramWebClient:
                     return true;
                 }
                 """,
-                [b64, path.name],
+                [b64, path.name, mime_type],
             )
         )
 
@@ -535,11 +554,9 @@ class TelegramWebClient:
         before_mid = self._get_latest_mid(page)
 
         try:
-            # Способ 1: Drag & Drop файла прямо в активный чат (открывает штатное окно отправки Telegram Web K)
-            self._drop_file_into_chat(page, path)
+            self._drop_file_into_chat(page, path, mime_type="audio/mpeg")
             confirmed = self._wait_and_confirm_media_popup(page, timeout=4.5)
 
-            # Способ 2 (резервный): через кнопку скрепки и expect_file_chooser
             if not confirmed:
                 attach_btn = page.locator(
                     ".chat.active .attach-file, .chat.active .btn-icon.tgico-attach, .chat.active button[class*='attach']"
@@ -559,7 +576,6 @@ class TelegramWebClient:
             if not confirmed:
                 return False, "Не появилось окно отправки файла в Telegram Web."
 
-            # Ждём реального появления нового сообщения в чате (до 6 сек)
             sent_ok = False
             deadline = time.time() + 6.0
             while time.time() < deadline:
@@ -584,3 +600,81 @@ class TelegramWebClient:
         except Exception as e:
             print(f"[Telegram Voice] Ошибка отправки MP3: {e}")
             return False, f"Не удалось отправить MP3 в Telegram: {e}"
+
+    def send_file(
+        self,
+        file_path: Path,
+        chat_name: str | None = None,
+        return_to: str | None = None,
+    ) -> tuple[bool, str]:
+        """Отправляет любой файл с ПК в указанный или текущий чат Telegram Web K."""
+        path = Path(file_path).resolve()
+        if not path.is_file():
+            return False, f"Файл не найден: {file_path}"
+
+        size_bytes = path.stat().st_size
+        if size_bytes > 50 * 1024 * 1024:
+            return False, f"Файл «{path.name}» слишком большой для быстрой отправки через Telegram Web (>50 МБ)."
+
+        mime_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+        page = self._ensure_page()
+        page.bring_to_front()
+
+        if chat_name:
+            ok, err = self._select_chat(page, chat_name)
+            if not ok:
+                return False, err
+
+        before_mid = self._get_latest_mid(page)
+
+        try:
+            confirmed = False
+            # Для файлов до 20 МБ используем быстрый Drag & Drop, для крупных — напрямую скрепку
+            if size_bytes <= 20 * 1024 * 1024:
+                self._drop_file_into_chat(page, path, mime_type=mime_type)
+                confirmed = self._wait_and_confirm_media_popup(page, timeout=5.0)
+
+            if not confirmed:
+                attach_btn = page.locator(
+                    ".chat.active .attach-file, .chat.active .btn-icon.tgico-attach, .chat.active button[class*='attach']"
+                ).first
+                if attach_btn.count() > 0 and attach_btn.is_visible():
+                    attach_btn.click()
+                    time.sleep(0.4)
+                    doc_item = page.locator(
+                        ".btn-menu-item:has-text('Document'), .btn-menu-item:has-text('Файл'), "
+                        ".btn-menu-item:has-text('Документ'), .btn-menu-item:has-text('Photo')"
+                    ).first
+                    if doc_item.count() > 0 and doc_item.is_visible():
+                        with page.expect_file_chooser(timeout=4500) as fc_info:
+                            doc_item.click()
+                        fc_info.value.set_files(str(path))
+                        confirmed = self._wait_and_confirm_media_popup(page, timeout=5.0)
+
+            if not confirmed:
+                return False, f"Не появилось окно отправки файла «{path.name}» в Telegram Web."
+
+            sent_ok = False
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                if self._get_latest_mid(page) > before_mid:
+                    sent_ok = True
+                    break
+                time.sleep(0.35)
+
+            if sent_ok:
+                self._mark_latest_as_aura(page)
+
+            if chat_name and return_to and return_to.lower() != chat_name.lower():
+                self._select_chat(page, return_to)
+
+            target_lbl = f"в «{chat_name}»" if chat_name else "в текущий чат"
+            if not sent_ok:
+                print(f"[Telegram File] Кнопка нажата, но файл не появился в чате ({path.name}).")
+                return False, f"Файл «{path.name}» не появился {target_lbl} — проверь окно Telegram Web."
+
+            print(f"[Telegram File] Отправлен файл {target_lbl}: {path.name}")
+            return True, f"Отправила файл «{path.name}» {target_lbl}."
+        except Exception as e:
+            print(f"[Telegram File] Ошибка отправки {path.name}: {e}")
+            return False, f"Не удалось отправить файл «{path.name}» в Telegram: {e}"

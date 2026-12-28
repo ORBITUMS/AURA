@@ -13,6 +13,20 @@ import time
 from PyQt6.QtCore import Qt, QRectF
 from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPen
 
+MODULE_META = {
+    "id": "screen_control",
+    "title": "Управление мышью по экрану",
+    "description": "Координатная сетка поверх экрана, клики мышкой, ввод текста и самопроверка результата.",
+    "category": "extra",
+    "default_enabled": False,
+    "guide_title": "Управление мышью по экрану",
+    "guide_body": (
+        "Помощница может наложить координатную сетку A1..L8 на экран, кликнуть по нужной кнопке, "
+        "ввести текст или нажать горячую клавишу, а затем сама проверить результат скриншотом. "
+        "На Wayland используется ydotool, на X11 и Windows — pyautogui."
+    ),
+}
+
 GRID_COLS = "ABCDEFGHIJKL"  # 12 колонок (A..L)
 GRID_ROWS = 8               # 8 строк (1..8)
 
@@ -36,7 +50,6 @@ def _ydotool_click(x: int, y: int, button: str = "left", clicks: int = 1) -> tup
     if not ydo:
         return False, "ydotool не установлен."
 
-    # 1. Перемещаем курсор (поддержка нового ydotool 1.x и старого 0.1.8)
     mv = subprocess.run(
         [ydo, "mousemove", "--absolute", "-x", str(x), "-y", str(y)],
         capture_output=True,
@@ -58,7 +71,6 @@ def _ydotool_click(x: int, y: int, button: str = "left", clicks: int = 1) -> tup
 
     time.sleep(0.08)
 
-    # 2. Нажимаем кнопку (0xC0 = left, 0xC1 = right в ydotool 1.x; 1/2 в 0.1.8)
     code_new = "0xC1" if button == "right" else "0xC0"
     code_old = "2" if button == "right" else "1"
     for _ in range(max(1, clicks)):
@@ -228,7 +240,6 @@ class ScreenController:
     def click(self, target: str, button: str = "left", clicks: int = 1) -> tuple[bool, str]:
         kind = "Двойной клик" if clicks == 2 else ("Правый клик" if button == "right" else "Клик")
 
-        # На Wayland pyautogui (XTest) блокируется системой для браузеров/приложений — используем ydotool!
         if _IS_WAYLAND:
             coords = self._resolve_target(target)
             if not coords:

@@ -7,6 +7,19 @@ import sys
 import tempfile
 import time
 
+MODULE_META = {
+    "id": "tg_voice",
+    "title": "Голосовые в Telegram (MP3)",
+    "description": "Синтезирует речь текущим голосом (Silero / RVC) в MP3 и отправляет в чаты Telegram.",
+    "category": "extra",
+    "default_enabled": True,
+    "guide_title": "Голосовые в Telegram (MP3)",
+    "guide_body": (
+        "Напиши «отправь голосовое в чат ... со словами ...» — помощница озвучит текст твоим текущим голосом "
+        "(Silero или RVC v2), сконвертирует в MP3 через ffmpeg и отправит прямо в выбранный диалог."
+    ),
+}
+
 IS_WINDOWS = sys.platform == "win32"
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
 

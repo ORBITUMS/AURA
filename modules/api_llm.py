@@ -11,6 +11,17 @@ from config import (
 )
 from core.settings import load_settings, update_settings
 
+MODULE_META = {
+    "id": "api_llm",
+    "title": "Своя LLM + свой API голоса (заглушка)",
+    "description": "Подключение собственного LLM API и кастомного голосового API (скоро).",
+    "category": "base",
+    "default_enabled": False,
+    "is_stub": True,
+    "guide_title": "Своя LLM + API голоса",
+    "guide_body": "Зарезервированный слот для подключения собственного OpenAI-совместимого LLM API и голосового API.",
+}
+
 
 @dataclass
 class CustomApiConfig:

@@ -1,6 +1,8 @@
-"""[Модуль] Распознавание речи (микрофон) и активация по имени (wake-word)."""
+"""[Модуль] Распознавание речи (микрофон) и активация по имени (wake-word) с подавлением спама ALSA/JACK."""
 
+import ctypes
 import re
+import sys
 import threading
 import time
 from typing import Callable
@@ -14,6 +16,60 @@ try:
 except ImportError:
     sr = None
 
+MODULE_META = {
+    "id": "voice_input",
+    "title": "Голосовой ввод (микрофон)",
+    "description": "Кнопка микрофона рядом с полем ввода — надиктовка сообщений голосом без клавиатуры.",
+    "category": "extra",
+    "default_enabled": False,
+    "guide_title": "Голосовой ввод (микрофон)",
+    "guide_body": (
+        "Нажми кнопку микрофона под строкой ввода — она загорится красным. Продиктуй фразу (до 45 секунд), "
+        "и после короткой паузы текст автоматически отправится помощнице."
+    ),
+    "settings": [
+        {
+            "key": "stt_pause_sec",
+            "label": "Пауза до отправки речи",
+            "type": "choice",
+            "default": 1.8,
+            "options": [(1.2, "1.2 сек"), (1.8, "1.8 сек"), (2.5, "2.5 сек"), (3.5, "3.5 сек")],
+        }
+    ],
+}
+
+_alsa_handler_ref = None
+
+
+def _silence_linux_alsa_spam() -> None:
+    """Глушит безобидный C-спам ALSA/JACK (pcm_oss, jack server is not running) в консоли Linux."""
+    global _alsa_handler_ref
+    if not sys.platform.startswith("linux") or _alsa_handler_ref is not None:
+        return
+    try:
+        err_func_t = ctypes.CFUNCTYPE(
+            None, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p
+        )
+        _alsa_handler_ref = err_func_t(lambda *_args: None)
+        asound = ctypes.cdll.LoadLibrary("libasound.so.2")
+        asound.snd_lib_error_set_handler(_alsa_handler_ref)
+    except Exception:
+        pass
+
+
+def _diagnose_mic_error(exc: Exception) -> str:
+    msg = str(exc).lower()
+    if "no default input device" in msg or "invalid input device" in msg:
+        return (
+            "Микрофон не найден по умолчанию. Проверь в настройках звука ОС, "
+            "выбрано ли устройство ввода (PipeWire / PulseAudio)."
+        )
+    if "pyaudio" in msg:
+        return "Не установлен PyAudio (на Linux: sudo apt install portaudio19-dev && pip install PyAudio)."
+    if "busy" in msg or "device unavailable" in msg:
+        return "Микрофон сейчас занят другим приложением."
+    return f"Ошибка микрофона: {exc}"
+
 
 def is_stt_available() -> bool:
     return sr is not None
@@ -21,6 +77,7 @@ def is_stt_available() -> bool:
 
 class VoiceInputController:
     def __init__(self):
+        _silence_linux_alsa_spam()
         self._lock = threading.Lock()
         self._listening_once = False
         self._cancel_once = threading.Event()
@@ -64,10 +121,6 @@ class VoiceInputController:
         timeout: float = 10.0,
         phrase_time_limit: float = 45.0,
     ) -> bool:
-        """
-        Разовое распознавание голоса по кнопке микрофона или после отклика по имени.
-        Поддерживает длинные фразы (до 45 сек) с естественными паузами до 1.8–4 сек.
-        """
         if not sr or not self._recognizer:
             if on_error:
                 on_error("Установи SpeechRecognition и PyAudio для голосового ввода.")
@@ -80,6 +133,7 @@ class VoiceInputController:
             self._cancel_once.clear()
 
         def worker() -> None:
+            _silence_linux_alsa_spam()
             if on_state:
                 on_state(True)
             try:
@@ -110,9 +164,10 @@ class VoiceInputController:
                 if on_error:
                     on_error("Тишина — я ничего не услышала.")
             except Exception as e:
-                print(f"[STT] Ошибка микрофона: {e}")
+                hint = _diagnose_mic_error(e)
+                print(f"[STT] {hint}")
                 if on_error:
-                    on_error(f"Ошибка микрофона: {e}")
+                    on_error(hint)
             finally:
                 with self._lock:
                     self._listening_once = False
@@ -121,8 +176,6 @@ class VoiceInputController:
 
         threading.Thread(target=worker, daemon=True).start()
         return True
-
-    # --- Фоновый отклик на имя (отдельный модуль wake_word) ---
 
     def _extract_after_wake_word(self, text: str) -> tuple[bool, str]:
         name = get_assistant_name().strip()
@@ -142,6 +195,7 @@ class VoiceInputController:
         self,
         on_command: Callable[[str], None],
         on_wake_only: Callable[[], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
     ) -> bool:
         if not sr or not self._recognizer:
             print("[WakeWord] SpeechRecognition не установлен.")
@@ -152,10 +206,12 @@ class VoiceInputController:
         self._wake_stop.clear()
 
         def loop() -> None:
+            _silence_linux_alsa_spam()
             print(f"[WakeWord] Фоновое прослушивание запущено (имя: {get_assistant_name()}).")
             wake_rec = sr.Recognizer()
             wake_rec.dynamic_energy_threshold = True
             wake_rec.pause_threshold = 0.9
+            notified_err = False
 
             while not self._wake_stop.is_set():
                 if not is_module_enabled("wake_word"):
@@ -165,26 +221,34 @@ class VoiceInputController:
                     time.sleep(0.35)
                     continue
                 try:
+                    # Держим поток микрофона открытым внутри сессии, чтобы не переоткрывать ALSA/JACK каждые 3 сек
                     with sr.Microphone() as source:
-                        wake_rec.adjust_for_ambient_noise(source, duration=0.25)
-                        audio = wake_rec.listen(source, timeout=3.0, phrase_time_limit=7.0)
-                    if self._wake_stop.is_set():
-                        break
-                    text = self._recognize_audio(audio)
-                    if not text:
-                        continue
-                    triggered, remainder = self._extract_after_wake_word(text)
-                    if triggered:
-                        print(f"[WakeWord] Отклик! Текст: «{text}»")
-                        if remainder:
-                            on_command(remainder)
-                        elif on_wake_only:
-                            on_wake_only()
-                except sr.WaitTimeoutError:
-                    continue
+                        wake_rec.adjust_for_ambient_noise(source, duration=0.3)
+                        notified_err = False
+                        while not self._wake_stop.is_set() and is_module_enabled("wake_word") and not self.is_listening():
+                            try:
+                                audio = wake_rec.listen(source, timeout=2.5, phrase_time_limit=6.5)
+                            except sr.WaitTimeoutError:
+                                continue
+                            if self._wake_stop.is_set():
+                                break
+                            text = self._recognize_audio(audio)
+                            if not text:
+                                continue
+                            triggered, remainder = self._extract_after_wake_word(text)
+                            if triggered:
+                                print(f"[WakeWord] Отклик! Текст: «{text}»")
+                                if remainder:
+                                    on_command(remainder)
+                                elif on_wake_only:
+                                    on_wake_only()
                 except Exception as e:
-                    print(f"[WakeWord] Пауза из-за ошибки микрофона: {e}")
-                    time.sleep(3.0)
+                    hint = _diagnose_mic_error(e)
+                    print(f"[WakeWord] {hint}")
+                    if on_error and not notified_err:
+                        notified_err = True
+                        on_error(hint)
+                    time.sleep(4.0)
             print("[WakeWord] Остановлено.")
 
         self._wake_thread = threading.Thread(target=loop, daemon=True)

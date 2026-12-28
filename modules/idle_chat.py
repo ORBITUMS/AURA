@@ -7,6 +7,28 @@ from core.module_manager import is_module_enabled
 from core.prompts import get_idle_phrase
 from core.settings import load_settings
 
+MODULE_META = {
+    "id": "idle_chat",
+    "title": "Реакция на бездействие",
+    "description": "Через 10 минут тишины сама пишет случайную милую реплику.",
+    "category": "extra",
+    "default_enabled": True,
+    "guide_title": "Реакция на бездействие",
+    "guide_body": (
+        "Если ты долго ничего не пишешь (по умолчанию 10 минут), помощница сама подаст голос короткой милой репликой "
+        "(без обращения к DeepSeek), чтобы рабочий стол оставался живым."
+    ),
+    "settings": [
+        {
+            "key": "idle_timeout_min",
+            "label": "Писать реплику через (минут тишины)",
+            "type": "choice",
+            "default": 10,
+            "options": [(5, "5 минут"), (10, "10 минут"), (15, "15 минут"), (20, "20 минут"), (30, "30 минут"), (60, "60 минут")],
+        }
+    ],
+}
+
 
 class IdleChatTracker:
     def __init__(self, max_nudges_per_afk: int = 2):

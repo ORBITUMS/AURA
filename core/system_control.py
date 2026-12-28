@@ -8,13 +8,26 @@ import tempfile
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
 
 import config
-from config import MUSIC_DIR
+from config import (
+    BASE_DIR,
+    GOOGLE_AI_SEARCH_URL,
+    MEMORY_FILE,
+    MEMORY_OLD_FILE,
+    MUSIC_DIR,
+    NOTES_FILE,
+    RVC_DIR,
+    SETTINGS_FILE,
+    SPRITES_DIR,
+    TIMERS_FILE,
+    USER_MODULES_DIR,
+)
 from core.settings import load_settings, update_settings
 
 IS_WINDOWS = sys.platform == "win32"
@@ -117,6 +130,10 @@ class SystemController:
         self._lock = threading.Lock()
         self._tracks: list[Path] = []
         self._index: int = 0
+        self._sc_queue: list[tuple[str, str]] = []
+        self._sc_index: int = 0
+        self._sc_active: bool = False
+        self._sc_fast_fails: int = 0
         self._proc: subprocess.Popen | None = None
         self._yt_proc: subprocess.Popen | None = None
         self._paused: bool = False
@@ -149,7 +166,6 @@ class SystemController:
 
     def _apply_live_volume(self, volume: int) -> None:
         """Меняет громкость прямо во время воспроизведения (SoundCloud, YouTube, музыка)."""
-        # 1. Живая смена громкости в mpv через Unix IPC-сокет
         if not IS_WINDOWS and self._mpv_ipc and Path(self._mpv_ipc).exists():
             try:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -162,7 +178,6 @@ class SystemController:
             except Exception as e:
                 print(f"[Music] mpv IPC недоступен: {e}")
 
-        # 2. Резерв для Linux (PulseAudio / PipeWire-Pulse): ищем поток по PID или имени бинарника ffplay/mpv
         if sys.platform.startswith("linux") and self._proc and self._proc.poll() is None:
             pactl = shutil.which("pactl")
             if pactl:
@@ -338,6 +353,160 @@ class SystemController:
             return
         webbrowser.open(url)
 
+    def _open_google_ai_search(self, query: str) -> tuple[bool, str]:
+        q = query.strip()
+        if not q:
+            return False, "Не указан поисковый запрос для Google."
+        encoded = urllib.parse.quote_plus(q)
+        url = GOOGLE_AI_SEARCH_URL.format(query=encoded)
+        self._open_url(url)
+        return True, f"Открыла Google AI-поиск: {q}"
+
+    def _open_saved_url(self, raw_url: str) -> tuple[bool, str]:
+        clean = raw_url.strip().strip("<>\"'«»")
+        if not clean:
+            return False, "Не указана ссылка для открытия."
+        if not re.match(r"^https?://", clean, flags=re.IGNORECASE):
+            if "://" in clean:
+                return False, "Можно открывать только веб-ссылки (http/https)."
+            clean = "https://" + clean
+        parsed = urllib.parse.urlparse(clean)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            return False, f"Некорректная ссылка: {raw_url}"
+        self._open_url(clean)
+        return True, f"Открыла ссылку: {clean}"
+
+    def _open_path_native(self, target: Path) -> None:
+        if IS_WINDOWS:
+            os.startfile(str(target))
+        elif sys.platform == "darwin":
+            subprocess.Popen(
+                ["open", str(target)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **_popen_kwargs(hide_window=True, detached=True),
+            )
+        elif self._xdg_open:
+            subprocess.Popen(
+                [self._xdg_open, str(target)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **_popen_kwargs(hide_window=True, detached=True),
+            )
+        else:
+            webbrowser.open(target.resolve().as_uri())
+
+    def _resolve_file_target(self, raw_target: str) -> Path | None:
+        clean = raw_target.strip().strip("\"'«»<>")
+        if not clean:
+            return None
+
+        low = clean.lower()
+        builtin_aliases: dict[str, Path] = {
+            "memory": MEMORY_FILE,
+            "memory.json": MEMORY_FILE,
+            "память": MEMORY_FILE,
+            "своя память": MEMORY_FILE,
+            "свою память": MEMORY_FILE,
+            "мемори": MEMORY_FILE,
+            "memory_old": MEMORY_OLD_FILE,
+            "memory_old.json": MEMORY_OLD_FILE,
+            "old memory": MEMORY_OLD_FILE,
+            "архив памяти": MEMORY_OLD_FILE,
+            "старая память": MEMORY_OLD_FILE,
+            "notes": NOTES_FILE,
+            "notes.json": NOTES_FILE,
+            "заметки": NOTES_FILE,
+            "дела": NOTES_FILE,
+            "timers": TIMERS_FILE,
+            "timers.json": TIMERS_FILE,
+            "таймеры": TIMERS_FILE,
+            "settings": SETTINGS_FILE,
+            "settings.json": SETTINGS_FILE,
+            "настройки": SETTINGS_FILE,
+            "rvc": RVC_DIR,
+            "голоса": RVC_DIR,
+            "music": MUSIC_DIR,
+            "музыка": MUSIC_DIR,
+            "sprites": SPRITES_DIR,
+            "спрайты": SPRITES_DIR,
+            "custom": USER_MODULES_DIR,
+            "модули": USER_MODULES_DIR,
+            "aura": BASE_DIR,
+            "проект": BASE_DIR,
+        }
+        if low in builtin_aliases:
+            return builtin_aliases[low]
+
+        expanded = Path(os.path.expandvars(clean)).expanduser()
+        if expanded.exists():
+            return expanded
+
+        rel_base = BASE_DIR / clean
+        if rel_base.exists():
+            return rel_base
+
+        # Поиск по сохранённым путям в memory.json
+        try:
+            from core.memory import find_saved_paths
+
+            saved = find_saved_paths(clean, max_results=3)
+            for _idx, _fact, saved_path in saved:
+                cand = Path(os.path.expandvars(saved_path)).expanduser()
+                if cand.exists():
+                    return cand
+        except Exception:
+            pass
+
+        # Быстрый поиск по домашним папкам (Рабочий стол, Документы, Загрузки)
+        home = Path.home()
+        for folder_name in ("Desktop", "Рабочий стол", "Documents", "Документы", "Downloads", "Загрузки"):
+            folder = home / folder_name
+            if not folder.is_dir():
+                continue
+            direct = folder / clean
+            if direct.exists():
+                return direct
+            try:
+                for entry in folder.iterdir():
+                    if low in entry.name.lower():
+                        return entry
+            except Exception:
+                pass
+        return None
+
+    def _open_file(self, raw_target: str) -> tuple[bool, str]:
+        target = self._resolve_file_target(raw_target)
+        if target is None:
+            return False, f"Не нашла файл или папку «{raw_target}». Укажи точный путь, и я запомню его!"
+
+        # Если запрошен встроенный json-файл, которого ещё нет — создаём аккуратно
+        if target == MEMORY_FILE:
+            from core.memory import ensure_memory_file
+
+            ensure_memory_file()
+        elif target == NOTES_FILE and not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("[]", encoding="utf-8")
+        elif target == MEMORY_OLD_FILE and not target.exists():
+            return False, "Архив памяти memory_old.json пока пуст."
+
+        try:
+            resolved = target.resolve()
+            self._open_path_native(resolved)
+            # Сохраняем пользовательский путь в память (если это не внутренний файл проекта)
+            try:
+                is_internal = BASE_DIR.resolve() in resolved.parents or resolved == BASE_DIR.resolve()
+            except Exception:
+                is_internal = False
+            if not is_internal:
+                from core.memory import add_fact
+
+                add_fact(f"Путь к файлу «{resolved.name}»: {resolved}")
+            return True, f"Открыла: {resolved.name}"
+        except Exception as e:
+            return False, f"Не удалось открыть «{target}»: {e}"
+
     def _find_vscode(self) -> str | None:
         if IS_WINDOWS:
             found = shutil.which("code.cmd") or shutil.which("code")
@@ -449,7 +618,6 @@ class SystemController:
             else "18/best[ext=mp4][height<=720][vcodec!=none][acodec!=none]/best[height<=720]/best"
         )
 
-        # Пайп yt-dlp -> player полностью исключает ошибку 403 Forbidden (YouTube проверяет заголовки/куки)
         yt_cmd = [
             sys.executable,
             "-m",
@@ -538,29 +706,119 @@ class SystemController:
         threading.Thread(target=_watch_pipe, args=(yt_proc, player_proc), daemon=True).start()
         return True, f"Включила: {title}"
 
-    def _play_soundcloud(self, query: str) -> tuple[bool, str]:
-        from modules.soundcloud import build_search_url, search_soundcloud
+    @staticmethod
+    def _clean_sc_query_and_count(raw_query: str) -> tuple[str, int]:
+        """Извлекает желаемое кол-во треков (если указано) и чистит мусорные слова из поискового запроса SoundCloud."""
+        parts = [p.strip() for p in raw_query.split("|")]
+        q = parts[0] if parts else ""
+        count = 15
 
-        q = query.strip()
-        if not q:
-            return False, "Не указан запрос для SoundCloud."
+        if len(parts) > 1 and parts[1].isdigit():
+            count = max(3, min(25, int(parts[1])))
 
-        title, webpage_url, _stream_url = search_soundcloud(q)
-        if not webpage_url:
-            self._open_url(build_search_url(q))
-            return True, f"Открыла поиск SoundCloud: {q}"
+        m_cnt = re.search(
+            r"\b(\d{1,2})\s*(?:tracks?|songs?|трек\w*|пес\w*|композиц\w*|штук\w*)\b",
+            q,
+            flags=re.IGNORECASE,
+        )
+        if m_cnt:
+            count = max(3, min(25, int(m_cnt.group(1))))
+            q = (q[:m_cnt.start()] + " " + q[m_cnt.end():]).strip()
 
-        title = title or q
+        q = re.sub(
+            r"\b(?:разных|подборк\w*|на\s+свой\s+выбор|плейлист\w*|playlist|mix|tracks?|songs?|трек\w*|пес\w*)\b",
+            " ",
+            q,
+            flags=re.IGNORECASE,
+        )
+        q = re.sub(r"\s+", " ", q).strip(" ,.-|")
+        return q or raw_query.strip(), count
+
+    def _run_sc_ytdlp_search(self, query: str, count: int) -> list[tuple[str, str]]:
+        tracks: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        try:
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "yt_dlp",
+                    "--flat-playlist",
+                    "--no-warnings",
+                    "--print",
+                    "%(title)s\t%(webpage_url)s",
+                    f"scsearch{count}:{query}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=22,
+                check=False,
+                **_popen_kwargs(hide_window=True),
+            )
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    if "\t" not in line:
+                        continue
+                    t, u = line.split("\t", 1)
+                    t = t.strip()
+                    u = u.strip()
+                    if u.startswith("http") and "api.soundcloud.com" not in u and u not in seen:
+                        seen.add(u)
+                        tracks.append((t or query, u))
+        except Exception as e:
+            print(f"[SoundCloud queue] Ошибка поиска ({query}): {e}")
+        return tracks
+
+    def _search_soundcloud_queue(self, query: str, count: int = 15) -> list[tuple[str, str]]:
+        """Ищет подборку треков SoundCloud; при пустом ответе автоматически упрощает длинный запрос."""
+        words = query.split()
+        candidates = [query]
+        if len(words) > 3:
+            candidates.append(" ".join(words[:3]))
+        if len(words) > 2:
+            candidates.append(" ".join(words[:2]))
+        if len(words) > 1:
+            candidates.append(words[0])
+
+        seen_q: set[str] = set()
+        for cand in candidates:
+            cand_low = cand.lower().strip()
+            if not cand_low or cand_low in seen_q:
+                continue
+            seen_q.add(cand_low)
+            tracks = self._run_sc_ytdlp_search(cand, count=count)
+            if tracks:
+                return tracks
+
+        try:
+            from modules.soundcloud import search_soundcloud
+
+            title, webpage_url, _stream = search_soundcloud(candidates[-1])
+            if webpage_url:
+                return [(title or candidates[-1], webpage_url)]
+        except Exception:
+            pass
+        return []
+
+    def _start_sc_index_locked(self) -> tuple[bool, str]:
+        if not self._sc_queue:
+            self._sc_active = False
+            return False, "Очередь SoundCloud пуста."
+
+        self._sc_index %= len(self._sc_queue)
+        title, webpage_url = self._sc_queue[self._sc_index]
+
         if not self._ffplay:
             self._ffplay = _find_binary("ffplay")
         if not self._mpv:
             self._mpv = _find_binary("mpv")
 
         if not (self._mpv or self._ffplay):
+            self._sc_active = False
             self._open_url(webpage_url)
             return True, f"Включила SoundCloud в браузере: {title}"
 
-        # Пайп yt-dlp -> mpv/ffplay: стабильно играет SoundCloud HLS/MP3 и поддерживает живую громкость
+        # Приоритет прогрессивным HTTP/MP3 потокам — исключает рассинхрон и белый шум от битых HLS-сегментов в пайпе
         yt_cmd = [
             sys.executable,
             "-m",
@@ -569,7 +827,7 @@ class SystemController:
             "--no-warnings",
             "-q",
             "-f",
-            "bestaudio/best",
+            "http_mp3_1_0/bestaudio[ext=mp3][protocol=https]/bestaudio[protocol=https]/bestaudio[ext=mp3]/bestaudio/best",
             "-o",
             "-",
             webpage_url,
@@ -582,6 +840,7 @@ class SystemController:
                 "--no-video",
                 "--no-terminal",
                 "--cache=yes",
+                "--audio-buffer=0.5",
                 *([] if IS_WINDOWS else [f"--input-ipc-server={self._mpv_ipc}"]),
                 f"--volume={self.volume}",
                 f"--force-media-title=AURA SC — {title}",
@@ -600,31 +859,33 @@ class SystemController:
                 "pipe:0",
             ]
 
-        with self._lock:
-            self._manual_stop = True
-            self._kill_proc_locked()
-            self._manual_stop = False
+        self._manual_stop = True
+        self._kill_proc_locked()
+        self._manual_stop = False
+        self._sc_active = True
 
-            yt_proc = subprocess.Popen(
-                yt_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                **_popen_kwargs(hide_window=True),
-            )
-            player_proc = subprocess.Popen(
-                player_cmd,
-                stdin=yt_proc.stdout,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                **_popen_kwargs(hide_window=True),
-            )
-            if yt_proc.stdout:
-                yt_proc.stdout.close()
-            self._yt_proc = yt_proc
-            self._proc = player_proc
+        started_at = time.monotonic()
+        yt_proc = subprocess.Popen(
+            yt_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **_popen_kwargs(hide_window=True),
+        )
+        player_proc = subprocess.Popen(
+            player_cmd,
+            stdin=yt_proc.stdout,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            **_popen_kwargs(hide_window=True),
+        )
+        if yt_proc.stdout:
+            yt_proc.stdout.close()
+        self._yt_proc = yt_proc
+        self._proc = player_proc
 
-        def _watch_sc(yp: subprocess.Popen, pp: subprocess.Popen) -> None:
+        def _watch_sc(yp: subprocess.Popen, pp: subprocess.Popen, t0: float) -> None:
             pp.wait()
+            elapsed = time.monotonic() - t0
             err_p = pp.stderr.read().decode("utf-8", errors="ignore").strip() if pp.stderr else ""
             if yp.poll() is None:
                 try:
@@ -637,13 +898,58 @@ class SystemController:
             if err_p:
                 print(f"[SoundCloud player] {err_p}")
 
-        threading.Thread(target=_watch_sc, args=(yt_proc, player_proc), daemon=True).start()
+            with self._lock:
+                if self._proc is pp and not self._manual_stop and self._sc_active and len(self._sc_queue) > 1:
+                    if elapsed < 2.5:
+                        self._sc_fast_fails += 1
+                    else:
+                        self._sc_fast_fails = 0
+                    if self._sc_fast_fails >= 3:
+                        print("[SoundCloud AutoPlay] Остановлено после 3 быстрых сбоев потока подряд.")
+                        self._sc_active = False
+                        return
+                    self._sc_index = (self._sc_index + 1) % len(self._sc_queue)
+                    ok_next, msg_next = self._start_sc_index_locked()
+                    if ok_next:
+                        print(f"[SoundCloud AutoPlay] {msg_next}")
+
+        threading.Thread(target=_watch_sc, args=(yt_proc, player_proc, started_at), daemon=True).start()
         return True, f"Включила на SoundCloud: {title}"
+
+    def _play_soundcloud(self, query: str) -> tuple[bool, str]:
+        from modules.soundcloud import build_search_url
+
+        clean_q, count = self._clean_sc_query_and_count(query)
+        if not clean_q:
+            return False, "Не указан запрос для SoundCloud."
+
+        queue_tracks = self._search_soundcloud_queue(clean_q, count=count)
+        if not queue_tracks:
+            self._open_url(build_search_url(clean_q))
+            return True, f"Открыла поиск SoundCloud: {clean_q}"
+
+        with self._lock:
+            self._sc_queue = queue_tracks
+            self._sc_index = 0
+            self._sc_fast_fails = 0
+            ok, msg = self._start_sc_index_locked()
+            if ok and len(queue_tracks) > 1:
+                return True, f"{msg} (в очереди ещё {len(queue_tracks) - 1} треков)"
+            return ok, msg
 
     def execute(self, cmd: str) -> tuple[bool, str]:
         parts = [p.strip() for p in cmd.split("|", 1)]
         action = parts[0].lower()
         arg = parts[1] if len(parts) > 1 else ""
+
+        if action == "google_search":
+            return self._open_google_ai_search(arg)
+
+        if action == "open_url":
+            return self._open_saved_url(arg)
+
+        if action == "open_file":
+            return self._open_file(arg)
 
         if action == "yt_play":
             return self._play_youtube(arg)
@@ -687,8 +993,17 @@ class SystemController:
 
                     if action == "music_stop":
                         self._manual_stop = True
+                        self._sc_active = False
                         self._kill_proc_locked()
                         return True, "Выключила."
+
+                    if self._sc_active and self._sc_queue:
+                        if action == "music_next":
+                            self._sc_index = (self._sc_index + 1) % len(self._sc_queue)
+                            return self._start_sc_index_locked()
+                        if action == "music_prev":
+                            self._sc_index = (self._sc_index - 1) % len(self._sc_queue)
+                            return self._start_sc_index_locked()
 
                 if not self._tracks or (
                     not proc_running and action in ("music_pause", "music_next", "music_prev", "music_stop")

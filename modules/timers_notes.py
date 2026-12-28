@@ -11,6 +11,28 @@ from typing import Any
 from config import NOTES_FILE, TIMERS_FILE
 from core.prompts import get_timer_done_phrase
 
+MODULE_META = {
+    "id": "timers_notes",
+    "title": "Таймеры, напоминалки и заметки",
+    "description": "Локальные таймеры без DeepSeek, список дел на день и напоминания раз в час.",
+    "category": "extra",
+    "default_enabled": True,
+    "guide_title": "Таймеры и заметки",
+    "guide_body": (
+        "Примеры: «поставь таймер на 5 минут пельмени», «запиши дело сдать лабу», «покажи мои дела». "
+        "Таймеры тикают локально без запросов к DeepSeek, а о невыполненных делах она мягко напомнит раз в час."
+    ),
+    "settings": [
+        {
+            "key": "notes_ping_minutes",
+            "label": "Напоминать о делах каждые",
+            "type": "choice",
+            "default": 60,
+            "options": [(15, "15 минут"), (30, "30 минут"), (60, "60 минут"), (120, "120 минут")],
+        }
+    ],
+}
+
 _lock = threading.Lock()
 _RE_PART = re.compile(
     r"(\d+(?:[.,]\d+)?)\s*(h|hr|hrs|ч|час\w*|m|min|мин\w*|s|sec|сек\w*)?",
@@ -58,7 +80,6 @@ def parse_duration_seconds(raw: str) -> tuple[int, str]:
         elif unit.startswith(("s", "с")):
             total_sec += val
         else:
-            # Без единицы измерения по умолчанию считаем минуты
             total_sec += val * 60
 
     if not matched_any:
@@ -81,8 +102,6 @@ def format_duration(seconds: int) -> str:
         parts.append(f"{s} сек")
     return " ".join(parts) or "0 сек"
 
-
-# --- Таймеры ---
 
 def add_timer(duration_raw: str, label: str = "") -> tuple[bool, str]:
     seconds, readable = parse_duration_seconds(duration_raw)
@@ -140,8 +159,6 @@ def poll_due_timers() -> list[tuple[str, str]]:
         messages.append((emo, phrase))
     return messages
 
-
-# --- Заметки / список дел ---
 
 def load_notes() -> list[dict[str, Any]]:
     with _lock:
@@ -201,7 +218,7 @@ def clear_done_notes() -> int:
         active = [n for n in notes if not n.get("done")]
         removed = len(notes) - len(active)
         if removed:
-            _write_json_atomic(active)
+            _write_json_atomic(NOTES_FILE, active)
         return removed
 
 

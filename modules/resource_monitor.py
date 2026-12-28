@@ -13,6 +13,19 @@ try:
 except ImportError:
     psutil = None
 
+MODULE_META = {
+    "id": "resource_monitor",
+    "title": "Мониторинг ресурсов ПК",
+    "description": "Отображение потребления CPU, RAM и GPU процессом приложения в меню настроек.",
+    "category": "extra",
+    "default_enabled": True,
+    "guide_title": "Мониторинг ресурсов ПК",
+    "guide_body": (
+        "В окне настроек на вкладке «Общие» в реальном времени показывается нагрузка AURA на CPU, RAM и GPU "
+        "(для полной статистики нужен пакет psutil)."
+    ),
+}
+
 IS_WINDOWS = sys.platform == "win32"
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
 
@@ -42,7 +55,6 @@ class ResourceMonitor:
         return None
 
     def _read_gpu_usage(self) -> str | None:
-        # 1. NVIDIA (Linux + Windows)
         nvidia_smi = shutil.which("nvidia-smi")
         if nvidia_smi:
             try:
@@ -71,7 +83,6 @@ class ResourceMonitor:
             except Exception:
                 pass
 
-        # 2. AMD / Intel на Linux (sysfs)
         if sys.platform.startswith("linux"):
             for busy_file in sorted(Path("/sys/class/drm").glob("card*/device/gpu_busy_percent")):
                 try:

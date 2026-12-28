@@ -1,9 +1,12 @@
-"""Отдельное окно пошаговой инструкции по запуску и настройке модулей AURA 5.0."""
+"""Окно пошаговой инструкции AURA 5.6: темы слева в столбик, кнопки Назад/Далее слева, автоподключение модулей."""
 
-from PyQt6.QtCore import Qt
+from html import escape
+
+from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, Qt
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -13,7 +16,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from config import CREDITS_COMPANIES
+from config import APP_VERSION, CREDITS_COMPANIES
+from core.module_manager import get_enabled_module_guides
 
 _FONT_STACK = "'SF Pro Text', 'Segoe UI', -apple-system, 'Inter', 'Ubuntu', sans-serif"
 
@@ -23,17 +27,34 @@ QWidget#GuideRoot {{
     color: #F5F5F7;
     font-family: {_FONT_STACK};
 }}
+QFrame#Sidebar {{
+    background-color: #242426;
+    border-right: 1px solid rgba(255, 255, 255, 18);
+}}
 QLabel {{
     color: #E5E5EA;
     background: transparent;
 }}
-QLabel#TopNotice {{
-    background-color: rgba(10, 132, 255, 36);
-    border: 1px solid rgba(10, 132, 255, 110);
-    border-radius: 10px;
-    padding: 10px 14px;
+QLabel#SideBrand {{
+    font-size: 16px;
+    font-weight: 700;
     color: #FFFFFF;
-    font-size: 13px;
+    padding: 4px 8px;
+}}
+QLabel#SideSection {{
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #8E8E93;
+    padding: 8px 10px 2px 10px;
+    letter-spacing: 0.5px;
+}}
+QLabel#TopNotice {{
+    background-color: rgba(10, 132, 255, 34);
+    border: 1px solid rgba(10, 132, 255, 105);
+    border-radius: 10px;
+    padding: 9px 14px;
+    color: #FFFFFF;
+    font-size: 12.5px;
     font-weight: 700;
 }}
 QLabel#Title {{
@@ -46,13 +67,21 @@ QLabel#CardTitle {{
     font-weight: 700;
     color: #FFFFFF;
 }}
+QLabel#CustomBadge {{
+    background-color: rgba(255, 126, 179, 40);
+    color: #FF9ECD;
+    border-radius: 6px;
+    padding: 2px 7px;
+    font-size: 10.5px;
+    font-weight: 600;
+}}
 QLabel#Body {{
     font-size: 12.5px;
     color: #D1D1D6;
     line-height: 1.45;
 }}
 QLabel#Credits {{
-    font-size: 11px;
+    font-size: 10.5px;
     color: #636366;
 }}
 QFrame#Card {{
@@ -60,46 +89,48 @@ QFrame#Card {{
     border: 1px solid rgba(255, 255, 255, 22);
     border-radius: 14px;
 }}
-QFrame#SegmentedBar {{
-    background-color: #2C2C2E;
-    border: 1px solid rgba(255, 255, 255, 18);
-    border-radius: 10px;
-}}
-QPushButton.SegBtn {{
+QPushButton.NavBtn {{
     background: transparent;
-    color: #AEAEB2;
+    color: #D1D1D6;
     border: none;
-    border-radius: 8px;
+    border-radius: 9px;
     padding: 7px 12px;
-    font-size: 12px;
+    text-align: left;
+    font-size: 12.5px;
+    font-weight: 500;
+}}
+QPushButton.NavBtn:hover {{
+    background-color: rgba(255, 255, 255, 16);
+    color: #FFFFFF;
+}}
+QPushButton.NavBtn:checked {{
+    background-color: #0A84FF;
+    color: #FFFFFF;
     font-weight: 600;
-}}
-QPushButton.SegBtn:checked {{
-    background-color: #48484A;
-    color: #FFFFFF;
-}}
-QPushButton.SegBtn:hover:!checked {{
-    color: #FFFFFF;
 }}
 QPushButton#MacPrimary {{
     background-color: #0A84FF;
     color: #FFFFFF;
     border: none;
-    border-radius: 10px;
-    padding: 8px 18px;
-    font-size: 13px;
+    border-radius: 9px;
+    padding: 7px 14px;
+    font-size: 12.5px;
     font-weight: 600;
 }}
 QPushButton#MacPrimary:hover {{
     background-color: #2894FF;
 }}
+QPushButton#MacPrimary:disabled, QPushButton#MacSecondary:disabled {{
+    opacity: 0.4;
+    color: #636366;
+}}
 QPushButton#MacSecondary {{
     background-color: #3A3A3C;
     color: #F5F5F7;
     border: 1px solid rgba(255, 255, 255, 20);
-    border-radius: 10px;
-    padding: 8px 16px;
-    font-size: 13px;
+    border-radius: 9px;
+    padding: 7px 14px;
+    font-size: 12.5px;
 }}
 QPushButton#MacSecondary:hover {{
     background-color: #48484A;
@@ -127,17 +158,24 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
 """
 
 
-def _make_card(title: str, html_body: str) -> QFrame:
+def _make_card(title: str, html_body: str, badge_text: str = "") -> QFrame:
     card = QFrame()
     card.setObjectName("Card")
     lay = QVBoxLayout(card)
     lay.setContentsMargins(16, 13, 16, 13)
     lay.setSpacing(6)
 
+    head = QHBoxLayout()
+    head.setSpacing(8)
     t = QLabel(title)
     t.setObjectName("CardTitle")
     t.setWordWrap(True)
-    lay.addWidget(t)
+    head.addWidget(t, stretch=1)
+    if badge_text:
+        b_lbl = QLabel(badge_text)
+        b_lbl.setObjectName("CustomBadge")
+        head.addWidget(b_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
+    lay.addLayout(head)
 
     b = QLabel(html_body)
     b.setObjectName("Body")
@@ -148,7 +186,16 @@ def _make_card(title: str, html_body: str) -> QFrame:
     return card
 
 
-def _wrap_scroll(cards: list[QFrame]) -> QScrollArea:
+def _wrap_topic_page(topic_title: str, cards: list[QFrame]) -> QWidget:
+    page = QWidget()
+    root = QVBoxLayout(page)
+    root.setContentsMargins(0, 0, 0, 0)
+    root.setSpacing(10)
+
+    hdr = QLabel(topic_title)
+    hdr.setObjectName("Title")
+    root.addWidget(hdr)
+
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     box = QWidget()
@@ -159,130 +206,288 @@ def _wrap_scroll(cards: list[QFrame]) -> QScrollArea:
         lay.addWidget(c)
     lay.addStretch()
     scroll.setWidget(box)
-    return scroll
+    root.addWidget(scroll, stretch=1)
+    return page
 
 
 class GuideWindow(QWidget):
-    """Отдельное немодальное окно инструкции: можно держать открытым рядом с AURA и идти по шагам."""
+    """Окно инструкции в стиле macOS: темы слева в столбик, кнопки Назад/Далее слева, плавные переходы."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("GuideRoot")
-        self.setWindowTitle("AURA 5.0 — Пошаговая инструкция")
-        self.setMinimumSize(580, 600)
-        self.resize(620, 660)
+        self.setWindowTitle(f"AURA {APP_VERSION} — Пошаговая инструкция")
+        self.setMinimumSize(840, 600)
+        self.resize(900, 660)
         self.setStyleSheet(_GUIDE_STYLE)
-        self._tab_buttons: list[QPushButton] = []
+
+        self._nav_items: list[tuple[str, QPushButton, QWidget]] = []
+        self._dynamic_modules: dict[str, tuple[QPushButton, QWidget, QPropertyAnimation]] = {}
+        self._page_anim: QPropertyAnimation | None = None
+
         self._build_ui()
+        self.refresh_modules(animated=False)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.refresh_modules(animated=True)
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(20, 18, 20, 14)
-        root.setSpacing(12)
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # Самая верхняя строка жирным шрифтом
-        top_notice = QLabel("Инструкция всегда доступна в самом низу настроек (ПКМ → Настройки → Инструкция)!")
-        top_notice.setObjectName("TopNotice")
-        top_notice.setWordWrap(True)
-        top_notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        root.addWidget(top_notice)
+        # --- Левая боковая панель с темами в столбик ---
+        sidebar = QFrame()
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(285)
+        s_lay = QVBoxLayout(sidebar)
+        s_lay.setContentsMargins(12, 16, 12, 14)
+        s_lay.setSpacing(6)
 
-        title = QLabel("Как настроить AURA 5.0 шаг за шагом")
-        title.setObjectName("Title")
-        root.addWidget(title)
+        brand = QLabel(f"Инструкция {APP_VERSION}")
+        brand.setObjectName("SideBrand")
+        s_lay.addWidget(brand)
 
-        # Сегментированная панель в стиле macOS
-        seg_bar = QFrame()
-        seg_bar.setObjectName("SegmentedBar")
-        seg_lay = QHBoxLayout(seg_bar)
-        seg_lay.setContentsMargins(4, 4, 4, 4)
-        seg_lay.setSpacing(4)
+        self._nav_group = QButtonGroup(self)
+        self._nav_group.setExclusive(True)
 
-        self._tab_group = QButtonGroup(self)
-        self._tab_group.setExclusive(True)
-        tabs = [
-            "1. Первый запуск",
-            "2. Голос и RVC",
-            "3. Все модули",
-            "4. Кнопки и команды",
-        ]
-        for idx, name in enumerate(tabs):
-            btn = QPushButton(name)
-            btn.setCheckable(True)
-            btn.setProperty("class", "SegBtn")
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            if idx == 0:
-                btn.setChecked(True)
-            btn.clicked.connect(lambda _c, i=idx: self._select_tab(i))
-            self._tab_group.addButton(btn, idx)
-            self._tab_buttons.append(btn)
-            seg_lay.addWidget(btn)
-        root.addWidget(seg_bar)
-
-        # Страницы
         self.stack = QStackedWidget()
-        self.stack.addWidget(self._build_step1_page())
-        self.stack.addWidget(self._build_step2_page())
-        self.stack.addWidget(self._build_step3_page())
-        self.stack.addWidget(self._build_step4_page())
-        root.addWidget(self.stack, stretch=1)
+        self._stack_opacity = QGraphicsOpacityEffect(self.stack)
+        self._stack_opacity.setOpacity(1.0)
+        self.stack.setGraphicsEffect(self._stack_opacity)
 
-        # Навигация по шагам
-        nav = QHBoxLayout()
-        nav.setSpacing(10)
+        nav_scroll = QScrollArea()
+        nav_scroll.setWidgetResizable(True)
+        nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        nav_container = QWidget()
+        self._nav_lay = QVBoxLayout(nav_container)
+        self._nav_lay.setContentsMargins(0, 2, 2, 4)
+        self._nav_lay.setSpacing(3)
+
+        base_sec = QLabel("ОСНОВНОЕ")
+        base_sec.setObjectName("SideSection")
+        self._nav_lay.addWidget(base_sec)
+
+        base_topics = [
+            ("step1", "1. Первый запуск", self._build_step1_page()),
+            ("step2", "2. Голос и RVC", self._build_step2_page()),
+            ("step4", "3. Кнопки и команды", self._build_step4_page()),
+            ("step5", "4. Свои модули (+)", self._build_custom_dev_page()),
+        ]
+        for idx, (tid, title, page) in enumerate(base_topics):
+            self._append_nav_topic(tid, title, page, checked=(idx == 0))
+
+        self._mod_sec_lbl = QLabel("АКТИВНЫЕ МОДУЛИ")
+        self._mod_sec_lbl.setObjectName("SideSection")
+        self._nav_lay.addWidget(self._mod_sec_lbl)
+
+        self._nav_lay.addStretch()
+        nav_scroll.setWidget(nav_container)
+        s_lay.addWidget(nav_scroll, stretch=1)
+
+        # Кнопки Назад и Далее — слева внизу!
+        nav_btns = QHBoxLayout()
+        nav_btns.setSpacing(6)
 
         self.prev_btn = QPushButton("← Назад")
         self.prev_btn.setObjectName("MacSecondary")
         self.prev_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.prev_btn.clicked.connect(self._on_prev)
-        nav.addWidget(self.prev_btn)
-
-        nav.addStretch()
+        nav_btns.addWidget(self.prev_btn, stretch=1)
 
         self.next_btn = QPushButton("Далее →")
         self.next_btn.setObjectName("MacPrimary")
         self.next_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.next_btn.clicked.connect(self._on_next)
-        nav.addWidget(self.next_btn)
+        nav_btns.addWidget(self.next_btn, stretch=1)
+        s_lay.addLayout(nav_btns)
 
         close_btn = QPushButton("Закрыть")
         close_btn.setObjectName("MacSecondary")
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.clicked.connect(self.hide)
-        nav.addWidget(close_btn)
-        root.addLayout(nav)
+        s_lay.addWidget(close_btn)
 
-        credits = QLabel(f"Powered by {'  •  '.join(CREDITS_COMPANIES)}")
+        credits = QLabel("  •  ".join(CREDITS_COMPANIES))
         credits.setObjectName("Credits")
         credits.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        root.addWidget(credits)
+        s_lay.addWidget(credits)
+
+        # --- Правая область контента ---
+        right_panel = QWidget()
+        r_lay = QVBoxLayout(right_panel)
+        r_lay.setContentsMargins(22, 18, 22, 18)
+        r_lay.setSpacing(12)
+
+        top_notice = QLabel("Инструкция всегда доступна в самом низу настроек (ПКМ → Настройки → Инструкция)!")
+        top_notice.setObjectName("TopNotice")
+        top_notice.setWordWrap(True)
+        top_notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        r_lay.addWidget(top_notice)
+
+        r_lay.addWidget(self.stack, stretch=1)
+
+        root.addWidget(sidebar)
+        root.addWidget(right_panel, stretch=1)
 
         self._sync_nav_buttons()
 
-    def _select_tab(self, index: int) -> None:
-        self.stack.setCurrentIndex(index)
-        if 0 <= index < len(self._tab_buttons):
-            self._tab_buttons[index].setChecked(True)
-        self._sync_nav_buttons()
+    def _append_nav_topic(self, topic_id: str, title: str, page: QWidget, checked: bool = False) -> QPushButton:
+        self.stack.addWidget(page)
+        btn = QPushButton(title)
+        btn.setCheckable(True)
+        btn.setProperty("class", "NavBtn")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setChecked(checked)
+        btn.clicked.connect(lambda _c, w=page: self._select_page(w))
+        self._nav_group.addButton(btn)
+        self._nav_lay.addWidget(btn)
+        self._nav_items.append((topic_id, btn, page))
+        return btn
+
+    def _visible_items(self) -> list[tuple[str, QPushButton, QWidget]]:
+        return [(tid, btn, pg) for tid, btn, pg in self._nav_items if btn.isVisible()]
+
+    def _select_page(self, target_page: QWidget) -> None:
+        idx = self.stack.indexOf(target_page)
+        if idx < 0:
+            return
+        for _tid, btn, pg in self._nav_items:
+            if pg is target_page:
+                btn.setChecked(True)
+                break
+
+        if idx == self.stack.currentIndex():
+            self._sync_nav_buttons()
+            return
+
+        if self._page_anim is not None:
+            self._page_anim.stop()
+
+        fade_out = QPropertyAnimation(self._stack_opacity, b"opacity", self)
+        fade_out.setDuration(110)
+        fade_out.setStartValue(self._stack_opacity.opacity())
+        fade_out.setEndValue(0.0)
+        fade_out.setEasingCurve(QEasingCurve.Type.InOutQuad)
+
+        def _switch_and_fade_in() -> None:
+            self.stack.setCurrentWidget(target_page)
+            self._sync_nav_buttons()
+            fade_in = QPropertyAnimation(self._stack_opacity, b"opacity", self)
+            fade_in.setDuration(170)
+            fade_in.setStartValue(0.0)
+            fade_in.setEndValue(1.0)
+            fade_in.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._page_anim = fade_in
+            fade_in.start()
+
+        fade_out.finished.connect(_switch_and_fade_in)
+        self._page_anim = fade_out
+        fade_out.start()
 
     def _sync_nav_buttons(self) -> None:
-        idx = self.stack.currentIndex()
-        self.prev_btn.setEnabled(idx > 0)
-        self.next_btn.setEnabled(idx < self.stack.count() - 1)
+        vis = self._visible_items()
+        cur = self.stack.currentWidget()
+        pos = next((i for i, (_tid, _b, pg) in enumerate(vis) if pg is cur), 0)
+        self.prev_btn.setEnabled(pos > 0)
+        self.next_btn.setEnabled(pos < len(vis) - 1)
 
     def _on_prev(self) -> None:
-        idx = self.stack.currentIndex()
-        if idx > 0:
-            self._select_tab(idx - 1)
+        vis = self._visible_items()
+        cur = self.stack.currentWidget()
+        pos = next((i for i, (_tid, _b, pg) in enumerate(vis) if pg is cur), 0)
+        if pos > 0:
+            self._select_page(vis[pos - 1][2])
 
     def _on_next(self) -> None:
-        idx = self.stack.currentIndex()
-        if idx < self.stack.count() - 1:
-            self._select_tab(idx + 1)
+        vis = self._visible_items()
+        cur = self.stack.currentWidget()
+        pos = next((i for i, (_tid, _b, pg) in enumerate(vis) if pg is cur), 0)
+        if pos < len(vis) - 1:
+            self._select_page(vis[pos + 1][2])
 
-    # --- Вкладка 1: Первый запуск ---
+    def refresh_modules(self, animated: bool = True) -> None:
+        """Автоматически добавляет/убирает темы включённых модулей в левом сайдбаре с плавной анимацией."""
+        guides = get_enabled_module_guides()
+        wanted_ids = [g["id"] for g in guides]
+        wanted_set = set(wanted_ids)
 
-    def _build_step1_page(self) -> QScrollArea:
+        # 1. Скрываем/удаляем выключенные модули
+        for mod_id in list(self._dynamic_modules.keys()):
+            if mod_id in wanted_set:
+                continue
+            btn, page, anim = self._dynamic_modules.pop(mod_id)
+            if self.stack.currentWidget() is page and self._nav_items:
+                self._select_page(self._nav_items[0][2])
+
+            self._nav_items = [it for it in self._nav_items if it[0] != mod_id]
+
+            def _cleanup(b=btn, pg=page) -> None:
+                self._nav_lay.removeWidget(b)
+                self._nav_group.removeButton(b)
+                b.deleteLater()
+                self.stack.removeWidget(pg)
+                pg.deleteLater()
+                self._sync_nav_buttons()
+
+            if animated and self.isVisible():
+                anim.stop()
+                try:
+                    anim.finished.disconnect()
+                except Exception:
+                    pass
+                anim.setStartValue(btn.height())
+                anim.setEndValue(0)
+                anim.finished.connect(_cleanup)
+                anim.start()
+            else:
+                _cleanup()
+
+        # 2. Добавляем новые включённые модули перед stretch в левой колонке
+        for g in guides:
+            mod_id = g["id"]
+            if mod_id in self._dynamic_modules:
+                continue
+
+            badge = "Свой модуль" if g.get("category") == "custom" else ""
+            body_html = escape(g["body"]).replace("\n", "<br>")
+            card = _make_card(g["title"], body_html, badge_text=badge)
+            page = _wrap_topic_page(g["title"], [card])
+            self.stack.addWidget(page)
+
+            btn = QPushButton(g["title"])
+            btn.setCheckable(True)
+            btn.setProperty("class", "NavBtn")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c, w=page: self._select_page(w))
+            self._nav_group.addButton(btn)
+
+            insert_pos = max(0, self._nav_lay.count() - 1)
+            self._nav_lay.insertWidget(insert_pos, btn)
+            self._nav_items.append((mod_id, btn, page))
+
+            anim = QPropertyAnimation(btn, b"maximumHeight", self)
+            anim.setDuration(220)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._dynamic_modules[mod_id] = (btn, page, anim)
+
+            if animated and self.isVisible():
+                btn.setMaximumHeight(0)
+                btn.show()
+                anim.setStartValue(0)
+                anim.setEndValue(36)
+                anim.start()
+            else:
+                btn.setMaximumHeight(36)
+                btn.show()
+
+        self._mod_sec_lbl.setVisible(len(self._dynamic_modules) > 0)
+        self._sync_nav_buttons()
+
+    # --- Базовые страницы ---
+
+    def _build_step1_page(self) -> QWidget:
         cards = [
             _make_card(
                 "Шаг 1. Войди в аккаунт DeepSeek",
@@ -298,20 +503,19 @@ class GuideWindow(QWidget):
             _make_card(
                 "Шаг 3. Скрой браузер в фон",
                 "Когда вход в DeepSeek (и Telegram) завершён:<br>"
-                "Нажми <b>ПКМ по персонажу → Настройки → Показывать браузер (Chromium)</b> и сними галочку.<br>"
+                "Нажми <b>ПКМ по персонажу → Настройки → Экран и Интерфейс → Показывать браузер (Chromium)</b> и выключи тумблер.<br>"
                 "Браузер уйдёт в тихий фоновый режим, а на экране останется только оверлей AURA.",
             ),
             _make_card(
-                "Шаг 4. Где включать модули и менять имя",
-                "Все модули подключаются в любой момент через <b>ПКМ → Настройки → Модули (AURA 5.0)</b>.<br>"
-                "Сменить имя помощницы можно через <b>ПКМ → Настройки → Сменить имя</b> — или просто попроси её об этом в чате!",
+                "Шаг 4. Права управления и самостоятельные модули",
+                "В мастере запуска и в <b>Настройки → Общие</b> можно выбрать, кто управляет помощницей: "
+                "<b>Только хозяин</b> (не реагирует на <code>//выкл</code> и <code>//статистика</code> от других) или <b>Все собеседники</b>.<br>"
+                "Любые модули подключаются в <b>Настройки → Модули</b> (а свои — через кнопку <b>+</b>) и сами появляются в левом списке этой инструкции.",
             ),
         ]
-        return _wrap_scroll(cards)
+        return _wrap_topic_page("1. Первый запуск", cards)
 
-    # --- Вкладка 2: Голос и RVC ---
-
-    def _build_step2_page(self) -> QScrollArea:
+    def _build_step2_page(self) -> QWidget:
         cards = [
             _make_card(
                 "Обычный голос (Silero TTS)",
@@ -330,89 +534,70 @@ class GuideWindow(QWidget):
                 "Для работы RVC нужен файл <code>rmvpe.pt</code> в корне папки AURA — при первом запуске RVC скачает его автоматически (около 180 МБ). Распаковывать его не нужно.",
             ),
         ]
-        return _wrap_scroll(cards)
+        return _wrap_topic_page("2. Голос и RVC", cards)
 
-    # --- Вкладка 3: Подробно про каждый модуль ---
-
-    def _build_step3_page(self) -> QScrollArea:
+    def _build_step4_page(self) -> QWidget:
         cards = [
             _make_card(
-                "Базовые модули (взаимоисключающие)",
-                "• <b>DeepSeek Web (Chromium)</b> — основной бесплатный движок через браузер. Работает по умолчанию.<br>"
-                "• <b>Своя LLM + свой API голоса</b> — заглушка для подключения собственных API-ключей в будущих версиях.",
+                "Очередь запросов и кнопки под персонажем",
+                "• <b>Очередь запросов</b> — если отправить сообщение, пока она ещё думает, оно встанет в очередь (слева от поля ввода загорится значок таймера).<br>"
+                "• <b>Микрофон</b> — голосовой ввод.<br>"
+                "• <b>Глазик</b> — мгновенно показать текущий экран.<br>"
+                "• <b>Фотоаппарат</b> — скриншот с обратным отсчётом (1–10 сек).",
             ),
             _make_card(
-                "Telegram Web",
-                "<b>Что делает:</b> читает до 30 сообщений в чатах, отправляет сообщения, умеет общаться в режиме чата (строго через команду, без случайного слива текста) и раз в 3–10 сообщений может кидать <code>@gif</code>, <code>@pic</code>, <code>@vid</code>, <code>@sticker</code> или <code>@wiki</code>.<br>"
-                "<b>Как настроить:</b> войди в Telegram Web (Шаг 2), затем в <b>ПКМ → Настройки → Telegram</b> включи доступ, подпись и автономную отправку по желанию.",
-            ),
-            _make_card(
-                "Голосовой ввод (микрофон) — отдельный модуль",
-                "<b>Что делает:</b> добавляет кнопку микрофона рядом с полем ввода — нажимаешь, говоришь фразу, и она отправляется как текст.<br>"
-                "<b>Как настроить:</b> нужны библиотеки <code>SpeechRecognition</code> и <code>PyAudio</code> (на Linux сначала <code>sudo apt install portaudio19-dev</code>). Включи модуль в <b>Настройки → Модули</b>.",
-            ),
-            _make_card(
-                "Отклик по имени — отдельный модуль",
-                "<b>Что делает:</b> слушает микрофон в фоне и отзывается, когда ты произносишь её текущее имя (например, «Аура, поставь таймер на 5 минут»).<br>"
-                "<b>Как настроить:</b> требует тот же микрофон (`SpeechRecognition` + `PyAudio`). Включается независимо от кнопки микрофона в <b>Настройки → Модули → Отклик по имени</b>.",
-            ),
-            _make_card(
-                "Второй мозг",
-                "<b>Что делает:</b> когда диалог становится длинным (каждые 50, 75 или 100 ответов), открывает вторую вкладку DeepSeek, делает выжимку, переносит важные факты в <code>memory.json</code> и начинает чистый чат без потери памяти.<br>"
-                "<b>Как настроить:</b> включи в <b>Модули</b>, а интервал выбери в <b>Настройки → Память, заметки и мозг → Второй мозг</b>.",
-            ),
-            _make_card(
-                "Таймеры, напоминалки и заметки",
-                "<b>Что делает:</b> ставит локальные таймеры («поставь таймер на 10 минут на чай») — они срабатывают сами без DeepSeek со случайной фразой. Ведёт список дел в <code>notes.json</code> и раз в час мягко напоминает о невыполненных делах.<br>"
-                "<b>Как настроить:</b> включён по умолчанию. Файл дел можно открыть через <b>Память, заметки и мозг → Открыть заметки</b>.",
-            ),
-            _make_card(
-                "Режим стрима (1 мин) и Режим наблюдения",
-                "<b>Что делают:</b> периодически смотрят экран и комментируют происходящее. «Режим стрима» — каждую минуту (для игр/стримов), «Режим наблюдения» — раз в 2–30 минут.<br>"
-                "<b>Как настроить:</b> «Режим стрима» включается в <b>Модули</b>, «Режим наблюдения» — в <b>Экран и интерфейс</b>.",
-            ),
-            _make_card(
-                "SoundCloud и YouTube",
-                "<b>Что делают:</b> включают музыку из папки <code>assets/music/</code>, видео с YouTube и треки с SoundCloud («включи на саундклауд ...»).<br>"
-                "<b>Как настроить:</b> для потокового звука нужны <code>yt-dlp</code> и <code>ffmpeg</code>. На Windows для YouTube рекомендуется плеер «Браузер» (видео сразу запускается).",
-            ),
-            _make_card(
-                "Управление мышью по экрану",
-                "<b>Что делает:</b> рисует поверх скриншота сетку <code>A1..L8</code>, кликает мышкой по нужной ячейке, печатает текст и сама проверяет результат повторным скриншотом.<br>"
-                "<b>Как настроить:</b> нужен <code>pyautogui</code> (и на Linux X11 при ошибке доступа выполни <code>xhost +local:</code>). Включается в <b>Модули</b>.",
-            ),
-            _make_card(
-                "Реакция на бездействие, Мониторинг ресурсов и UNO",
-                "• <b>Реакция на бездействие:</b> через 10 минут тишины напишет случайную милую фразу (без DeepSeek).<br>"
-                "• <b>Мониторинг ресурсов:</b> показывает расход CPU, RAM и GPU в самом верху меню <b>Настройки</b> (требует <code>psutil</code>).<br>"
-                "• <b>UNO:</b> зарезервированный слот под будущий расширенный модуль.",
-            ),
-        ]
-        return _wrap_scroll(cards)
-
-    # --- Вкладка 4: Кнопки и команды ---
-
-    def _build_step4_page(self) -> QScrollArea:
-        cards = [
-            _make_card(
-                "Кнопки под персонажем",
-                "• <b>Поле ввода + Enter</b> — обычное сообщение.<br>"
-                "• <b>Микрофон</b> — голосовой ввод (если включён модуль <i>Голосовой ввод</i>).<br>"
-                "• <b>Белый глазик</b> — мгновенно показать текущий экран.<br>"
-                "• <b>Красный глазик</b> — скриншот с обратным отсчётом (1–10 сек, меняется в <b>Экран и интерфейс</b>). Успеешь свернуть окно или открыть игру!",
-            ),
-            _make_card(
-                "Большое боковое окно и двойная память",
-                "• Если спросить что-то подробное или длинное, рядом с персонажем откроется <b>боковое окно</b> с копированием текста (сторону можно менять кнопкой <code>⇄</code>).<br>"
-                "• При нажатии <b>Новый чат</b> старая память не пропадает — она сохраняется в архив <code>memory_old.json</code>, откуда её всегда можно восстановить.",
+                "Открытие файлов, Google AI-поиск и ссылки",
+                "• Напиши <i>«открой свою память»</i>, <i>«открой memory_old.json»</i> или любой путь к файлу/папке — она откроет его системно (Windows и Linux) и запомнит путь в памяти.<br>"
+                "• Напиши <i>«загугли ...»</i> — откроется <b>Google AI Mode</b>.<br>"
+                "• Скажи <i>«запомни мой TikTok: https://...»</i>, а потом <i>«открой мой тик ток»</i> — откроет ссылку из памяти.",
             ),
             _make_card(
                 "Полезные команды в чате",
                 "• <code>//выкл</code> — попрощаться и закрыть программу.<br>"
                 "• <code>//стоп</code> — остановить музыку и выйти из режима общения в Telegram.<br>"
                 "• <code>//статистика</code> — развёрнутый итог диалога.<br>"
-                "• <code>//стабильность</code> — оценка от 1 до 10, насколько ты её достал.<br>"
-                "• Просьбы словами: <i>«поставь таймер на 5 минут»</i>, <i>«запиши дело купить хлеб»</i>, <i>«сделай громкость голоса 60»</i>, <i>«включи на SoundCloud ...»</i>.",
+                "• <code>//стабильность</code> — оценка от 1 до 10, насколько ты её достал.",
             ),
         ]
-        return _wrap_scroll(cards)
+        return _wrap_topic_page("3. Кнопки и команды", cards)
+
+    def _build_custom_dev_page(self) -> QWidget:
+        example_code = (
+            "<code>MODULE_META = {<br>"
+            "&nbsp;&nbsp;&nbsp;&nbsp;'id': 'my_helper',<br>"
+            "&nbsp;&nbsp;&nbsp;&nbsp;'title': 'Мой помощник',<br>"
+            "&nbsp;&nbsp;&nbsp;&nbsp;'description': 'Короткое описание модуля.',<br>"
+            "&nbsp;&nbsp;&nbsp;&nbsp;'guide_title': 'Мой помощник',<br>"
+            "&nbsp;&nbsp;&nbsp;&nbsp;'guide_body': 'Текст инструкции, который сам появится слева.',<br>"
+            "&nbsp;&nbsp;&nbsp;&nbsp;'prompt_hint': 'Подсказка для ИИ (необязательно).',<br>"
+            "&nbsp;&nbsp;&nbsp;&nbsp;'settings': [<br>"
+            "&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;{'key': 'my_opt', 'label': 'Включить фичу', 'type': 'bool', 'default': True},<br>"
+            "&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;{'key': 'my_mode', 'label': 'Режим', 'type': 'choice', 'default': 'fast', 'options': [('fast', 'Быстрый'), ('deep', 'Точный')]},<br>"
+            "&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;{'key': 'my_text', 'label': 'Своё поле', 'type': 'text', 'default': ''},<br>"
+            "&nbsp;&nbsp;&nbsp;&nbsp;],<br>"
+            "}</code>"
+        )
+        cards = [
+            _make_card(
+                "Как подключить свой модуль",
+                "1) Напиши обычный <code>.py</code> файл со словарём <code>MODULE_META</code> в верхней части файла.<br>"
+                "2) Открой <b>ПКМ → Настройки → Модули</b> и нажми розовую кнопку <b>«+ Подключить модуль (.py)»</b>.<br>"
+                "3) AURA проверит синтаксис, скопирует файл в <code>modules/custom/</code>, автоматически добавит его раздел "
+                "в это окно <b>Инструкции</b>, создаст вкладку настроек (если указано поле <code>settings</code>) и подмешает <code>prompt_hint</code> в промпт.",
+            ),
+            _make_card(
+                "Обязательные и дополнительные поля MODULE_META",
+                "• <b>id</b> — уникальный идентификатор латиницей (например <code>my_helper</code>).<br>"
+                "• <b>title</b> — название модуля в списке настроек и в меню.<br>"
+                "• <b>description</b> — короткое описание под названием.<br>"
+                "• <b>guide_title</b> и <b>guide_body</b> — заголовок и текст для окна Инструкции.<br>"
+                "• <b>prompt_hint</b> — инструкция для ИИ (добавляется в системный промпт, когда модуль включён).<br>"
+                "• <b>settings</b> — список настроек для авто-вкладки: поддерживаются типы <code>bool</code> (тумблер), "
+                "<code>choice</code> (выпадающий список) и <code>text</code> (текстовое поле). Все значения сохраняются в <code>settings.json</code>.",
+            ),
+            _make_card(
+                "Готовый шаблон самостоятельного модуля (.py)",
+                example_code,
+            ),
+        ]
+        return _wrap_topic_page("4. Свои модули (+)", cards)

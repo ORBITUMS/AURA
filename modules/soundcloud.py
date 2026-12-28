@@ -6,6 +6,38 @@ import sys
 import urllib.parse
 import urllib.request
 
+MODULE_META = {
+    "id": "soundcloud",
+    "title": "SoundCloud",
+    "description": "Поиск и воспроизведение треков с SoundCloud с автопереходом по очереди подборки.",
+    "category": "extra",
+    "default_enabled": True,
+    "guide_title": "Музыка: SoundCloud и YouTube",
+    "guide_body": (
+        "Попроси «включи на саундклауд ...» — подберётся очередь до 12 треков через yt-dlp, "
+        "и после окончания трека автоматически запустится следующий. "
+        "Команды «следующий трек» / «предыдущий трек» переключают очередь SoundCloud, "
+        "а громкость меняется на лету фразой вроде «сделай звук 25»."
+    ),
+    "settings": [
+        {
+            "key": "music_volume",
+            "label": "Громкость SoundCloud (общая с музыкой)",
+            "type": "choice",
+            "default": 40,
+            "options": [
+                (10, "10%"),
+                (20, "20%"),
+                (30, "30%"),
+                (40, "40%"),
+                (60, "60%"),
+                (80, "80%"),
+                (100, "100%"),
+            ],
+        }
+    ],
+}
+
 IS_WINDOWS = sys.platform == "win32"
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
 

@@ -10,6 +10,29 @@ from core.module_manager import is_module_enabled
 from core.prompts import build_second_brain_prompt
 from core.settings import load_settings
 
+MODULE_META = {
+    "id": "second_brain",
+    "title": "Второй мозг",
+    "description": "Раз в 50/75/100 ответов сжимает историю чата, открывает чистый диалог и переносит факты в память.",
+    "category": "extra",
+    "default_enabled": False,
+    "guide_title": "Второй мозг",
+    "guide_body": (
+        "Чтобы длинный чат в DeepSeek не тормозил, «Второй мозг» периодически открывает вторую вкладку, "
+        "делает краткую выжимку диалога, переносит новые факты в memory.json и начинает свежую переписку "
+        "без потери контекста."
+    ),
+    "settings": [
+        {
+            "key": "second_brain_every",
+            "label": "Запускать Второй мозг каждые",
+            "type": "choice",
+            "default": 75,
+            "options": [(50, "50 ответов"), (75, "75 ответов"), (100, "100 ответов")],
+        }
+    ],
+}
+
 _RE_SUMMARY = re.compile(
     r"===\s*SUMMARY\s*===\s*(.*?)(?====\s*NEW_FACTS\s*===|$)",
     flags=re.IGNORECASE | re.DOTALL,

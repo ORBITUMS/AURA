@@ -1,6 +1,8 @@
 import os
 from pathlib import Path
 import queue
+import random
+import re
 import shutil
 import subprocess
 import sys
@@ -61,6 +63,8 @@ from config import (
     MUSIC_VOLUME,
     NOTES_FILE,
     NOTES_PING_MINUTES,
+    SETTINGS_FILE,
+    TIMERS_FILE,
     RVC_DIR,
     RVC_PITCH_SHIFT,
     SECOND_BRAIN_EVERY,
@@ -93,11 +97,14 @@ from core.module_manager import (
 )
 from core.settings import load_settings, update_settings
 from core.tts import VoiceEngine
+from modules.eye_care import EyeCareTracker
+from modules.global_hotkey import GlobalHotkeyController
 from modules.idle_chat import IdleChatTracker
 from modules.resource_monitor import ResourceMonitor
 from modules.tg_voice import synthesize_voice_mp3
 from modules.timers_notes import poll_due_timers
 from modules.voice_input import VoiceInputController
+from modules.wedding import accept_proposal, is_married
 from ui.guide_window import GuideWindow
 from ui.long_text_panel import LongTextPanel
 from ui.settings_window import SettingsWindow
@@ -108,6 +115,12 @@ WATCH_MODE_DEFAULT = bool(getattr(config, "WATCH_MODE_ENABLED", False))
 WATCH_INTERVAL_DEFAULT = int(getattr(config, "WATCH_INTERVAL_MIN", 5))
 
 _FONT_STACK = "'Segoe UI', -apple-system, 'SF Pro Text', 'Inter', 'Ubuntu', sans-serif"
+_GOODBYE_PHRASES: tuple[tuple[str, str], ...] = (
+    ("wink", "Пока-пока! Не скучай без меня, ладно? <3"),
+    ("love", "Уже ухожу отдыхать, скоро увидимся! <3"),
+    ("happy", "Пока! Если понадоблюсь — просто позови меня снова! <3"),
+    ("shy", "До встречи! Буду ждать тебя на рабочем столе... <3"),
+)
 _BUBBLE_SLOT_HEIGHT = 176  # фиксированный слот под баббл -> окно не дёргается на Windows!
 
 _MENU_STYLE = """
@@ -154,6 +167,30 @@ def _trim_bottom_alpha(pixmap: QPixmap) -> QPixmap:
     return pixmap
 
 
+def _make_timer_icon(color: str = "#FFB3D4") -> QIcon:
+    """Рисует аккуратную иконку таймера/часов для индикатора очереди сообщений."""
+    pix = QPixmap(24, 24)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+    pen = QPen(QColor(color), 1.8)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+
+    # Верхняя кнопка секундомера
+    p.drawLine(9, 3, 15, 3)
+    p.drawLine(12, 3, 12, 5)
+    # Циферблат
+    p.drawEllipse(QRectF(4.5, 5.5, 15.0, 15.0))
+    # Стрелки
+    p.drawLine(12, 13, 12, 9)
+    p.drawLine(12, 13, 15, 15)
+    p.end()
+    return QIcon(pix)
+
+
 def _make_eye_icon(color: str = "#E5E5EA") -> QIcon:
     pix = QPixmap(24, 24)
     pix.fill(Qt.GlobalColor.transparent)
@@ -176,7 +213,6 @@ def _make_eye_icon(color: str = "#E5E5EA") -> QIcon:
     return QIcon(pix)
 
 
-
 def _make_camera_icon(color: str = "#FF8A8E") -> QIcon:
     pix = QPixmap(24, 24)
     pix.fill(Qt.GlobalColor.transparent)
@@ -188,16 +224,13 @@ def _make_camera_icon(color: str = "#FF8A8E") -> QIcon:
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     p.setPen(pen)
 
-    # Корпус фотоаппарата
     p.drawRoundedRect(QRectF(3.0, 7.2, 18.0, 12.2), 2.8, 2.8)
-    # Верхний выступ видоискателя
     top = QPainterPath()
     top.moveTo(7.8, 7.2)
     top.lineTo(9.4, 4.6)
     top.lineTo(14.6, 4.6)
     top.lineTo(16.2, 7.2)
     p.drawPath(top)
-    # Объектив
     p.drawEllipse(QRectF(8.6, 9.9, 6.8, 6.8))
     p.end()
     return QIcon(pix)
@@ -248,6 +281,22 @@ def _open_file_native(path: Path) -> None:
         subprocess.Popen(["xdg-open", str(path)])
 
 
+
+_RE_TTS_HEARTS = re.compile(r"(?:<\s*3+|[♡♥❤❤️💖💕💗💓💞💘💝]+)", flags=re.IGNORECASE)
+_RE_TTS_SQUEAL = re.compile(r"(?:,\s*)?\bу+и{3,}\b[!.,?\s]*", flags=re.IGNORECASE)
+
+
+def _clean_for_tts(text: str) -> str:
+    """Убирает <3, сердечки и визг «уиииииииии» перед озвучкой, оставляя их в тексте баббла."""
+    if not text:
+        return ""
+    out = _RE_TTS_HEARTS.sub("", text)
+    out = _RE_TTS_SQUEAL.sub("", out)
+    out = re.sub(r"\s+([.,!?])", r"\1", out)
+    out = re.sub(r"\s{2,}", " ", out)
+    return out.strip()
+
+
 class BrainWorker(QThread):
     screen_capture_requested = pyqtSignal()
     reply_ready = pyqtSignal(str, str)
@@ -259,10 +308,13 @@ class BrainWorker(QThread):
     speaking_changed = pyqtSignal(bool)
     setting_changed = pyqtSignal(str, object)
     error_action_requested = pyqtSignal(str, str)
+    queue_size_changed = pyqtSignal(int)
 
     def __init__(self):
         super().__init__()
         self._queue: queue.Queue[tuple[str, object]] = queue.Queue()
+        self._queue_lock = threading.Lock()
+        self._user_tasks_queued = 0
         self._tts = VoiceEngine(on_speaking_changed=self.speaking_changed.emit)
         self._client: DeepSeekClient | None = None
         self._busy = True
@@ -272,6 +324,12 @@ class BrainWorker(QThread):
 
     def is_busy(self) -> bool:
         return self._busy or not self._queue.empty()
+
+    def _change_user_queue(self, delta: int) -> None:
+        with self._queue_lock:
+            self._user_tasks_queued = max(0, self._user_tasks_queued + delta)
+            val = self._user_tasks_queued
+        self.queue_size_changed.emit(val)
 
     def _request_screen_capture(self) -> Path | None:
         self._screen_result = None
@@ -291,20 +349,27 @@ class BrainWorker(QThread):
     def _on_interim_reply(self, emotion: str, text: str) -> None:
         if text and not (self._client and self._client._aborted):
             self.reply_ready.emit(emotion, text)
-            self._tts.speak(text, emotion)
+            self._speak(text, emotion)
 
     def _on_setting_changed(self, key: str, value: object) -> None:
         self.setting_changed.emit(key, value)
 
-    def speak_local(self, text: str, emotion: str = "neutral") -> None:
-        self._tts.speak(text, emotion)
+    def _speak(self, text: str, emotion: str = "neutral") -> None:
+        cleaned = _clean_for_tts(text)
+        if cleaned:
+            self._tts.speak(cleaned, emotion)
 
-    # --- Команды диалога и фоновых задач ---
+    def speak_local(self, text: str, emotion: str = "neutral") -> None:
+        self._speak(text, emotion)
+
+    # --- Команды диалога и фоновых задач (строгая последовательная очередь) ---
 
     def ask(self, text: str) -> None:
+        self._change_user_queue(+1)
         self._queue.put(("ask", text))
 
     def ask_with_screen(self, text: str, image_path: str) -> None:
+        self._change_user_queue(+1)
         self._queue.put(("ask_screen", (text, image_path)))
 
     def watch_screen(self, image_path: str, stream_mode: bool = False) -> None:
@@ -391,10 +456,14 @@ class BrainWorker(QThread):
 
     def set_voice_preset(self, preset_key: str) -> None:
         self._tts.set_preset(preset_key)
-        self._tts.speak("Приветик! Вот так звучит этот голос.")
+        self._speak("Приветик! Вот так звучит этот голос.")
 
     def get_voice_presets(self) -> list[tuple[str, str]]:
         return self._tts.get_presets()
+
+    def cancel_current(self) -> None:
+        if self._client:
+            self._client.cancel_current()
 
     def stop(self) -> None:
         self._tts.stop()
@@ -442,7 +511,7 @@ class BrainWorker(QThread):
                 if getattr(self._client, "last_error_kind", None) == "deepseek":
                     self.error_action_requested.emit("deepseek", greeting)
                 else:
-                    self._tts.speak(greeting, emotion)
+                    self._speak(greeting, emotion)
             self._busy = False
 
             while True:
@@ -456,6 +525,8 @@ class BrainWorker(QThread):
                         self._busy = False
 
                 cmd, payload = self._queue.get()
+                if cmd in ("ask", "ask_screen"):
+                    self._change_user_queue(-1)
                 if cmd == "stop" or self._client._aborted:
                     break
 
@@ -469,7 +540,7 @@ class BrainWorker(QThread):
                         emotion, reply = self._client.reset_memory(archive_facts=False)
                         if reply and not self._client._aborted:
                             self.reply_ready.emit(emotion, reply)
-                            self._tts.speak(reply, emotion)
+                            self._speak(reply, emotion)
                     elif cmd == "ask" and isinstance(payload, str):
                         self.status_changed.emit("Печатает...")
                         emotion, reply = self._client.send_message(payload)
@@ -478,7 +549,7 @@ class BrainWorker(QThread):
                             if getattr(self._client, "last_error_kind", None) == "deepseek":
                                 self.error_action_requested.emit("deepseek", reply)
                             else:
-                                self._tts.speak(reply, emotion)
+                                self._speak(reply, emotion)
                             self._check_chat_start_trigger()
                     elif cmd == "ask_screen" and isinstance(payload, tuple):
                         text, img_path = payload
@@ -489,19 +560,19 @@ class BrainWorker(QThread):
                             if getattr(self._client, "last_error_kind", None) == "deepseek":
                                 self.error_action_requested.emit("deepseek", reply)
                             else:
-                                self._tts.speak(reply, emotion)
+                                self._speak(reply, emotion)
                             self._check_chat_start_trigger()
                     elif cmd == "watch_screen" and isinstance(payload, tuple):
                         img_path, stream_mode = payload
                         emotion, reply = self._client.comment_screen(img_path, stream_mode=stream_mode)
                         if reply and not self._client._aborted:
                             self.reply_ready.emit(emotion, reply)
-                            self._tts.speak(reply, emotion)
+                            self._speak(reply, emotion)
                     elif cmd == "ping_notes":
                         emotion, reply = self._client.ping_notes()
                         if reply and not self._client._aborted:
                             self.reply_ready.emit(emotion, reply)
-                            self._tts.speak(reply, emotion)
+                            self._speak(reply, emotion)
                     elif cmd == "open_tg_chat" and isinstance(payload, str):
                         ok, msg, history, last_is_in = self._client.open_tg_chat_mode(payload)
                         if not ok:
@@ -586,6 +657,7 @@ class WaifuOverlay(QWidget):
     _stt_error_sig = pyqtSignal(str)
     _stt_state_sig = pyqtSignal(bool)
     _wake_only_sig = pyqtSignal()
+    _hotkey_toggle_sig = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -594,16 +666,21 @@ class WaifuOverlay(QWidget):
         self._scaled_sprites: dict[str, QPixmap] = {}
         self._is_speaking = False
         self._exiting = False
+        self._queued_count = 0
 
         # Дополнительные контроллеры
         self._idle_tracker = IdleChatTracker()
+        self._eye_care = EyeCareTracker()
+        self._hotkey = GlobalHotkeyController(on_trigger=self._hotkey_toggle_sig.emit)
+        self._hidden_by_hotkey = False
+        self._was_long_panel_open = False
         self._resource_monitor = ResourceMonitor()
         self._voice_input = VoiceInputController()
         self._long_panel = LongTextPanel()
         self._guide_window: GuideWindow | None = None
         self._settings_window: SettingsWindow | None = None
         self._vn_box = PixelDialogueBox()
-        self._chat_style = str(load_settings().get('chat_style', 'classic') or 'classic')
+        self._chat_style = str(load_settings().get('chat_style', 'vn_pixel') or 'vn_pixel')
         self._input_placeholder = str(load_settings().get('input_placeholder', '') or '')
 
         # Состояние всех настроек (подгружается в _init_worker)
@@ -645,7 +722,7 @@ class WaifuOverlay(QWidget):
         self._chat_replies_sent = 0
         self._pending_tg_msgs: list[str] = []
 
-        # Отложенный скриншот («красный глазик»)
+        # Отложенный скриншот («фотоаппарат»)
         self._delayed_left = 0
         self._delayed_prompt = ""
         self._delayed_timer = QTimer(self)
@@ -688,11 +765,16 @@ class WaifuOverlay(QWidget):
         self._notes_ping_timer = QTimer(self)
         self._notes_ping_timer.timeout.connect(self._on_notes_ping_tick)
 
+        self._eye_care_timer = QTimer(self)
+        self._eye_care_timer.setInterval(2000)
+        self._eye_care_timer.timeout.connect(self._on_eye_care_tick)
+
         self._stt_result_sig.connect(self._on_stt_result)
         self._stt_status_sig.connect(self._set_bot_text)
         self._stt_error_sig.connect(self._set_bot_text)
         self._stt_state_sig.connect(self._set_mic_active)
         self._wake_only_sig.connect(self._on_wake_only)
+        self._hotkey_toggle_sig.connect(self._on_toggle_visibility_hotkey)
 
         self._load_sprites()
         self._init_ui()
@@ -810,47 +892,25 @@ class WaifuOverlay(QWidget):
         layout.addWidget(self.sprite_label)
         self.set_emotion("neutral")
 
-        # 3. ПОД НЕЙ: поле ввода + микрофон + обычный глазик + красный глазик (с задержкой)
+        # 3. ПОД НЕЙ: значок таймера очереди слева + поле ввода + микрофон + глазик + фотоаппарат
         input_row = QHBoxLayout()
         input_row.setContentsMargins(0, 0, 0, 0)
         input_row.setSpacing(5)
 
+        self.queue_badge = QPushButton()
+        self.queue_badge.setIcon(_make_timer_icon("#FFB3D4"))
+        self.queue_badge.setIconSize(QSize(16, 16))
+        self.queue_badge.setFixedHeight(36)
+        self.queue_badge.setMinimumWidth(34)
+        self.queue_badge.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.queue_badge.setToolTip("Запрос в очереди — выполнится сразу после текущего ответа")
+        self.queue_badge.hide()
+        input_row.addWidget(self.queue_badge)
+
         self.input_box = QLineEdit()
         self.input_box.setPlaceholderText(self._get_input_placeholder())
-        self.input_box.setStyleSheet(
-            f"""
-            QLineEdit {{
-                background-color: rgba(28, 28, 30, 228);
-                color: #FFFFFF;
-                border: 1px solid rgba(255, 255, 255, 42);
-                border-radius: 16px;
-                padding: 8px 12px;
-                font-size: 13px;
-                font-family: {_FONT_STACK};
-            }}
-            QLineEdit:focus {{
-                border: 1px solid rgba(255, 255, 255, 110);
-                background-color: rgba(38, 38, 42, 240);
-            }}
-            """
-        )
         self.input_box.returnPressed.connect(self._on_send)
         input_row.addWidget(self.input_box, stretch=1)
-
-        icon_btn_style = """
-            QPushButton {
-                background-color: rgba(28, 28, 30, 228);
-                border: 1px solid rgba(255, 255, 255, 42);
-                border-radius: 16px;
-            }
-            QPushButton:hover {
-                background-color: rgba(48, 48, 52, 240);
-                border: 1px solid rgba(255, 255, 255, 95);
-            }
-            QPushButton:pressed {
-                background-color: rgba(65, 65, 70, 245);
-            }
-        """
 
         self.mic_btn = QPushButton()
         self.mic_btn.setIcon(_make_mic_icon())
@@ -858,7 +918,6 @@ class WaifuOverlay(QWidget):
         self.mic_btn.setFixedSize(34, 36)
         self.mic_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.mic_btn.setToolTip("Голосовой ввод (нажми и говори)")
-        self.mic_btn.setStyleSheet(icon_btn_style)
         self.mic_btn.clicked.connect(self._on_mic_clicked)
         input_row.addWidget(self.mic_btn)
 
@@ -868,7 +927,6 @@ class WaifuOverlay(QWidget):
         self.eye_btn.setFixedSize(34, 36)
         self.eye_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.eye_btn.setToolTip("Показать текущий экран сразу")
-        self.eye_btn.setStyleSheet(icon_btn_style)
         self.eye_btn.clicked.connect(self._on_send_screen)
         input_row.addWidget(self.eye_btn)
 
@@ -878,25 +936,6 @@ class WaifuOverlay(QWidget):
         self.red_eye_btn.setFixedSize(34, 36)
         self.red_eye_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.red_eye_btn.setToolTip(f"Скриншот с задержкой ({self._delayed_screen_sec} сек)")
-        self.red_eye_btn.setStyleSheet(
-            """
-            QPushButton {
-                background-color: rgba(45, 22, 24, 228);
-                border: 1px solid rgba(255, 90, 95, 95);
-                border-radius: 16px;
-                color: #FF8A8E;
-                font-size: 12px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: rgba(70, 28, 32, 240);
-                border: 1px solid rgba(255, 90, 95, 160);
-            }
-            QPushButton:pressed {
-                background-color: rgba(95, 34, 38, 245);
-            }
-            """
-        )
         self.red_eye_btn.clicked.connect(self._on_delayed_screen)
         input_row.addWidget(self.red_eye_btn)
 
@@ -909,19 +948,6 @@ class WaifuOverlay(QWidget):
         self.user_bubble.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.user_bubble.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.user_bubble.setMaximumHeight(64)
-        self.user_bubble.setStyleSheet(
-            f"""
-            QLabel {{
-                background-color: rgba(58, 58, 62, 205);
-                color: #D1D1D6;
-                border: 1px solid rgba(255, 255, 255, 28);
-                border-radius: 14px;
-                padding: 7px 14px;
-                font-size: 12px;
-                font-family: {_FONT_STACK};
-            }}
-            """
-        )
         self.user_bubble.hide()
         layout.addWidget(self.user_bubble)
         layout.addSpacing(6)
@@ -1057,6 +1083,18 @@ class WaifuOverlay(QWidget):
         self._apply_input_and_bubble_theme()
         self.adjustSize()
 
+    # --- Очередь запросов (индикатор таймера слева от поля ввода) ---
+
+    def _on_queue_size_changed(self, count: int) -> None:
+        self._queued_count = max(0, int(count))
+        if self._queued_count > 0:
+            self.queue_badge.setText(f"{self._queued_count}" if self._queued_count > 1 else "")
+            self.queue_badge.setFixedWidth(44 if self._queued_count > 1 else 34)
+            self.queue_badge.setToolTip(f"В очереди сообщений: {self._queued_count}")
+            self.queue_badge.show()
+        else:
+            self.queue_badge.hide()
+
     # --- Позиция окна и загрузка настроек ---
 
     def _restore_position(self) -> None:
@@ -1067,6 +1105,14 @@ class WaifuOverlay(QWidget):
             pt = QPoint(x, y)
             if any(s.availableGeometry().contains(pt) for s in QApplication.screens()):
                 self.move(pt)
+                return
+        # Первый запуск: открываем строго по центру экрана
+        screen = QApplication.primaryScreen()
+        if screen:
+            geo = screen.availableGeometry()
+            cx = geo.x() + (geo.width() - self.width()) // 2
+            cy = geo.y() + (geo.height() - self.height()) // 2
+            self.move(cx, cy)
 
     def _save_position(self) -> None:
         update_settings(window_x=int(self.x()), window_y=int(self.y()))
@@ -1097,13 +1143,65 @@ class WaifuOverlay(QWidget):
         else:
             self._idle_timer.stop()
 
+        if is_module_enabled("eye_care"):
+            if not self._eye_care_timer.isActive():
+                self._eye_care_timer.start()
+        else:
+            self._eye_care_timer.stop()
+
+        self._reload_global_hotkey()
         self._sync_wake_word()
+
+        if self._guide_window is not None:
+            self._guide_window.refresh_modules(animated=True)
+
+    def _reload_global_hotkey(self) -> None:
+        if is_module_enabled("global_hotkey"):
+            self._hotkey.start()
+        else:
+            self._hotkey.stop()
+
+    def _on_toggle_visibility_hotkey(self) -> None:
+        if self._exiting:
+            return
+        if not self._hidden_by_hotkey and self.isVisible():
+            self._hidden_by_hotkey = True
+            self._was_long_panel_open = self._long_panel.isVisible()
+            self._long_panel.hide()
+            self._vn_box.hide()
+            self.hide()
+            print("[Hotkey] Оверлей скрыт.")
+        else:
+            self._hidden_by_hotkey = False
+            self.show()
+            self.raise_()
+            if self._chat_style == "vn_pixel":
+                self._vn_box.reposition(self)
+                self._vn_box.show()
+            if self._was_long_panel_open:
+                self._long_panel.show()
+            print("[Hotkey] Оверлей показан.")
+
+    def _on_eye_care_tick(self) -> None:
+        if self._exiting or self._is_speaking or self._chat_mode_active or self._hidden_by_hotkey:
+            return
+        event = self._eye_care.poll(is_busy=self.worker.is_busy())
+        if event:
+            emo, phrase = event
+            self.set_emotion(emo)
+            self._set_bot_text(phrase)
+            self.worker.speak_local(phrase, emo)
+
+    def _reset_eye_care_timer(self) -> None:
+        self._eye_care.reset()
+        self._set_bot_text("Таймер 20-20-20 сброшен — отсчитываю заново!")
 
     def _sync_wake_word(self) -> None:
         if is_module_enabled("wake_word"):
             self._voice_input.start_wake_word(
                 on_command=self._stt_result_sig.emit,
                 on_wake_only=self._wake_only_sig.emit,
+                on_error=self._stt_error_sig.emit,
             )
         else:
             self._voice_input.stop_wake_word()
@@ -1162,6 +1260,7 @@ class WaifuOverlay(QWidget):
         self.worker.speaking_changed.connect(self._on_speaking_changed)
         self.worker.setting_changed.connect(self._on_agent_setting_changed)
         self.worker.error_action_requested.connect(self._show_error_bar)
+        self.worker.queue_size_changed.connect(self._on_queue_size_changed)
 
         self._refresh_module_ui()
         self.worker.start()
@@ -1268,7 +1367,6 @@ class WaifuOverlay(QWidget):
         if self._chat_style == "vn_pixel":
             self.bot_scroll.hide()
             self._bubble_slot.hide()
-            self._bubble_slot.hide()
             return
         self._bubble_slot.show()
         self.bot_scroll.show()
@@ -1304,8 +1402,8 @@ class WaifuOverlay(QWidget):
         self.input_box.setPlaceholderText(self._get_input_placeholder())
 
     def _apply_input_and_bubble_theme(self) -> None:
-        is_vn = (self._chat_style == "vn_pixel")
-        if is_vn:
+        style = self._chat_style
+        if style == "vn_pixel":
             self.input_box.setStyleSheet(
                 f"""
                 QLineEdit {{
@@ -1342,7 +1440,7 @@ class WaifuOverlay(QWidget):
                     border: 2px solid #F9B5D0;
                     border-radius: 6px;
                     color: #F9B5D0;
-                    font-size: 12px;
+                    font-size: 11.5px;
                     font-weight: 700;
                 }
                 QPushButton:hover {
@@ -1350,13 +1448,173 @@ class WaifuOverlay(QWidget):
                     border: 2px solid #FFD8E8;
                 }
             """
+            self.queue_badge.setStyleSheet(btn_vn)
+            self.queue_badge.setIcon(_make_timer_icon("#F9B5D0"))
             self.mic_btn.setStyleSheet(btn_vn)
             self.eye_btn.setStyleSheet(btn_vn)
             self.red_eye_btn.setStyleSheet(btn_vn)
             self.eye_btn.setIcon(_make_eye_icon("#F9B5D0"))
             self.red_eye_btn.setIcon(_make_camera_icon("#F9B5D0"))
             self.mic_btn.setIcon(_make_mic_icon("#F9B5D0"))
+        elif style == "sakura_glass":
+            self.bot_scroll.setStyleSheet(
+                """
+                QScrollArea {
+                    background-color: rgba(48, 24, 40, 218);
+                    border: 1.5px solid rgba(255, 174, 212, 135);
+                    border-radius: 18px;
+                }
+                QScrollArea > QWidget > QWidget { background: transparent; }
+                QScrollBar:vertical { background: transparent; width: 5px; margin: 6px 3px 6px 0px; }
+                QScrollBar::handle:vertical { background: rgba(255, 174, 212, 120); border-radius: 2px; min-height: 20px; }
+                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+                QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+                """
+            )
+            self.bot_bubble.setStyleSheet(
+                f"QLabel {{ background: transparent; color: #FFF0F7; padding: 9px 14px; font-size: 13px; font-family: {_FONT_STACK}; }}"
+            )
+            self.input_box.setStyleSheet(
+                f"""
+                QLineEdit {{
+                    background-color: rgba(48, 24, 40, 224);
+                    color: #FFF5FA;
+                    border: 1.5px solid rgba(255, 174, 212, 130);
+                    border-radius: 17px;
+                    padding: 8px 12px;
+                    font-size: 13px;
+                    font-family: {_FONT_STACK};
+                }}
+                QLineEdit:focus {{
+                    border: 1.5px solid #FFB8DA;
+                    background-color: rgba(62, 30, 50, 240);
+                }}
+                """
+            )
+            self.user_bubble.setStyleSheet(
+                f"""
+                QLabel {{
+                    background-color: rgba(66, 34, 54, 210);
+                    color: #FFE2F0;
+                    border: 1px solid rgba(255, 174, 212, 100);
+                    border-radius: 15px;
+                    padding: 7px 14px;
+                    font-size: 12px;
+                    font-family: {_FONT_STACK};
+                }}
+                """
+            )
+            btn_sakura = """
+                QPushButton {
+                    background-color: rgba(48, 24, 40, 224);
+                    border: 1.5px solid rgba(255, 174, 212, 130);
+                    border-radius: 16px;
+                    color: #FFD1E6;
+                    font-size: 11.5px;
+                    font-weight: 700;
+                }
+                QPushButton:hover {
+                    background-color: rgba(74, 36, 60, 240);
+                    border: 1.5px solid #FFD1E6;
+                }
+            """
+            self.queue_badge.setStyleSheet(btn_sakura)
+            self.queue_badge.setIcon(_make_timer_icon("#FFB8DA"))
+            self.mic_btn.setStyleSheet(btn_sakura)
+            self.eye_btn.setStyleSheet(btn_sakura)
+            self.red_eye_btn.setStyleSheet(btn_sakura)
+            self.eye_btn.setIcon(_make_eye_icon("#FFD1E6"))
+            self.red_eye_btn.setIcon(_make_camera_icon("#FF8EC0"))
+            self.mic_btn.setIcon(_make_mic_icon("#FFD1E6"))
+        elif style == "cyber_mono":
+            self.bot_scroll.setStyleSheet(
+                """
+                QScrollArea {
+                    background-color: rgba(12, 12, 14, 242);
+                    border: 1px solid #E5E5EA;
+                    border-radius: 4px;
+                }
+                QScrollArea > QWidget > QWidget { background: transparent; }
+                QScrollBar:vertical { background: transparent; width: 4px; margin: 4px 2px 4px 0px; }
+                QScrollBar::handle:vertical { background: #E5E5EA; border-radius: 0px; min-height: 20px; }
+                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+                QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+                """
+            )
+            self.bot_bubble.setStyleSheet(
+                "QLabel { background: transparent; color: #FFFFFF; padding: 9px 14px; font-size: 12.5px; font-family: 'JetBrains Mono', 'Consolas', monospace; }"
+            )
+            self.input_box.setStyleSheet(
+                """
+                QLineEdit {
+                    background-color: rgba(12, 12, 14, 244);
+                    color: #FFFFFF;
+                    border: 1px solid #D1D1D6;
+                    border-radius: 4px;
+                    padding: 8px 10px;
+                    font-size: 12.5px;
+                    font-family: 'JetBrains Mono', 'Consolas', monospace;
+                }
+                QLineEdit:focus {
+                    border: 1.5px solid #FFFFFF;
+                    background-color: rgba(20, 20, 24, 250);
+                }
+                """
+            )
+            self.user_bubble.setStyleSheet(
+                """
+                QLabel {
+                    background-color: rgba(20, 20, 24, 232);
+                    color: #E5E5EA;
+                    border: 1px solid rgba(255, 255, 255, 90);
+                    border-radius: 4px;
+                    padding: 7px 12px;
+                    font-size: 11.5px;
+                    font-family: 'JetBrains Mono', 'Consolas', monospace;
+                }
+                """
+            )
+            btn_mono = """
+                QPushButton {
+                    background-color: rgba(12, 12, 14, 244);
+                    border: 1px solid #D1D1D6;
+                    border-radius: 4px;
+                    color: #FFFFFF;
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    font-family: 'JetBrains Mono', 'Consolas', monospace;
+                }
+                QPushButton:hover {
+                    background-color: rgba(34, 34, 38, 250);
+                    border: 1px solid #FFFFFF;
+                }
+            """
+            self.queue_badge.setStyleSheet(btn_mono)
+            self.queue_badge.setIcon(_make_timer_icon("#FFFFFF"))
+            self.mic_btn.setStyleSheet(btn_mono)
+            self.eye_btn.setStyleSheet(btn_mono)
+            self.red_eye_btn.setStyleSheet(btn_mono)
+            self.eye_btn.setIcon(_make_eye_icon("#FFFFFF"))
+            self.red_eye_btn.setIcon(_make_camera_icon("#FFFFFF"))
+            self.mic_btn.setIcon(_make_mic_icon("#FFFFFF"))
         else:
+            self.bot_scroll.setStyleSheet(
+                """
+                QScrollArea {
+                    background-color: rgba(28, 28, 30, 220);
+                    border: 1px solid rgba(255, 255, 255, 42);
+                    border-radius: 16px;
+                }
+                QScrollArea > QWidget > QWidget { background: transparent; }
+                QScrollBar:vertical { background: transparent; width: 5px; margin: 6px 3px 6px 0px; }
+                QScrollBar::handle:vertical { background: rgba(255, 255, 255, 70); border-radius: 2px; min-height: 20px; }
+                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+                QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+                """
+            )
+            self.bot_bubble.setStyleSheet(
+                f"QLabel {{ background: transparent; color: #F5F5F7; padding: 9px 14px; font-size: 13px; font-family: {_FONT_STACK}; }}"
+            )
             self.input_box.setStyleSheet(
                 f"""
                 QLineEdit {{
@@ -1387,6 +1645,20 @@ class WaifuOverlay(QWidget):
                 }}
                 """
             )
+            self.queue_badge.setStyleSheet(
+                """
+                QPushButton {
+                    background-color: rgba(46, 28, 38, 232);
+                    border: 1px solid rgba(255, 142, 192, 145);
+                    border-radius: 16px;
+                    color: #FFD1E6;
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    padding: 0px 4px;
+                }
+                """
+            )
+            self.queue_badge.setIcon(_make_timer_icon("#FFB3D4"))
             icon_btn_classic = """
                 QPushButton {
                     background-color: rgba(28, 28, 30, 228);
@@ -1446,7 +1718,7 @@ class WaifuOverlay(QWidget):
             self.adjustSize()
 
     def _select_chat_style(self, style: str) -> None:
-        clean = style if style in ("classic", "vn_pixel") else "classic"
+        clean = style if style in ("vn_pixel", "classic", "sakura_glass", "cyber_mono") else "vn_pixel"
         self._chat_style = clean
         update_settings(chat_style=clean)
         self._apply_chat_style()
@@ -1474,6 +1746,8 @@ class WaifuOverlay(QWidget):
         self._exiting = True
         self._save_position()
         self._voice_input.stop_wake_word()
+        self._hotkey.stop()
+        self._eye_care_timer.stop()
         self._watch_timer.stop()
         self._stream_timer.stop()
         self._local_timers_poll.stop()
@@ -1483,6 +1757,40 @@ class WaifuOverlay(QWidget):
         self._stop_tg_chat_mode(show_prompt=False)
         self._long_panel.hide()
         self._vn_box.hide()
+        if self._guide_window:
+            self._guide_window.hide()
+        if self._settings_window:
+            self._settings_window.hide()
+        self.hide()
+        self.worker.stop()
+        self.worker.wait(2000)
+
+        main_py = Path(config.BASE_DIR) / "main.py"
+        kwargs = {}
+        if IS_WINDOWS:
+            kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0)
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen([sys.executable, str(main_py)], cwd=str(config.BASE_DIR), **kwargs)
+        QApplication.quit()
+        os._exit(0)
+
+    def _factory_reset(self) -> None:
+        """Полный сброс настроек и данных (кроме сессий DeepSeek/Telegram в Chromium) + перезапуск в приветствие."""
+        if self._exiting:
+            return
+        self._exiting = True
+        self._voice_input.stop_wake_word()
+        self._hotkey.stop()
+        self._eye_care_timer.stop()
+        self._watch_timer.stop()
+        self._stream_timer.stop()
+        self._local_timers_poll.stop()
+        self._idle_timer.stop()
+        self._notes_ping_timer.stop()
+        self._delayed_timer.stop()
+        self._stop_tg_chat_mode(show_prompt=False)
+        self._long_panel.hide()
         self._vn_box.hide()
         if self._guide_window:
             self._guide_window.hide()
@@ -1491,6 +1799,19 @@ class WaifuOverlay(QWidget):
         self.hide()
         self.worker.stop()
         self.worker.wait(2000)
+
+        for target_file in (
+            SETTINGS_FILE,
+            MEMORY_FILE,
+            MEMORY_OLD_FILE,
+            NOTES_FILE,
+            TIMERS_FILE,
+            CHAT_URL_FILE,
+        ):
+            try:
+                Path(target_file).unlink(missing_ok=True)
+            except Exception as e:
+                print(f"[FactoryReset] Не удалось удалить {target_file}: {e}")
 
         main_py = Path(config.BASE_DIR) / "main.py"
         kwargs = {}
@@ -1550,6 +1871,8 @@ class WaifuOverlay(QWidget):
         nudge = self._idle_tracker.check_idle(is_busy=self.worker.is_busy())
         if nudge:
             emo, phrase = nudge
+            if emo in ("neutral", "sad") and "sleepy" in self._scaled_sprites:
+                emo = "sleepy"
             self.set_emotion(emo)
             self._set_bot_text(phrase)
             self.worker.speak_local(phrase, emo)
@@ -1637,7 +1960,7 @@ class WaifuOverlay(QWidget):
         self.worker.speak_local("Да, я слушаю!", "happy")
         QTimer.singleShot(650, self._on_mic_clicked)
 
-    # --- Красный глазик (скриншот с задержкой) ---
+    # --- Фотоаппарат (скриншот с задержкой) ---
 
     def _on_delayed_screen(self) -> None:
         if self._delayed_timer.isActive():
@@ -1826,6 +2149,17 @@ class WaifuOverlay(QWidget):
         self._set_bot_text("<3")
         self.show_heart()
 
+    def _on_propose_marriage(self) -> None:
+        if is_married():
+            return
+        reply = accept_proposal()
+        self._idle_tracker.touch()
+        self.set_emotion("love")
+        self._set_bot_text(reply)
+        self.show_heart()
+        QTimer.singleShot(450, self.show_heart)
+        self.worker.speak_local(reply, "love")
+
     def show_heart(self) -> None:
         start_x = self.width() // 2 + 45
         start_y = self.sprite_label.y() + 60
@@ -1854,7 +2188,10 @@ class WaifuOverlay(QWidget):
             return
         self._idle_tracker.touch()
         self.input_box.clear()
-        self.user_bubble.setText(text)
+        if self.worker.is_busy():
+            self.user_bubble.setText(f"⏱ В очереди: {text}")
+        else:
+            self.user_bubble.setText(text)
         self.user_bubble.show()
         self._fade_in_bubble()
         self.worker.ask(text)
@@ -1881,7 +2218,7 @@ class WaifuOverlay(QWidget):
 
     def _on_reply(self, emotion: str, text: str) -> None:
         self._idle_tracker.touch()
-        if emotion not in ('angry', 'sad'):
+        if emotion not in ("angry", "sad"):
             self._hide_error_bar()
         is_long = (emotion == "explain") or (len(text) >= LONG_TEXT_THRESHOLD)
 
@@ -2095,6 +2432,7 @@ class WaifuOverlay(QWidget):
     def open_guide_window(self) -> None:
         if self._guide_window is None:
             self._guide_window = GuideWindow()
+        self._guide_window.refresh_modules(animated=True)
         self._guide_window.show()
         self._guide_window.raise_()
         self._guide_window.activateWindow()
@@ -2122,31 +2460,107 @@ class WaifuOverlay(QWidget):
         self.worker.reset_memory()
 
     def _on_delayed_quit(self) -> None:
-        QTimer.singleShot(2500, self._on_quit)
+        QTimer.singleShot(1400, self._on_quit)
+
+    def _animate_widget_slide_down(self, w: QWidget, duration: int = 750, offset_y: int = 85) -> None:
+        if not w or not w.isVisible():
+            return
+        pos_anim = QPropertyAnimation(w, b"pos", self)
+        pos_anim.setDuration(duration)
+        pos_anim.setStartValue(w.pos())
+        pos_anim.setEndValue(QPoint(w.x(), w.y() + offset_y))
+        pos_anim.setEasingCurve(QEasingCurve.Type.InCubic)
+
+        op_anim = QPropertyAnimation(w, b"windowOpacity", self)
+        op_anim.setDuration(duration)
+        op_anim.setStartValue(w.windowOpacity())
+        op_anim.setEndValue(0.0)
+        op_anim.setEasingCurve(QEasingCurve.Type.InQuad)
+
+        self._exit_anims.extend([pos_anim, op_anim])
+        pos_anim.start()
+        op_anim.start()
 
     def _on_quit(self) -> None:
         if self._exiting:
             return
         self._exiting = True
-        self._save_position()
-        self._voice_input.stop_wake_word()
-        self._watch_timer.stop()
-        self._stream_timer.stop()
-        self._local_timers_poll.stop()
-        self._idle_timer.stop()
-        self._notes_ping_timer.stop()
-        self._delayed_timer.stop()
-        self._stop_tg_chat_mode(show_prompt=False)
-        self._long_panel.hide()
-        self._vn_box.hide()
-        if self._guide_window:
-            self._guide_window.hide()
-        if self._settings_window:
-            self._settings_window.hide()
-        self.hide()
-        self.worker.stop()
-        self.worker.wait(2500)
-        QApplication.quit()
+        print("[Exit] 1/4 Завершение работы AURA: остановка таймеров и модулей...")
+
+        # Жёсткий фоновый страховщик (daemon=True): процесс гарантированно закроется через 3.5 сек
+        safety = threading.Timer(3.5, lambda: (print("[Exit] Принудительное завершение по таймауту."), os._exit(0)))
+        safety.daemon = True
+        safety.start()
+
+        try:
+            self._save_position()
+            self._hotkey.stop()
+            self._voice_input.stop_wake_word()
+            self._eye_care_timer.stop()
+            self._watch_timer.stop()
+            self._stream_timer.stop()
+            self._local_timers_poll.stop()
+            self._idle_timer.stop()
+            self._notes_ping_timer.stop()
+            self._delayed_timer.stop()
+            self._bubble_hide_timer.stop()
+            self._stop_tg_chat_mode(show_prompt=False)
+            # Сразу отменяем текущий запрос в DeepSeek, чтобы он не держал выход
+            self.worker.cancel_current()
+            print("[Exit] 1/4 Таймеры и модули остановлены — OK")
+        except Exception as e:
+            print(f"[Exit] 1/4 Ошибка при остановке таймеров: {e}")
+
+        for win in (self._guide_window, self._settings_window):
+            if win:
+                try:
+                    win.hide()
+                except Exception:
+                    pass
+
+        # Прощальная фраза в её стиле + плавное опускание всех окон
+        emo, bye_text = random.choice(_GOODBYE_PHRASES)
+        try:
+            if not self._hidden_by_hotkey:
+                self.set_emotion(emo)
+                self._set_bot_text(bye_text)
+                if emo == "love":
+                    self.show_heart()
+            self.worker.speak_local(bye_text, emo)
+            print(f"[Exit] 2/4 Прощание [{emo.upper()}]: {bye_text} — OK")
+        except Exception as e:
+            print(f"[Exit] 2/4 Ошибка прощания: {e}")
+
+        self._exit_anims: list[QPropertyAnimation] = []
+        QTimer.singleShot(900, self._start_exit_slide)
+        QTimer.singleShot(1700, self._finalize_quit)
+
+    def _start_exit_slide(self) -> None:
+        try:
+            self._animate_widget_slide_down(self, duration=700, offset_y=85)
+            self._animate_widget_slide_down(self._vn_box, duration=650, offset_y=85)
+            self._animate_widget_slide_down(self._long_panel, duration=650, offset_y=85)
+        except Exception as e:
+            print(f"[Exit] Ошибка анимации ухода: {e}")
+
+    def _finalize_quit(self) -> None:
+        print("[Exit] 3/4 Закрываю окна, браузер и озвучку...")
+        for w in (self._long_panel, self._vn_box, self):
+            try:
+                w.hide()
+            except Exception:
+                pass
+        try:
+            self.worker.stop()
+            finished = self.worker.wait(1400)
+            print(f"[Exit] 3/4 Воркер остановлен ({'OK' if finished else 'таймаут, завершаю принудительно'}).")
+        except Exception as e:
+            print(f"[Exit] 3/4 Ошибка остановки воркера: {e}")
+        print("[Exit] 4/4 Завершено — OK")
+        try:
+            QApplication.quit()
+        except Exception:
+            pass
         os._exit(0)
 
     def mousePressEvent(self, event) -> None:
@@ -2192,6 +2606,11 @@ class WaifuOverlay(QWidget):
         heart_action = QAction("Показать сердечко", self)
         heart_action.triggered.connect(self._on_menu_heart)
         menu.addAction(heart_action)
+
+        if is_module_enabled("wedding") and not is_married():
+            propose_action = QAction("Сделать предложение 💍", self)
+            propose_action.triggered.connect(self._on_propose_marriage)
+            menu.addAction(propose_action)
 
         if self._chat_mode_active:
             stop_chat_action = QAction(f"Остановить общение («{self._chat_mode_target}»)", self)

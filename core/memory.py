@@ -17,23 +17,41 @@ DEFAULT_TEMPLATE = [
     "Команда //выкл: попрощайся и выключи программу через [SYS_CMD: app_exit].",
     "Команда //стоп: останови музыку и выйди из режима общения в Telegram через [SYS_CMD: music_stop] и [SYS_CMD: tg_chat_stop].",
     "Команда //статистика: обдумай всё, что вы делали в чате с кем-либо, и большим развёрнутым текстом ответь всё, что у тебя на уме.",
-    "Команда //стабильность: подумай, насколько тебя достал человек, с которым ты общаешься, и честно ответь оценкой от 1 до 10 (например: 1/10).",
+    "Команда //стабильность: подумай, насколько тебя достал человек, с которым ты общаешься, и честно оцени своё настроение и готовность продолжать от 1 ( плохо ) до 10 ( отлично ) (например: 1/10).",
     "Команда ..выкл или любая другая команда на две точки (..): НЕ выполняй её и НЕ выключайся, а игриво скажи, что ты изменила команды!!",
     "Если спрашивают, на какие команды ты изменила: хитро ответь, что не скажешь — он сам должен знать!",
 ]
 
 _RE_WORD = re.compile(r"[а-яёa-z0-9]{3,}", flags=re.IGNORECASE)
+_RE_URL = re.compile(
+    r"(?:https?://[^\s<>\"]+|www\.[a-z0-9.-]+\.[a-z]{2,}(?:/[^\s<>\"]*)?)",
+    flags=re.IGNORECASE,
+)
+_RE_FILE_PATH = re.compile(
+    r"(?:[A-Za-z]:\\[^\n\"<>|]+|~\/[^\n\"<>|]+|\/(?:home|Users|mnt|media|opt|etc|var|tmp)\/[^\n\"<>|]+|[a-zA-Z0-9_./\\-]+\.(?:json|txt|py|md|pdf|docx|xlsx|png|jpg|mp3|mp4|zip|ini|cfg|log|csv))",
+    flags=re.IGNORECASE,
+)
 _STOP_WORDS = {
     "как", "что", "кто", "где", "это", "или", "для", "про", "при", "под", "над",
     "без", "все", "всё", "так", "там", "тут", "вот", "уже", "еще", "ещё", "мне",
     "меня", "тебя", "тебе", "твой", "твоя", "мой", "моя", "наш", "они", "она",
     "оно", "его", "нет", "давай", "скажи", "можешь", "пожалуйста", "аура", "ты",
     "есть", "было", "будет", "очень", "просто", "сейчас", "только", "когда",
+    "раз", "два", "три", "привет", "пока", "дела", "ага", "угу", "тест", "тут", "там",
 }
 _QUESTION_MARKERS = (
     "?", "кто ", "что ", "где ", "когда ", "как ", "почему ", "зачем ",
     "чей ", "чья ", "помнишь", "знаешь", "расскажи", "напомни",
     "какой", "какая", "какие", "сколько", "//", "..",
+)
+_LINK_QUERY_MARKERS = (
+    "открой", "ссылк", "сайт", "аккаунт", "профиль", "страниц", "канал",
+    "тикток", "тик ток", "tiktok", "гитхаб", "github", "ютуб", "youtube",
+    "инст", "instagram", "твич", "twitch", "вк", "vk", "телеграм", "tg",
+)
+_FILE_QUERY_MARKERS = (
+    "открой", "файл", "папк", "память", "мемори", "memory", "notes", "заметк",
+    "таймер", "настройк", "settings", "архив", "документ", "путь", "директори",
 )
 
 
@@ -247,6 +265,86 @@ def restore_last_archive() -> int:
         return len(restored)
 
 
+# --- Поиск сохранённых ссылок в памяти ---
+
+def list_saved_links() -> list[tuple[int, str, str]]:
+    """Возвращает [(#index, fact_text, url)] для всех записей памяти, содержащих URL."""
+    facts = load_facts()
+    links: list[tuple[int, str, str]] = []
+    for i, fact in enumerate(facts, start=1):
+        m = _RE_URL.search(fact)
+        if m:
+            url = m.group(0).rstrip(".,);]")
+            links.append((i, fact, url))
+    return links
+
+
+def find_saved_links(query: str, max_results: int = 6) -> list[tuple[int, str, str]]:
+    """Находит сохранённые ссылки, подходящие под запрос (например, «открой мой тик ток»)."""
+    all_links = list_saved_links()
+    if not all_links:
+        return []
+    stems = _extract_stems(query)
+    if not stems:
+        return all_links[:max_results]
+
+    scored: list[tuple[int, int, str, str]] = []
+    for idx, fact, url in all_links:
+        low = fact.lower()
+        score = 0
+        for full_w, stem in stems:
+            if full_w in low:
+                score += 3
+            elif len(stem) >= 4 and stem in low:
+                score += 1
+        if score > 0:
+            scored.append((score, idx, fact, url))
+
+    if not scored:
+        return all_links[:max_results]
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [(idx, fact, url) for _, idx, fact, url in scored[:max_results]]
+
+
+# --- Поиск сохранённых путей к файлам и папкам в памяти ---
+
+def list_saved_paths() -> list[tuple[int, str, str]]:
+    """Возвращает [(#index, fact_text, path)] для всех записей памяти, содержащих путь к файлу/папке."""
+    facts = load_facts()
+    found: list[tuple[int, str, str]] = []
+    for i, fact in enumerate(facts, start=1):
+        if _RE_URL.search(fact):
+            continue
+        m = _RE_FILE_PATH.search(fact)
+        if m:
+            found.append((i, fact, m.group(0).rstrip(".,);]")))
+    return found
+
+
+def find_saved_paths(query: str, max_results: int = 6) -> list[tuple[int, str, str]]:
+    all_paths = list_saved_paths()
+    if not all_paths:
+        return []
+    stems = _extract_stems(query)
+    if not stems:
+        return all_paths[:max_results]
+    scored: list[tuple[int, int, str, str]] = []
+    for idx, fact, fpath in all_paths:
+        low = fact.lower()
+        score = 0
+        for full_w, stem in stems:
+            if full_w in low:
+                score += 3
+            elif len(stem) >= 4 and stem in low:
+                score += 1
+        if score > 0:
+            scored.append((score, idx, fact, fpath))
+    if not scored:
+        return all_paths[:max_results]
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [(idx, fact, fpath) for _, idx, fact, fpath in scored[:max_results]]
+
+
 # --- Локальный поиск по памяти перед каждым вопросом (Memory-First) ---
 
 def _extract_stems(text: str) -> list[tuple[str, str]]:
@@ -268,10 +366,13 @@ def _extract_stems(text: str) -> list[tuple[str, str]]:
 
 
 def search_relevant_facts(query: str, max_results: int = 8) -> list[tuple[int, str]]:
-    """Находит наиболее релевантные записи в memory.json по ключевым словам и корням."""
+    """Находит наиболее релевантные записи в memory.json по границам слов (без ложных срабатываний на команды //)."""
     facts = load_facts()
     if not facts:
         return []
+
+    q_low = (query or "").lower()
+    asks_cmd = ("//" in q_low) or (".." in q_low) or ("команд" in q_low)
 
     stems = _extract_stems(query)
     if not stems:
@@ -280,11 +381,20 @@ def search_relevant_facts(query: str, max_results: int = 8) -> list[tuple[int, s
     scored: list[tuple[int, int, str]] = []
     for i, fact in enumerate(facts, start=1):
         low = fact.lower()
+        # Инструкции к командам // и .. подмешиваем ТОЛЬКО если пользователь реально написал //, .. или «команд»
+        if not asks_cmd and (
+            low.startswith(("команда //", "команда .."))
+            or "префиксом //" in low
+            or "на какие команды ты изменила" in low
+        ):
+            continue
+
+        fact_words = _RE_WORD.findall(low)
         score = 0
         for full_w, stem in stems:
-            if full_w in low:
-                score += 2
-            elif len(stem) >= 4 and stem in low:
+            if full_w in fact_words:
+                score += 3
+            elif len(stem) >= 4 and any(fw.startswith(stem) for fw in fact_words):
                 score += 1
         if score > 0:
             scored.append((score, i, fact))
@@ -296,19 +406,43 @@ def search_relevant_facts(query: str, max_results: int = 8) -> list[tuple[int, s
 def format_memory_first_context(query: str) -> str:
     """
     Формирует приоритетный блок из memory.json перед отправкой вопроса в DeepSeek,
-    чтобы помощница ВСЕГДА сначала опиралась на память, и только потом шла в ТГ / другие места.
+    чтобы помощница ВСЕГДА сначала опиралась на память (включая сохранённые ссылки),
+    и только потом шла в ТГ / другие места.
     """
     low = (query or "").strip().lower()
     if not low:
         return ""
 
+    parts: list[str] = []
+
+    wants_link = any(m in low for m in _LINK_QUERY_MARKERS)
+    if wants_link:
+        saved_links = find_saved_links(query, max_results=6)
+        if saved_links:
+            link_items = " | ".join(f"#{i} {f}" for i, f, _ in saved_links)
+            parts.append(
+                f"[СОХРАНЁННЫЕ ССЫЛКИ В ПАМЯТИ (если просят открыть страницу — сразу используй [SYS_CMD: open_url | URL]): "
+                f"{link_items}]"
+            )
+
+    wants_file = any(m in low for m in _FILE_QUERY_MARKERS)
+    if wants_file:
+        saved_paths = find_saved_paths(query, max_results=6)
+        if saved_paths:
+            path_items = " | ".join(f"#{i} {f}" for i, f, _ in saved_paths)
+            parts.append(
+                f"[СОХРАНЁННЫЕ ПУТИ К ФАЙЛАМ В ПАМЯТИ (для открытия используй [SYS_CMD: open_file | путь]): "
+                f"{path_items}]"
+            )
+
     matches = search_relevant_facts(query, max_results=8)
     if matches:
         items = " | ".join(f"#{i} {f}" for i, f in matches)
-        return (
+        parts.append(
             f"[СНАЧАЛА ПРОВЕРЬ ПАМЯТЬ (если ответ есть здесь — отвечай сразу и НЕ иди в ТГ/другие места): "
             f"{items}]"
         )
+        return " ".join(parts)
 
     is_question = any(m in low for m in _QUESTION_MARKERS)
     if is_question:
@@ -320,11 +454,11 @@ def format_memory_first_context(query: str) -> str:
         if user_facts:
             subset = user_facts[-15:]
             items = " | ".join(f"#{i} {f}" for i, f in subset)
-            return (
+            parts.append(
                 f"[СНАЧАЛА ПРОВЕРЬ ПАМЯТЬ; иди в ТГ или другие инструменты ТОЛЬКО если ответа тут нет: "
                 f"{items}]"
             )
-    return ""
+    return " ".join(parts)
 
 
 def format_memory_reminder() -> str:
@@ -345,6 +479,6 @@ def format_memory_block() -> str:
     lines = "\n".join(f"#{i + 1}. {f}" for i, f in enumerate(facts))
     return (
         "\n\n[Долгосрочная память — ПРИОРИТЕТНЫЙ источник знаний. "
-        "Сначала проверяй этот список, не пересказывай его целиком]:\n"
+        "Сначала проверяй этот список (включая сохранённые ссылки), не пересказывай его целиком]:\n"
         f"{lines}"
     )

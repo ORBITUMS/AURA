@@ -1,16 +1,20 @@
-"""Реестр модулей AURA (базовые взаимоисключающие, дополнительные, платные) и автопроверка ПК."""
+"""Реестр модулей AURA 5.6 (базовые, дополнительные, пользовательские, платные),
+автоподключение в инструкции и автопроверка ПК."""
 
+import ast
 from dataclasses import dataclass
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 
-from config import DEFAULT_ASSISTANT_NAME
+from config import BASE_DIR, DEFAULT_ASSISTANT_NAME, USER_MODULES_DIR
 from core.settings import load_settings, update_settings
 
 IS_WINDOWS = sys.platform == "win32"
+_RE_SAFE_ID = re.compile(r"[^a-z0-9_]+")
 
 
 @dataclass(frozen=True)
@@ -18,9 +22,14 @@ class ModuleSpec:
     id: str
     title: str
     description: str
-    category: str          # "base" | "extra" | "paid"
+    category: str          # "base" | "extra" | "custom" | "paid"
     default_enabled: bool
     is_stub: bool = False
+    guide_title: str = ""
+    guide_body: str = ""
+    prompt_hint: str = ""
+    source_path: str = ""
+    settings_schema: tuple[dict, ...] = ()
 
 
 MODULES: tuple[ModuleSpec, ...] = (
@@ -31,6 +40,12 @@ MODULES: tuple[ModuleSpec, ...] = (
         description="Бесплатный веб-клиент DeepSeek через профиль Chromium (по умолчанию).",
         category="base",
         default_enabled=True,
+        guide_title="DeepSeek Web (ядро)",
+        guide_body=(
+            "При первом запуске откроется Chromium — войди в свой аккаунт DeepSeek один раз. "
+            "Сессия сохраняется в browser_profile/, поэтому при следующих стартах вход не требуется. "
+            "Новые сообщения, отправленные пока помощница думает, автоматически встают в очередь."
+        ),
     ),
     ModuleSpec(
         id="api_llm",
@@ -42,11 +57,43 @@ MODULES: tuple[ModuleSpec, ...] = (
     ),
     # --- Дополнительные модули ---
     ModuleSpec(
+        id="google_search",
+        title="Поиск в Google (AI Mode)",
+        description="По запросу «загугли ...» сразу открывает поиск Google AI Mode в браузере.",
+        category="extra",
+        default_enabled=True,
+        guide_title="Поиск в Google (AI Mode)",
+        guide_body=(
+            "Скажи или напиши «загугли погоду в Минске» или «найди в гугле как работает PyQt6» — "
+            "помощница мгновенно откроет вкладку Google AI Mode с готовым запросом. "
+            "Также можно сохранять ссылки в память («запомни ссылку на мой TikTok ...») и потом просить открыть их."
+        ),
+    ),
+    ModuleSpec(
+        id="wedding",
+        title="Свадьба ♡",
+        description="Добавляет одноразовую кнопку «Сделать предложение» в ПКМ-меню. После неё включает нежный режим.",
+        category="extra",
+        default_enabled=False,
+        guide_title="Модуль «Свадьба ♡»",
+        guide_body=(
+            "При включении модуля помощница сначала ведёт себя как обычно, но в ПКМ-меню рядом с "
+            "«Показать сердечко» появляется одноразовая кнопка «Сделать предложение 💍». "
+            "После предложения она радостно согласится и перейдёт в нежный режим («дорогой» или свой вариант в настройках)."
+        ),
+    ),
+    ModuleSpec(
         id="telegram",
         title="Telegram Web",
         description="Чтение, отправка, режим общения через команды и случайные @gif/@pic/@vid/@sticker/@wiki.",
         category="extra",
         default_enabled=True,
+        guide_title="Telegram Web и права доступа",
+        guide_body=(
+            "Попроси «прочитай чат с ...», «напиши ...» или «пообщайся в чате ... 10 минут». "
+            "Если в настройках выбран режим «Только хозяин», помощница игнорирует системные команды "
+            "(//выкл, //статистика, //стоп и просьбы выдать пароли) от других собеседников."
+        ),
     ),
     ModuleSpec(
         id="tg_voice",
@@ -54,6 +101,24 @@ MODULES: tuple[ModuleSpec, ...] = (
         description="Синтезирует речь текущим голосом (Silero / RVC) в MP3 и отправляет в чаты Telegram.",
         category="extra",
         default_enabled=True,
+        guide_title="Голосовые в Telegram (MP3)",
+        guide_body=(
+            "Напиши «отправь голосовое в чат ...» — помощница озвучит текст твоим текущим голосом (Silero или RVC) "
+            "и отправит готовый MP3 прямо в выбранный диалог."
+        ),
+    ),
+    ModuleSpec(
+        id="tg_files",
+        title="Отправка файлов в Telegram",
+        description="Ищет нужный файл на ПК по примерному описанию и отправляет его в указанный чат Telegram.",
+        category="extra",
+        default_enabled=True,
+        guide_title="Отправка файлов в Telegram",
+        guide_body=(
+            "Попроси отправить файл в любой чат — можно примерно, без точного пути "
+            "(например: «отправь Даше конспект по охране труда» или «скинь фото кота в чат ...»). "
+            "Помощница сама поищет подходящие файлы на ПК, выберет нужный и отправит в Telegram."
+        ),
     ),
     ModuleSpec(
         id="stream_mode",
@@ -61,6 +126,11 @@ MODULES: tuple[ModuleSpec, ...] = (
         description="Скриншот экрана каждую минуту с живым комментарием происходящего.",
         category="extra",
         default_enabled=False,
+        guide_title="Режим стрима (1 мин)",
+        guide_body=(
+            "Каждую минуту помощница делает скриншот экрана и живо комментирует игру, код или видео — "
+            "как соведущая на стриме. Выключается одним тумблером в настройках."
+        ),
     ),
     ModuleSpec(
         id="second_brain",
@@ -68,6 +138,11 @@ MODULES: tuple[ModuleSpec, ...] = (
         description="Раз в 50/75/100 ответов сжимает историю чата, открывает чистый диалог и переносит факты в память.",
         category="extra",
         default_enabled=False,
+        guide_title="Второй мозг",
+        guide_body=(
+            "Чтобы длинный чат в DeepSeek не тормозил, «Второй мозг» периодически делает краткую выжимку во второй вкладке, "
+            "переносит важные факты в memory.json и начинает свежую переписку без потери контекста."
+        ),
     ),
     ModuleSpec(
         id="voice_input",
@@ -75,6 +150,11 @@ MODULES: tuple[ModuleSpec, ...] = (
         description="Кнопка микрофона рядом с полем ввода — надиктовка сообщений голосом без клавиатуры.",
         category="extra",
         default_enabled=False,
+        guide_title="Голосовой ввод (микрофон)",
+        guide_body=(
+            "Нажми кнопку микрофона под строкой ввода — она загорится красным. Продиктуй фразу (до 45 секунд), "
+            "и после короткой паузы текст автоматически отправится помощнице."
+        ),
     ),
     ModuleSpec(
         id="wake_word",
@@ -82,6 +162,11 @@ MODULES: tuple[ModuleSpec, ...] = (
         description="Фоновое прослушивание микрофона: помощница отзывается, когда ты зовёшь её по имени.",
         category="extra",
         default_enabled=False,
+        guide_title="Отклик по имени",
+        guide_body=(
+            "В фоновом режиме микрофон ждёт текущее имя помощницы (например, «Аура»). "
+            "Позови её вслух и сразу продиктуй запрос — не нужно нажимать кнопки."
+        ),
     ),
     ModuleSpec(
         id="timers_notes",
@@ -89,6 +174,11 @@ MODULES: tuple[ModuleSpec, ...] = (
         description="Локальные таймеры без DeepSeek, список дел на день и напоминания раз в час.",
         category="extra",
         default_enabled=True,
+        guide_title="Таймеры и заметки",
+        guide_body=(
+            "Примеры: «поставь таймер на 5 минут пельмени», «запиши дело сдать лабу», «покажи мои дела». "
+            "Таймеры тикают локально без запросов к DeepSeek, а о невыполненных делах она мягко напомнит раз в час."
+        ),
     ),
     ModuleSpec(
         id="idle_chat",
@@ -96,6 +186,11 @@ MODULES: tuple[ModuleSpec, ...] = (
         description="Через 10 минут тишины сама пишет случайную милую реплику.",
         category="extra",
         default_enabled=True,
+        guide_title="Реакция на бездействие",
+        guide_body=(
+            "Если ты долго ничего не пишешь (по умолчанию 10 минут), помощница сама подаст голос короткой милой репликой, "
+            "чтобы рабочий стол оставался живым."
+        ),
     ),
     ModuleSpec(
         id="soundcloud",
@@ -103,6 +198,11 @@ MODULES: tuple[ModuleSpec, ...] = (
         description="Поиск и воспроизведение треков с SoundCloud.",
         category="extra",
         default_enabled=True,
+        guide_title="Музыка: SoundCloud и YouTube",
+        guide_body=(
+            "Попроси «включи на саундклауд ...» или «включи на ютубе ...». "
+            "Громкость регулируется на лету голосом или фразой «сделай звук 25»."
+        ),
     ),
     ModuleSpec(
         id="screen_control",
@@ -110,6 +210,11 @@ MODULES: tuple[ModuleSpec, ...] = (
         description="Координатная сетка поверх экрана, клики мышкой, ввод текста и самопроверка результата.",
         category="extra",
         default_enabled=False,
+        guide_title="Управление мышью по экрану",
+        guide_body=(
+            "Помощница может наложить координатную сетку A1..L8 на экран, кликнуть по нужной кнопке, "
+            "ввести текст или нажать горячую клавишу. На Wayland используется ydotool, на X11 и Windows — pyautogui."
+        ),
     ),
     ModuleSpec(
         id="resource_monitor",
@@ -117,8 +222,56 @@ MODULES: tuple[ModuleSpec, ...] = (
         description="Отображение потребления CPU, RAM и GPU процессом приложения в меню настроек.",
         category="extra",
         default_enabled=True,
+        guide_title="Мониторинг ресурсов ПК",
+        guide_body=(
+            "В окне настроек на вкладке мониторинга в реальном времени показывается нагрузка AURA на CPU, RAM и GPU."
+        ),
     ),
-    # --- Платные модули (заглушка) ---
+    ModuleSpec(
+        id="global_hotkey",
+        title="Глобальный хоткей скрытия",
+        description="Быстро прячет и возвращает оверлей одной комбинацией клавиш (по умолчанию Alt+A).",
+        category="extra",
+        default_enabled=True,
+        guide_title="Глобальный хоткей (Alt+A)",
+        guide_body=(
+            "Нажми выбранную комбинацию клавиш (по умолчанию Alt+A) из любого окна или игры — "
+            "помощница мгновенно спрячется, а при повторном нажатии вернётся. Комбинацию можно сменить в Настройках."
+        ),
+    ),
+    ModuleSpec(
+        id="auto_updater",
+        title="Автообновление (GitHub)",
+        description="Проверяет свежие коммиты ORBITUMS/AURA и обновляет проект из ZIP-архива в один клик.",
+        category="extra",
+        default_enabled=True,
+        guide_title="Автообновление (GitHub)",
+        guide_body=(
+            "В Настройки → Автообновление можно проверить обновления и скачать свежий ZIP ветки main "
+            "из ORBITUMS/AURA, не затрагивая browser_profile/, голоса RVC, музыку и свои модули."
+        ),
+    ),
+    ModuleSpec(
+        id="eye_care",
+        title="Забота о глазах (20-20-20)",
+        description="Раз в 20 минут мягко напоминает оторваться от экрана на 20 секунд (локально, без DeepSeek).",
+        category="extra",
+        default_enabled=False,
+        guide_title="Таймер 20-20-20 и активное окно",
+        guide_body=(
+            "Раз в 20 минут помощница локально (со спрайтом sleepy.png или idea.png) напоминает посмотреть "
+            "вдаль на 20 секунд, чтобы глаза отдохнули."
+        ),
+    ),
+    # --- Платные модули (заглушки) ---
+    ModuleSpec(
+        id="tiktok_pro",
+        title="Вести TikTok (скоро)",
+        description="Заглушка платного модуля автоматического ведения TikTok-аккаунта.",
+        category="paid",
+        default_enabled=False,
+        is_stub=True,
+    ),
     ModuleSpec(
         id="uno_pro",
         title="UNO (скоро)",
@@ -131,6 +284,9 @@ MODULES: tuple[ModuleSpec, ...] = (
 
 MODULES_BY_ID: dict[str, ModuleSpec] = {m.id: m for m in MODULES}
 BASE_MODULE_IDS: tuple[str, ...] = tuple(m.id for m in MODULES if m.category == "base")
+TELEGRAM_MODULE_IDS: tuple[str, ...] = ("telegram", "tg_voice", "tg_files")
+
+_CUSTOM_MODULES_CACHE: list[ModuleSpec] = []
 
 PC_TOOL_LABELS: dict[str, str] = {
     "vscode": "Visual Studio Code (команда открытия редактора)",
@@ -140,6 +296,330 @@ PC_TOOL_LABELS: dict[str, str] = {
     "microphone": "Микрофон (библиотека SpeechRecognition для голоса)",
     "screen_click": "Управление мышью и клавиатурой (pyautogui)",
 }
+
+
+def _slugify_id(raw: str) -> str:
+    translit = {
+        "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+        "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+        "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+        "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch",
+        "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    }
+    lowered = "".join(translit.get(ch, ch) for ch in raw.strip().lower())
+    slug = _RE_SAFE_ID.sub("_", lowered).strip("_")
+    return slug or "custom_module"
+
+
+def _parse_custom_module_file(py_file: Path) -> ModuleSpec | None:
+    """Безопасно извлекает MODULE_META из пользовательского .py файла через AST без его исполнения."""
+    try:
+        src = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(py_file))
+    except Exception as e:
+        print(f"[Modules] Пропущен пользовательский модуль {py_file.name}: {e}")
+        return None
+
+    raw_meta: dict = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "MODULE_META":
+                    try:
+                        val = ast.literal_eval(node.value)
+                        if isinstance(val, dict):
+                            raw_meta = val
+                    except Exception:
+                        pass
+
+    def _mstr(key: str) -> str:
+        v = raw_meta.get(key)
+        return str(v).strip() if v is not None else ""
+
+    raw_settings = raw_meta.get("settings")
+    settings_schema: list[dict] = []
+    if isinstance(raw_settings, (list, tuple)):
+        for item in raw_settings:
+            if isinstance(item, dict) and item.get("key") and item.get("label"):
+                settings_schema.append(dict(item))
+
+    stem = _slugify_id(_mstr("id") or py_file.stem)
+    if stem in MODULES_BY_ID:
+        stem = f"custom_{stem}"
+
+    doc = (ast.get_docstring(tree) or "").strip()
+    title = _mstr("title") or py_file.stem.replace("_", " ").title()
+    description = _mstr("description") or doc or "Самостоятельный модуль."
+    guide_title = _mstr("guide_title") or title
+    guide_body = _mstr("guide_body") or description
+    prompt_hint = _mstr("prompt_hint")
+
+    return ModuleSpec(
+        id=stem,
+        title=title,
+        description=description,
+        category="custom",
+        default_enabled=True,
+        is_stub=False,
+        guide_title=guide_title,
+        guide_body=guide_body,
+        prompt_hint=prompt_hint,
+        source_path=str(py_file),
+        settings_schema=tuple(settings_schema),
+    )
+
+
+def _parse_builtin_module_file(py_file: Path) -> ModuleSpec | None:
+    """Читает MODULE_META из встроенного файла modules/*.py, делая модуль полностью самостоятельным."""
+    try:
+        src = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(py_file))
+    except Exception:
+        return None
+
+    raw_meta: dict = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "MODULE_META":
+                    try:
+                        val = ast.literal_eval(node.value)
+                        if isinstance(val, dict):
+                            raw_meta = val
+                    except Exception:
+                        pass
+    if not raw_meta:
+        return None
+
+    def _mstr(key: str) -> str:
+        v = raw_meta.get(key)
+        return str(v).strip() if v is not None else ""
+
+    mod_id = _slugify_id(_mstr("id") or py_file.stem)
+    category = _mstr("category") or "extra"
+    if category not in ("base", "extra", "paid"):
+        category = "extra"
+
+    raw_settings = raw_meta.get("settings")
+    settings_schema: list[dict] = []
+    if isinstance(raw_settings, (list, tuple)):
+        for item in raw_settings:
+            if isinstance(item, dict) and item.get("key") and item.get("label"):
+                settings_schema.append(dict(item))
+
+    title = _mstr("title") or py_file.stem.replace("_", " ").title()
+    description = _mstr("description") or (ast.get_docstring(tree) or "").strip()
+    guide_title = _mstr("guide_title") or title
+    guide_body = _mstr("guide_body") or description
+    prompt_hint = _mstr("prompt_hint")
+
+    return ModuleSpec(
+        id=mod_id,
+        title=title,
+        description=description,
+        category=category,
+        default_enabled=bool(raw_meta.get("default_enabled", False)),
+        is_stub=bool(raw_meta.get("is_stub", False)),
+        guide_title=guide_title,
+        guide_body=guide_body,
+        prompt_hint=prompt_hint,
+        source_path=str(py_file),
+        settings_schema=tuple(settings_schema),
+    )
+
+
+def _merge_builtin_module_metas() -> None:
+    """Обновляет встроенный реестр MODULES данными MODULE_META прямо из файлов modules/*.py."""
+    global MODULES, MODULES_BY_ID, BASE_MODULE_IDS
+    modules_dir = BASE_DIR / "modules"
+    if not modules_dir.is_dir():
+        return
+
+    overrides: dict[str, ModuleSpec] = {}
+    for py_file in sorted(modules_dir.glob("*.py")):
+        if py_file.name.startswith("_"):
+            continue
+        spec = _parse_builtin_module_file(py_file)
+        if spec:
+            overrides[spec.id] = spec
+
+    if not overrides:
+        return
+
+    merged: list[ModuleSpec] = []
+    seen: set[str] = set()
+    for base_spec in MODULES:
+        if base_spec.id in overrides:
+            merged.append(overrides[base_spec.id])
+        else:
+            merged.append(base_spec)
+        seen.add(base_spec.id)
+
+    for mod_id, spec in overrides.items():
+        if mod_id not in seen:
+            merged.append(spec)
+
+    MODULES = tuple(merged)
+    MODULES_BY_ID = {m.id: m for m in MODULES}
+    BASE_MODULE_IDS = tuple(m.id for m in MODULES if m.category == "base")
+
+
+def reload_custom_modules() -> list[ModuleSpec]:
+    """Сканирует modules/custom/*.py и обновляет кэш пользовательских модулей."""
+    global _CUSTOM_MODULES_CACHE
+    USER_MODULES_DIR.mkdir(parents=True, exist_ok=True)
+    found: list[ModuleSpec] = []
+    seen: set[str] = set()
+    for py_file in sorted(USER_MODULES_DIR.glob("*.py")):
+        if py_file.name.startswith("_"):
+            continue
+        spec = _parse_custom_module_file(py_file)
+        if spec and spec.id not in seen:
+            seen.add(spec.id)
+            found.append(spec)
+    _CUSTOM_MODULES_CACHE = found
+    return list(found)
+
+
+def get_custom_modules() -> list[ModuleSpec]:
+    if not _CUSTOM_MODULES_CACHE and USER_MODULES_DIR.exists():
+        return reload_custom_modules()
+    return list(_CUSTOM_MODULES_CACHE)
+
+
+def get_all_modules() -> list[ModuleSpec]:
+    return list(MODULES) + reload_custom_modules()
+
+
+def get_module_by_id(module_id: str) -> ModuleSpec | None:
+    if module_id in MODULES_BY_ID:
+        return MODULES_BY_ID[module_id]
+    for spec in get_custom_modules():
+        if spec.id == module_id:
+            return spec
+    for spec in reload_custom_modules():
+        if spec.id == module_id:
+            return spec
+    return None
+
+
+def install_custom_module_file(src_path: str | Path) -> tuple[bool, str, ModuleSpec | None]:
+    """Копирует пользовательский .py файл в modules/custom/, проверяет синтаксис и подключает его."""
+    src = Path(src_path)
+    if not src.is_file() or src.suffix.lower() != ".py":
+        return False, "Выберите корректный Python-файл (.py).", None
+
+    try:
+        code = src.read_text(encoding="utf-8")
+        compile(code, str(src), "exec")
+    except Exception as e:
+        return False, f"Ошибка синтаксиса в файле {src.name}: {e}", None
+
+    USER_MODULES_DIR.mkdir(parents=True, exist_ok=True)
+    dst_name = _slugify_id(src.stem) + ".py"
+    dst = USER_MODULES_DIR / dst_name
+    try:
+        shutil.copy2(src, dst)
+    except Exception as e:
+        return False, f"Не удалось скопировать файл: {e}", None
+
+    reload_custom_modules()
+    spec = _parse_custom_module_file(dst)
+    if not spec:
+        return False, "Файл скопирован, но не удалось прочитать его метаданные.", None
+
+    set_module_enabled(spec.id, True)
+    print(f"[Modules] Подключён пользовательский модуль: {spec.title} ({dst.name})")
+    return True, f"Модуль «{spec.title}» добавлен и включён!", spec
+
+
+def create_custom_module_template(
+    title: str,
+    description: str,
+    guide_body: str = "",
+    prompt_hint: str = "",
+) -> tuple[bool, str, ModuleSpec | None]:
+    """Создаёт готовый .py шаблон пользовательского модуля в modules/custom/ и сразу включает его."""
+    clean_title = title.strip()
+    if not clean_title:
+        return False, "Укажите название модуля.", None
+
+    mod_id = _slugify_id(clean_title)
+    if mod_id in MODULES_BY_ID:
+        mod_id = f"custom_{mod_id}"
+
+    USER_MODULES_DIR.mkdir(parents=True, exist_ok=True)
+    dst = USER_MODULES_DIR / f"{mod_id}.py"
+    suffix = 2
+    while dst.exists():
+        dst = USER_MODULES_DIR / f"{mod_id}_{suffix}.py"
+        suffix += 1
+    final_id = dst.stem
+
+    clean_desc = description.strip() or f"Пользовательский модуль «{clean_title}»."
+    clean_guide = guide_body.strip() or clean_desc
+    clean_prompt = prompt_hint.strip()
+
+    content = (
+        f'"""Пользовательский модуль AURA: {clean_title}."""\n\n'
+        "MODULE_META = {\n"
+        f"    'id': {final_id!r},\n"
+        f"    'title': {clean_title!r},\n"
+        f"    'description': {clean_desc!r},\n"
+        f"    'guide_title': {clean_title!r},\n"
+        f"    'guide_body': {clean_guide!r},\n"
+        f"    'prompt_hint': {clean_prompt!r},\n"
+        "}\n"
+    )
+    try:
+        dst.write_text(content, encoding="utf-8")
+    except Exception as e:
+        return False, f"Не удалось создать файл модуля: {e}", None
+
+    reload_custom_modules()
+    spec = _parse_custom_module_file(dst)
+    if spec:
+        set_module_enabled(spec.id, True)
+    return True, f"Модуль «{clean_title}» создан ({dst.name}) и подключён в инструкции!", spec
+
+
+def remove_custom_module(module_id: str) -> tuple[bool, str]:
+    """Удаляет пользовательский модуль из modules/custom/."""
+    spec = get_module_by_id(module_id)
+    if not spec or spec.category != "custom" or not spec.source_path:
+        return False, "Можно удалять только пользовательские модули."
+    try:
+        Path(spec.source_path).unlink(missing_ok=True)
+    except Exception as e:
+        return False, f"Не удалось удалить файл: {e}"
+    reload_custom_modules()
+    return True, f"Модуль «{spec.title}» удалён."
+
+
+def get_custom_module_prompts() -> list[str]:
+    """Возвращает промпт-инструкции от всех включённых пользовательских модулей."""
+    hints: list[str] = []
+    for spec in reload_custom_modules():
+        if is_module_enabled(spec.id) and spec.prompt_hint:
+            hints.append(f"[{spec.title}] {spec.prompt_hint}")
+    return hints
+
+
+def get_enabled_module_guides() -> list[dict[str, str]]:
+    """Автоматически собирает разделы инструкций для всех включённых модулей."""
+    guides: list[dict[str, str]] = []
+    for spec in get_all_modules():
+        if not spec.guide_body:
+            continue
+        if not is_module_enabled(spec.id):
+            continue
+        guides.append({
+            "id": spec.id,
+            "title": spec.guide_title or spec.title,
+            "body": spec.guide_body,
+            "category": spec.category,
+        })
+    return guides
 
 
 def _has_module(py_mod: str) -> bool:
@@ -194,6 +674,8 @@ def is_tool_available(tool_id: str) -> bool:
 # --- Управление модулями ---
 
 def get_modules_by_category(category: str) -> list[ModuleSpec]:
+    if category == "custom":
+        return reload_custom_modules()
     return [m for m in MODULES if m.category == category]
 
 
@@ -216,7 +698,7 @@ def get_enabled_modules_map() -> dict[str, bool]:
     base = get_base_module()
 
     result: dict[str, bool] = {}
-    for spec in MODULES:
+    for spec in get_all_modules():
         if spec.category == "base":
             result[spec.id] = (spec.id == base)
         elif spec.category == "paid":
@@ -229,7 +711,7 @@ def get_enabled_modules_map() -> dict[str, bool]:
 
 
 def is_module_enabled(module_id: str) -> bool:
-    spec = MODULES_BY_ID.get(module_id)
+    spec = get_module_by_id(module_id)
     if not spec:
         return False
     if spec.category == "base":
@@ -240,7 +722,7 @@ def is_module_enabled(module_id: str) -> bool:
 
 
 def set_module_enabled(module_id: str, enabled: bool) -> bool:
-    spec = MODULES_BY_ID.get(module_id)
+    spec = get_module_by_id(module_id)
     if not spec or spec.category == "paid":
         return False
     if spec.category == "base":
@@ -276,3 +758,6 @@ def is_setup_completed() -> bool:
 
 def mark_setup_completed() -> None:
     update_settings(setup_completed=True)
+
+
+_merge_builtin_module_metas()

@@ -8,7 +8,7 @@ elif sys.platform == "win32":
     # Чтобы на панели задач Windows отображалась иконка AURA, а не стандартная иконка Python
     try:
         import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ApexNightshot.AURA.5")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ApexNightshot.AURA.5.6")
     except Exception:
         pass
 
@@ -16,7 +16,7 @@ from PyQt6.QtCore import QTimer, Qt
 from PyQt6.QtGui import QIcon, QPainter, QPainterPath, QPixmap
 from PyQt6.QtWidgets import QApplication, QDialog
 
-from config import SPRITES_DIR
+from config import APP_VERSION, SPRITES_DIR, USER_MODULES_DIR
 from core.module_manager import is_setup_completed
 from ui.overlay import WaifuOverlay
 from ui.setup_wizard import SetupWizard
@@ -24,7 +24,7 @@ from ui.setup_wizard import SetupWizard
 
 def _load_app_icon() -> QIcon:
     """Создаёт аккуратную круглую иконку приложения из спрайта AURA (или assets/sprites/icon.png)."""
-    for candidate in ("icon.ico", "icon.png", "love.png", "happy.png", "neutral.png"):
+    for candidate in ("icon.ico", "icon.png", "love.png", "neko.png", "happy.png", "neutral.png"):
         path = SPRITES_DIR / candidate
         if not path.is_file():
             continue
@@ -56,9 +56,12 @@ def _load_app_icon() -> QIcon:
 
 
 def main() -> None:
+    USER_MODULES_DIR.mkdir(parents=True, exist_ok=True)
+
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("AURA")
+    app.setApplicationVersion(APP_VERSION)
 
     app_icon = _load_app_icon()
     if not app_icon.isNull():

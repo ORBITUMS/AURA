@@ -3,7 +3,7 @@ import re
 import threading
 from typing import Any, Callable
 
-from config import SETTINGS_FILE
+from config import ACCESS_MODE_DEFAULT, SETTINGS_FILE, WEDDING_DEFAULT_PET_NAME
 
 _lock = threading.Lock()
 _RE_INT = re.compile(r"-?\d+")
@@ -45,6 +45,25 @@ def update_settings(**kwargs: Any) -> dict[str, Any]:
         except Exception as e:
             print(f"[Settings] Не удалось сохранить settings.json: {e}")
         return data
+
+
+# --- Права доступа (только хозяин / все собеседники) ---
+
+def get_access_mode() -> str:
+    val = str(load_settings().get("access_mode", ACCESS_MODE_DEFAULT)).strip().lower()
+    return val if val in ("owner_only", "everyone") else ACCESS_MODE_DEFAULT
+
+
+def is_owner_only_mode() -> bool:
+    return get_access_mode() == "owner_only"
+
+
+def get_owner_aliases() -> list[str]:
+    """Имена/ники хозяина (через запятую), чтобы отличать его в групповых чатах Telegram."""
+    raw = str(load_settings().get("owner_tg_name", "")).strip()
+    if not raw:
+        return []
+    return [part.strip().lower() for part in raw.split(",") if part.strip()]
 
 
 # --- Парсеры для безопасного самоизменения настроек ([SET_OPT: ключ | значение]) ---
@@ -133,8 +152,18 @@ def _parse_side(raw: str) -> str:
     raise ValueError("допустимо: left (слева) или right (справа)")
 
 
+def _parse_access_mode(raw: str) -> str:
+    low = raw.strip().lower()
+    if low in ("owner_only", "owner", "хозяин", "только_хозяин", "только хозяин"):
+        return "owner_only"
+    if low in ("everyone", "all", "все", "всех"):
+        return "everyone"
+    raise ValueError("допустимо: owner_only (только хозяин) или everyone (все)")
+
+
 AGENT_SETTING_SPECS: dict[str, dict[str, Any]] = {
     "assistant_name": {"label": "Имя помощницы", "parser": _parse_name, "hint": "текст"},
+    "wedding_pet_name": {"label": "Ласковое обращение (Свадьба)", "parser": _parse_name, "hint": WEDDING_DEFAULT_PET_NAME},
     "voice_volume": {"label": "Громкость голоса", "parser": _make_int_range(0, 100), "hint": "0..100"},
     "muted": {"label": "Режим без звука", "parser": _parse_bool, "hint": "вкл/выкл"},
     "rvc_pitch": {"label": "Тон RVC", "parser": _make_int_range(-12, 12), "hint": "-12..12"},
@@ -173,6 +202,7 @@ AGENT_SETTING_SPECS: dict[str, dict[str, Any]] = {
 _KEY_ALIASES: dict[str, str] = {
     "имя": "assistant_name",
     "name": "assistant_name",
+    "обращение": "wedding_pet_name",
     "громкость_голоса": "voice_volume",
     "без_звука": "muted",
     "тон": "rvc_pitch",
@@ -199,10 +229,10 @@ def apply_agent_setting(raw_key: str, raw_value: str) -> tuple[bool, str, str | 
 
     if norm.startswith("module_"):
         mod_id = norm.removeprefix("module_")
-        from core.module_manager import MODULES_BY_ID, set_module_enabled
+        from core.module_manager import get_module_by_id, set_module_enabled
 
-        spec = MODULES_BY_ID.get(mod_id)
-        if not spec or spec.category != "extra":
+        spec = get_module_by_id(mod_id)
+        if not spec or spec.category not in ("extra", "custom"):
             return False, f"Неизвестный или системный модуль: {mod_id}.", None, None
         try:
             enabled = _parse_bool(raw_value)

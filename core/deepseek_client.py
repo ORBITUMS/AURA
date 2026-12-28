@@ -44,11 +44,18 @@ from core.prompts import (
     build_tg_chat_prompt,
     build_watch_screen_prompt,
 )
-from core.settings import apply_agent_setting, load_settings, update_settings
+from core.settings import (
+    apply_agent_setting,
+    get_access_mode,
+    is_owner_only_mode,
+    load_settings,
+    update_settings,
+)
 from core.system_control import SystemController
 from core.telegram_web import TelegramWebClient
 from modules.screen_control import ScreenController, is_mouse_available
 from modules.second_brain import SecondBrainManager
+from modules.tg_files import format_candidates_for_llm, search_files_on_pc
 from modules.timers_notes import (
     add_note,
     add_timer,
@@ -71,6 +78,8 @@ _RE_TG_SEND = re.compile(r"\[TG_SEND:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags
 _RE_TG_SAY = re.compile(r"\[TG_SAY:\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
 _RE_TG_VOICE = re.compile(r"\[TG_VOICE:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
 _RE_TG_VOICE_SAY = re.compile(r"\[TG_VOICE_SAY:\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_TG_FILE = re.compile(r"\[TG_FILE:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_TG_FILE_FIND = re.compile(r"\[TG_FILE_FIND:\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
 _RE_TG_INLINE = re.compile(r"\[TG_INLINE:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
 _RE_TG_CHAT_START = re.compile(
     r"\[TG_CHAT_START:\s*([^|\]]+?)(?:\s*\|\s*(\d+)[^\]]*)?\s*\]",
@@ -98,9 +107,27 @@ _RE_CLEAN_TAGS = re.compile(
 )
 _RE_SKIP = re.compile(r"^\s*\[?SKIP\]?\s*$", flags=re.IGNORECASE)
 _RE_SILENT = re.compile(r"\[SILENT\]", flags=re.IGNORECASE)
-_RE_ANY_EMOTION = re.compile(r"\[(?:NEUTRAL|HAPPY|SHY|ANGRY|LOVE|SAD|SURPRISED|WINK|EXPLAIN)\]\s*", flags=re.IGNORECASE)
+_RE_ANY_EMOTION = re.compile(
+    r"\[(?:NEUTRAL|HAPPY|SHY|ANGRY|LOVE|SAD|SURPRISED|WINK|EXPLAIN|IDEA|NEKO|SEARCH|SLEEPY|SMUG)\]\s*",
+    flags=re.IGNORECASE,
+)
 _RE_QUOTED = re.compile(r"[«\"]([^»\"]+)[»\"]")
 _PLACEHOLDER_CHATS = {"название чата", "имя чата", "имячата", "чат", "другой чат", "название чата или имя"}
+
+# Опасные действия, которые никогда не выполняются по команде чужих собеседников в Telegram
+_STRANGER_BLOCKED_ACTIONS = {
+    "app_exit",
+    "exit",
+    "shutdown",
+    "open_vscode",
+    "mouse_click",
+    "mouse_double",
+    "mouse_right",
+    "type_text",
+    "key_press",
+    "screen_grid",
+    "open_file",
+}
 
 # Очистка мусорных сносок DeepSeek (вида " .-\n1\n-\n2\n-\n4\n-" или " -1-2-4")
 _RE_CITATIONS_BLOCK = re.compile(r"(?:\s*-\s*\n?\s*\d{1,3}(?:\s*\n?\s*-\s*\n?\s*\d{1,3})*\s*\n?\s*-?)")
@@ -193,7 +220,7 @@ _JS_BTN_IS_ACTIVE = """
 
 
 def clean_deepseek_citations(text: str) -> str:
-    """Убирает мусорные сноски DeepSeek (вида .-\\n1\\n-\\n2\\n-\\n4) и лишние пробелы перед знаками."""
+    """Убирает мусорные сноски DeepSeek (вида .-\n1\n-\n2\n-\n4) и лишние пробелы перед знаками."""
     if not text:
         return ""
     out = _RE_CITATIONS_BLOCK.sub("", text)
@@ -252,6 +279,27 @@ def extract_tg_voice_say(text: str) -> tuple[str, list[str]]:
     items = [m.strip() for m in _RE_TG_VOICE_SAY.findall(text) if m.strip()]
     clean = _RE_TG_VOICE_SAY.sub("", text).strip()
     return clean, items
+
+
+def extract_tg_file(text: str) -> tuple[str, tuple[str, str] | None]:
+    m = _RE_TG_FILE.search(text)
+    if not m:
+        return text, None
+    chat_name = m.group(1).strip().strip("«»\"'")
+    file_query = m.group(2).strip().strip("«»\"'")
+    clean = (text[:m.start()] + text[m.end():]).strip()
+    if chat_name.lower() in _PLACEHOLDER_CHATS or not file_query:
+        return clean, None
+    return clean, (chat_name, file_query)
+
+
+def extract_tg_file_find(text: str) -> tuple[str, str | None]:
+    m = _RE_TG_FILE_FIND.search(text)
+    if not m:
+        return text, None
+    query = m.group(1).strip().strip("«»\"'")
+    clean = (text[:m.start()] + text[m.end():]).strip()
+    return clean, (query or None)
 
 
 def extract_tg_inline(text: str) -> tuple[str, list[str]]:
@@ -887,7 +935,9 @@ class DeepSeekClient:
         return clean, results, wants_list
 
     def _run_sys_commands(
-        self, sys_cmds: list[str]
+        self,
+        sys_cmds: list[str],
+        allow_dangerous: bool = True,
     ) -> tuple[list[tuple[bool, str]], bool, bool, bool, str | None]:
         """Возвращает (results, wants_screen, wants_grid, did_input_action, next_hint)."""
         results: list[tuple[bool, str]] = []
@@ -900,6 +950,10 @@ class DeepSeekClient:
             parts = [p.strip() for p in cmd.split("|", 1)]
             action = parts[0].lower()
             arg = parts[1] if len(parts) > 1 else ""
+
+            if not allow_dangerous and action in _STRANGER_BLOCKED_ACTIONS:
+                print(f"[Security] Заблокирована системная команда «{action}» от чужого собеседника.")
+                continue
 
             if action == "look_screen":
                 wants_screen = True
@@ -922,6 +976,14 @@ class DeepSeekClient:
                 self.pending_stop_tg = True
                 self.stop_tg_chat_mode()
                 results.append((True, "Вышла из режима общения в Telegram."))
+                continue
+            if action == "google_search":
+                if not is_module_enabled("google_search"):
+                    results.append((False, "Модуль «Поиск в Google (AI Mode)» выключен в настройках."))
+                    continue
+                ok, msg = self._sys.execute(cmd)
+                print(f"[System] {cmd} -> {msg}")
+                results.append((ok, msg))
                 continue
             if action in ("mouse_click", "mouse_double", "mouse_right", "type_text", "key_press"):
                 if not is_module_enabled("screen_control"):
@@ -974,6 +1036,8 @@ class DeepSeekClient:
         clean_text, tn_results, wants_note_list = self._apply_timers_notes_ops(clean_text)
 
         clean_text, sys_cmds = extract_sys_commands(clean_text)
+        if sys_cmds:
+            print(f"[Cmd] SYS_CMD -> {sys_cmds}")
         sys_results, wants_screen, wants_grid, did_input_action, next_hint = self._run_sys_commands(sys_cmds)
 
         all_results = opt_results + tn_results + sys_results
@@ -1115,6 +1179,57 @@ class DeepSeekClient:
                 report = f"(Отправила голосовое MP3 → {chat_name})"
                 clean_text = f"{clean_text}\n{report}" if clean_text else report
 
+        # Поиск файлов на ПК для отправки в Telegram (модель сама посмотрит список и выберет нужный)
+        clean_text, tg_file_find = extract_tg_file_find(clean_text)
+        if tg_file_find and steps_left > 0:
+            if not (self.tg_enabled and is_module_enabled("telegram") and is_module_enabled("tg_files")):
+                return "shy", "Включи модули Telegram и «Отправка файлов в Telegram» в настройках!"
+            print(f"[Cmd] TG_FILE_FIND -> «{tg_file_find}»")
+            candidates = search_files_on_pc(tg_file_find, max_results=8)
+            listing = format_candidates_for_llm(tg_file_find, candidates)
+            return self.send_message(
+                f"[СИСТЕМА — Поиск файлов на ПК]:\n{listing}\n"
+                "Выбери подходящий файл и отправь его командой [TG_FILE: ИмяЧата | полный_путь] "
+                "(или уточни у пользователя, если ничего подходящего нет).",
+                include_time=False,
+                steps_left=steps_left - 1,
+                include_memory=False,
+            )
+
+        # Отправка файла с ПК в Telegram (по точному пути или примерному описанию)
+        clean_text, tg_file = extract_tg_file(clean_text)
+        if tg_file:
+            chat_name, file_query = tg_file
+            if not (self.tg_enabled and is_module_enabled("telegram") and is_module_enabled("tg_files")):
+                return "shy", "Включи модули Telegram и «Отправка файлов в Telegram» в настройках!"
+            print(f"[Cmd] TG_FILE -> чат «{chat_name}», запрос «{file_query}»")
+            candidates = search_files_on_pc(file_query, max_results=6)
+            if not candidates:
+                return "sad", f"Не нашла на ПК файл «{file_query}» — подскажи точное название или папку!"
+            # Если файл найден не по точному пути и есть несколько похожих кандидатов — даём модели выбрать самой
+            best_path, best_score = candidates[0]
+            ambiguous = (
+                len(candidates) > 1
+                and best_score < 50
+                and (best_score - candidates[1][1]) < 8
+                and steps_left > 0
+            )
+            if ambiguous:
+                listing = format_candidates_for_llm(file_query, candidates)
+                return self.send_message(
+                    f"[СИСТЕМА — Найдено несколько файлов для чата «{chat_name}»]:\n{listing}\n"
+                    f"Выбери самый подходящий и отправь строго командой [TG_FILE: {chat_name} | полный_путь].",
+                    include_time=False,
+                    steps_left=steps_left - 1,
+                    include_memory=False,
+                )
+            if self._tg:
+                ok, status_msg = self._tg.send_file(best_path, chat_name=chat_name)
+                if not ok:
+                    return "sad", status_msg
+                report = f"(Отправила файл «{best_path.name}» → {chat_name})"
+                clean_text = f"{clean_text}\n{report}" if clean_text else report
+
         clean_text = clean_deepseek_citations(_RE_ANY_EMOTION.sub("", _RE_CLEAN_TAGS.sub("", clean_text)))
 
         if next_hint is not None and steps_left > 0 and not self._aborted and not self._cancel_current:
@@ -1138,6 +1253,15 @@ class DeepSeekClient:
 
     # --- Режим общения в Telegram ---
 
+    def _is_incoming_from_owner(self, incoming_messages: list[str] | None, history: list[str]) -> bool:
+        if incoming_messages:
+            return any(msg.startswith("Пользователь:") for msg in incoming_messages)
+        if self._tg:
+            return self._tg.last_poll_from_owner
+        if history:
+            return history[-1].startswith("Пользователь:")
+        return True
+
     def reply_in_tg_chat(
         self,
         chat_name: str,
@@ -1159,6 +1283,11 @@ class DeepSeekClient:
             history = self._tg.get_recent_history(limit=lim)
         else:
             history = []
+
+        from_owner = self._is_incoming_from_owner(incoming_messages, history)
+        access_mode = get_access_mode()
+        owner_only = is_owner_only_mode()
+        allow_commands = from_owner or (not owner_only)
 
         history_block = "\n".join(history) if history else "(пусто)"
         focus = f"Новое: «{' / '.join(incoming_messages)}»." if incoming_messages else ""
@@ -1188,6 +1317,8 @@ class DeepSeekClient:
             send_full_rules=send_full_rules,
             suggest_inline=suggest_inline,
             steps_left=steps_left,
+            from_owner=from_owner,
+            access_mode=access_mode,
         )
 
         emotion, reply = self.send_message(
@@ -1204,11 +1335,26 @@ class DeepSeekClient:
             print(f"[TG Chat] Решила не отвечать в «{chat_name}».")
             return "neutral", ""
 
-        clean_reply = self._apply_memory_ops(reply)
-        clean_reply, opt_results = self._apply_setting_ops(clean_reply)
-        clean_reply, tn_results, wants_note_list = self._apply_timers_notes_ops(clean_reply)
-        clean_reply, sys_cmds = extract_sys_commands(clean_reply)
-        sys_results, wants_screen, wants_grid, did_input_action, next_hint = self._run_sys_commands(sys_cmds)
+        # Жёсткая защита прав доступа на уровне исполнения команд
+        if allow_commands:
+            clean_reply = self._apply_memory_ops(reply) if from_owner else extract_memory_ops(reply)[0]
+            clean_reply, opt_results = self._apply_setting_ops(clean_reply) if from_owner else (extract_set_opts(clean_reply)[0], [])
+            clean_reply, tn_results, wants_note_list = self._apply_timers_notes_ops(clean_reply)
+            clean_reply, sys_cmds = extract_sys_commands(clean_reply)
+            sys_results, wants_screen, wants_grid, did_input_action, next_hint = self._run_sys_commands(
+                sys_cmds,
+                allow_dangerous=from_owner,
+            )
+        else:
+            # Режим «Только хозяин» и сообщение не от хозяина: вырезаем все системные/память/настройки теги
+            clean_reply = extract_memory_ops(reply)[0]
+            clean_reply = extract_set_opts(clean_reply)[0]
+            clean_reply = extract_timers_notes_ops(clean_reply)[0]
+            clean_reply, blocked_cmds = extract_sys_commands(clean_reply)
+            if blocked_cmds:
+                print(f"[Security] Режим «Только хозяин»: проигнорированы команды {blocked_cmds} от собеседника.")
+            opt_results, tn_results, wants_note_list = [], [], False
+            sys_results, wants_screen, wants_grid, did_input_action, next_hint = [], False, False, False, None
 
         if did_input_action and (wants_screen or wants_grid):
             time.sleep(0.9)
@@ -1265,11 +1411,12 @@ class DeepSeekClient:
         if tg_send and self._tg:
             target_send, msg_text = tg_send
             if target_send.lower() != chat_name.lower():
-                ok, status_msg = self._tg.send_message(
-                    target_send, self._format_tg_text(msg_text), return_to=chat_name
-                )
-                print(f"[Telegram] {status_msg}")
-                step_notes.append(f"Отправка в «{target_send}»: {status_msg}")
+                if from_owner:
+                    ok, status_msg = self._tg.send_message(
+                        target_send, self._format_tg_text(msg_text), return_to=chat_name
+                    )
+                    print(f"[Telegram] {status_msg}")
+                    step_notes.append(f"Отправка в «{target_send}»: {status_msg}")
             else:
                 ok, _ = self._tg.send_to_current_chat(self._format_tg_text(msg_text))
                 if ok:
@@ -1284,7 +1431,7 @@ class DeepSeekClient:
 
         stopping = self.pending_stop_tg or self.pending_shutdown
 
-        if not stopping and (wants_screen or wants_grid) and steps_left > 0:
+        if not stopping and allow_commands and (wants_screen or wants_grid) and steps_left > 0:
             time.sleep(0.3)
             img_path = self._capture_screen()
             if wants_grid and img_path:
@@ -1313,23 +1460,24 @@ class DeepSeekClient:
                     steps_left=steps_left - 1,
                 )
 
-            ok, err, lines = self._tg.read_chat_messages(target_chat, limit=limit, return_to=chat_name)
-            if ok:
-                block = "\n".join(lines) if lines else "(нет текстовых сообщений)"
-                step_notes.append(f"Чат «{target_chat}»:\n{block}")
-            else:
-                step_notes.append(f"Не удалось прочитать «{target_chat}»: {err}")
+            if from_owner:
+                ok, err, lines = self._tg.read_chat_messages(target_chat, limit=limit, return_to=chat_name)
+                if ok:
+                    block = "\n".join(lines) if lines else "(нет текстовых сообщений)"
+                    step_notes.append(f"Чат «{target_chat}»:\n{block}")
+                else:
+                    step_notes.append(f"Не удалось прочитать «{target_chat}»: {err}")
 
-            merged_ctx = "\n\n".join(p for p in (extra_context, *step_notes) if p).strip()
-            return self.reply_in_tg_chat(
-                chat_name,
-                incoming_messages=incoming_messages,
-                history_override=history,
-                extra_context=merged_ctx,
-                steps_left=steps_left - 1,
-            )
+                merged_ctx = "\n\n".join(p for p in (extra_context, *step_notes) if p).strip()
+                return self.reply_in_tg_chat(
+                    chat_name,
+                    incoming_messages=incoming_messages,
+                    history_override=history,
+                    extra_context=merged_ctx,
+                    steps_left=steps_left - 1,
+                )
 
-        if not stopping and (next_hint is not None or wants_note_list) and steps_left > 0:
+        if not stopping and allow_commands and (next_hint is not None or wants_note_list) and steps_left > 0:
             if next_hint is not None:
                 step_notes.append(f"Следующий шаг: {next_hint or 'продолжи/дай другой вариант'}.")
             merged_ctx = "\n".join(p for p in (extra_context, *step_notes) if p).strip()
@@ -1440,6 +1588,11 @@ class DeepSeekClient:
 
         payload = f"{' '.join(prefix_parts)}\n{text}" if prefix_parts else text
 
+        req_t0 = time.monotonic()
+        if include_time and not raw_mode:
+            short_u = " ".join(text.split())[:120]
+            print(f"[User] {short_u}{' (со скриншотом)' if image_path else ''}")
+
         textarea = self._page.locator("textarea").first
         self._human_type(textarea, payload)
         textarea.press("Enter")
@@ -1475,6 +1628,10 @@ class DeepSeekClient:
                             steps_left=steps_left,
                             allow_more_retry=allow_more_retry,
                         )
+                        dt_sec = time.monotonic() - req_t0
+                        if include_time:
+                            short_r = " ".join((final or "").split())[:110]
+                            print(f"[Reply] [{emo.upper()}] ({dt_sec:.1f}s) {short_r or '(тихо)'}")
                         if include_time and final:
                             self._second_brain.record_turn(get_assistant_name(), final)
                             self.maybe_run_second_brain()
