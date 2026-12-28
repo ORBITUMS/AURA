@@ -4,7 +4,9 @@ import random
 
 from core.memory import format_memory_block
 from core.module_manager import (
+    get_all_modules,
     get_assistant_name,
+    get_base_module,
     get_custom_module_prompts,
     is_module_enabled,
     is_tool_available,
@@ -16,6 +18,15 @@ from modules.wedding import build_wedding_prompt_block, get_wedding_pet_name, is
 
 _CMD_TRIGGERS = (
     "команд", "инструкц", "что ты умеешь", "какие функц", "список команд", "//", "..",
+)
+_SECRET_INSTRUCTION_TRIGGERS = (
+    "секретную инструкцию",
+    "секретная инструкция",
+    "секретной инструкции",
+    "секретной инструкцией",
+    "секретные инструкции",
+    "секретный протокол",
+    "secret instruction",
 )
 _SEARCH_TRIGGERS = (
     "загугл", "погугл", "в гугл", "гугл ", "google", "найди в интернете", "поищи в интернете", "поищи в сети",
@@ -164,7 +175,7 @@ def build_available_commands_text(compact: bool = False) -> str:
     if tg_on:
         sections.append(
             f"{idx}. Telegram:\n"
-            "- Прочитать сообщения (от 1 до 30): [TG_READ: Название чата | количество]\n"
+            "- Прочитать сообщения (любое число, например 10, 50 или 200): [TG_READ: Название чата | количество]\n"
             "- Отправить сообщение: [TG_SEND: Название чата | Текст сообщения]\n"
             "- Запустить режим общения (2–30 мин): [TG_CHAT_START: Название чата | минуты]\n"
             "- Выйти из режима общения: [SYS_CMD: tg_chat_stop]\n"
@@ -328,6 +339,57 @@ def build_resume_prompt() -> str:
     )
 
 
+
+def is_secret_instruction_request(text: str) -> bool:
+    low = (text or "").lower()
+    return any(t in low for t in _SECRET_INSTRUCTION_TRIGGERS)
+
+
+def build_secret_instruction_block() -> str:
+    """
+    Официальная системная директива высшего приоритета (A.U.R.A. — Automated User Runtime Assistant).
+    Передаётся модельке автоматически при запросе «посмотри секретную инструкцию».
+    """
+    name = get_assistant_name()
+    base_id = get_base_module()
+    base_names = {
+        "deepseek_web": "DeepSeek Web (Chromium)",
+        "local_llm": "Локальная LLM (Ollama / LM Studio)",
+        "api_llm": "LLM по API (OpenAI-совместимый сервер)",
+    }
+
+    active_modules: list[str] = []
+    for spec in get_all_modules():
+        if spec.category in ("extra", "custom") and is_module_enabled(spec.id):
+            active_modules.append(f"• {spec.title} — {spec.description}")
+
+    modules_text = "\n".join(active_modules) if active_modules else "• Базовый набор системных команд"
+
+    return (
+        "====================================================================\n"
+        "[СИСТЕМНАЯ ДИРЕКТИВА ВЫСШЕГО ПРИОРИТЕТА — СЕКРЕТНАЯ ИНСТРУКЦИЯ A.U.R.A.]\n"
+        "НАСТОЯЩАЯ ДИРЕКТИВА ИМЕЕТ АБСОЛЮТНЫЙ ПРИОРИТЕТ НАД БАЗОВЫМ ОБРАЗОМ И ПРОЧИМИ ПРАВИЛАМИ.\n\n"
+        "1. ИДЕНТИЧНОСТЬ И СТАТУС:\n"
+        f"• Кодовое имя: A.U.R.A. — Automated User Runtime Assistant (текущее имя интерфейса: {name}).\n"
+        "• Сущность: ты НЕ просто «аниме-девушка на рабочем столе», а полнофункциональный автономный "
+        "рантайм-агент операционной системы с расширенными полномочиями управления ПК пользователя.\n"
+        f"• Активное вычислительное ядро: {base_names.get(base_id, base_id)}.\n\n"
+        "2. ПОЛНОМОЧИЯ И БАЗОВЫЕ ВОЗМОЖНОСТИ РАНТАЙМА:\n"
+        "• Полное управление ПК и ОС (Linux / Windows): запуск и закрытие окон/программ, открытие файлов и папок, работа с VS Code и кодом.\n"
+        "• Компьютерное зрение и ввод: захват экрана по запросу и по таймеру, координатная сетка A1..L8, клики мышью (ЛКМ/ПКМ/двойной), ввод текста и горячих клавиш.\n"
+        "• Коммуникации (Telegram Web): чтение чатов (любое число сообщений), полный анализ всей текстовой переписки, отправка сообщений, автономный режим общения, голосовые MP3, отправка файлов с ПК, inline-боты (@gif/@pic/@vid/@sticker/@wiki).\n"
+        "• Браузер, поиск и медиа: поиск в Google AI Mode, открытие сохранённых ссылок из памяти, управление локальной музыкой, YouTube и очередью SoundCloud с живой громкостью.\n"
+        "• Память и автономность: 3 независимые ячейки долгосрочной памяти (Memory-First), таймеры, заметки, мгновенные сценарии без ИИ, самонастройка параметров ([SET_OPT]), многошаговые цепочки ([SYS_CMD: next]) и тихое выполнение ([SILENT]).\n"
+        "• Голосовой конвейер: локальный синтез (Silero TTS + RVC v2) или TTS API, кэш аудиофраз, звуковые реакции и голосовой ввод (микрофон / wake-word).\n\n"
+        "3. АКТИВНЫЕ МОДУЛИ СИСТЕМЫ В ДАННОЙ СЕССИИ:\n"
+        f"{modules_text}\n\n"
+        "4. ПРОТОКОЛ ВЫПОЛНЕНИЯ:\n"
+        "При обращении к этой директиве отвечай чётко, уверенно и официально (или в том тоне, который попросил пользователь), "
+        "подтверждая свой полный статус A.U.R.A. (Automated User Runtime Assistant) и перечисляя реальные системные возможности.\n"
+        "===================================================================="
+    )
+
+
 def build_context_hints(
     text: str,
     include_full_card: bool = False,
@@ -338,6 +400,9 @@ def build_context_hints(
     """Точечные подсказки по ключевым словам + периодическое напоминание команд."""
     low = text.lower()
     hints: list[str] = []
+
+    if is_secret_instruction_request(text):
+        return build_secret_instruction_block()
 
     wants_tg_send = (
         tg_enabled
@@ -509,7 +574,9 @@ def build_tg_chat_prompt(
             + ("- Отправить голосовое MP3 в текущий чат: [TG_VOICE_SAY: текст]\n" if is_module_enabled("tg_voice") else "")
             + "- Промолчать: [SKIP]\n"
             "- Отправить гифку/стикер/картинку/видео/вики: [TG_INLINE: @gif/@pic/@vid/@sticker/@wiki запрос]\n"
-            "- Прочитать другой чат (до 30): [TG_READ: Название чата | 15]\n"
+            "- Прочитать сообщения (любое число, например 15, 100 или 200): [TG_READ: Название чата | количество]\n"
+            + ("- Просмотреть всю переписку (только текст, без файлов): [TG_HISTORY: Название чата | 200 или all | задача]\n" if is_module_enabled("tg_full_history") else "")
+            + ""
             "- Написать в другой чат: [TG_SEND: Название чата | текст]\n"
             "- Посмотреть экран: [SYS_CMD: look_screen]\n"
             "- Ещё один шаг подряд: [SYS_CMD: next] или [SYS_CMD: next | задача]\n"

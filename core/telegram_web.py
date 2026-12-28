@@ -289,7 +289,15 @@ class TelegramWebClient:
         limit: int = 10,
         return_to: str | None = None,
     ) -> tuple[bool, str, list[str]]:
-        limit = max(1, min(30, int(limit)))
+        limit = max(1, min(2500, int(limit)))
+        if limit > 30:
+            return self.read_full_chat_history(
+                chat_name,
+                limit=limit,
+                return_to=return_to,
+                scroll_back_to_bottom=True,
+            )
+
         page = self._ensure_page()
         page.bring_to_front()
 
@@ -299,6 +307,14 @@ class TelegramWebClient:
 
         history = self._read_history_dom(page, limit=limit)
         lines = [txt for _, _, txt in history]
+        if len(lines) < limit and limit > 15:
+            return self.read_full_chat_history(
+                chat_name,
+                limit=limit,
+                return_to=return_to,
+                scroll_back_to_bottom=True,
+            )
+
         print(f"[Telegram] Прочитано {len(lines)} сообщ. из «{chat_name}» (запрошено {limit})")
 
         if return_to and return_to.lower() != chat_name.lower():
@@ -683,10 +699,14 @@ class TelegramWebClient:
         self,
         chat_name: str,
         limit: int = 0,
-        max_scrolls: int = 28,
+        max_scrolls: int = 45,
+        return_to: str | None = None,
+        scroll_back_to_bottom: bool = True,
     ) -> tuple[bool, str, list[str]]:
         """
         Выгружает большое число сообщений (или всю переписку при limit=0) из чата Telegram Web K.
+        Надёжно находит реальный скролл-контейнер через родителя .bubble[data-mid] и прокручивает
+        вверх через scrollTop + событие scroll + колесо мыши, чтобы Telegram Web K подгружал старые сообщения.
         Берутся ТОЛЬКО текстовые сообщения (без файлов, фото, стикеров и голосовых).
         """
         page = self._ensure_page()
@@ -701,38 +721,114 @@ class TelegramWebClient:
         stagnant = 0
         prev_count = 0
 
-        for _ in range(max_scrolls):
-            batch = self._read_history_dom(page, limit=max(120, target))
+        for step in range(max_scrolls):
+            batch = self._read_history_dom(page, limit=max(200, target))
             for mid, _role, txt in batch:
                 if txt:
                     collected[mid] = txt
 
             if len(collected) >= target:
                 break
+
             if len(collected) == prev_count:
                 stagnant += 1
-                if stagnant >= 3:
+                if stagnant >= 5:
                     break
             else:
                 stagnant = 0
                 prev_count = len(collected)
 
-            # Прокручиваем вверх ленту сообщений
+            # Находим реальный скроллящийся контейнер от .bubble[data-mid] вверх по DOM
+            try:
+                box = page.evaluate(
+                    """
+                    (wiggle) => {
+                        const root =
+                            document.querySelector('.chat.tabs-tab.active') ||
+                            document.querySelector('#column-center .chat.active') ||
+                            document.querySelector('.chat.active') ||
+                            document;
+
+                        let sc = null;
+                        const firstBubble = root.querySelector('.bubble[data-mid]');
+                        if (firstBubble) {
+                            let cur = firstBubble.parentElement;
+                            while (cur && cur !== document.body) {
+                                const st = window.getComputedStyle(cur);
+                                if (
+                                    (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay') &&
+                                    cur.scrollHeight > cur.clientHeight + 20
+                                ) {
+                                    sc = cur;
+                                    break;
+                                }
+                                cur = cur.parentElement;
+                            }
+                        }
+                        if (!sc) {
+                            sc =
+                                root.querySelector('.bubbles .scrollable.scrollable-y') ||
+                                root.querySelector('.bubbles .scrollable') ||
+                                root.querySelector('.scrollable-y');
+                        }
+                        if (!sc) return null;
+
+                        if (wiggle) {
+                            sc.scrollTop = Math.min(sc.scrollHeight, 320);
+                            sc.dispatchEvent(new Event('scroll', { bubbles: true }));
+                        }
+                        sc.scrollTop = 0;
+                        sc.dispatchEvent(new Event('scroll', { bubbles: true }));
+
+                        const r = sc.getBoundingClientRect();
+                        return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
+                    }
+                    """,
+                    stagnant >= 1,
+                )
+                # Дополнительно крутим колесо мыши вверх — гарантированно будит lazy-load Telegram Web K
+                if box and box.get("x") and box.get("y"):
+                    page.mouse.move(float(box["x"]), float(box["y"]))
+                    page.mouse.wheel(0, -2400)
+            except Exception as e:
+                print(f"[Telegram FullHistory] Предупреждение прокрутки (шаг {step}): {e}")
+                break
+
+            time.sleep(0.75 if stagnant == 0 else 1.1)
+
+        # Возвращаем скролл вниз, чтобы режим общения видел новые входящие сообщения
+        if scroll_back_to_bottom:
             try:
                 page.evaluate(
                     """
                     () => {
-                        const sc =
-                            document.querySelector('.chat.tabs-tab.active .bubbles .scrollable') ||
-                            document.querySelector('.chat.active .bubbles .scrollable') ||
-                            document.querySelector('.bubbles .scrollable');
-                        if (sc) sc.scrollTop = 0;
+                        const root =
+                            document.querySelector('.chat.tabs-tab.active') ||
+                            document.querySelector('.chat.active') ||
+                            document;
+                        const firstBubble = root.querySelector('.bubble[data-mid]');
+                        let cur = firstBubble ? firstBubble.parentElement : null;
+                        while (cur && cur !== document.body) {
+                            const st = window.getComputedStyle(cur);
+                            if (
+                                (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay') &&
+                                cur.scrollHeight > cur.clientHeight + 20
+                            ) {
+                                cur.scrollTop = cur.scrollHeight;
+                                cur.dispatchEvent(new Event('scroll', { bubbles: true }));
+                                break;
+                            }
+                            cur = cur.parentElement;
+                        }
                     }
                     """
                 )
+                time.sleep(0.25)
             except Exception:
-                break
-            time.sleep(0.55)
+                pass
+
+        if return_to and return_to.lower() != chat_name.lower():
+            self._select_chat(page, return_to)
 
         ordered = [collected[m] for m in sorted(collected.keys())]
         if limit > 0 and len(ordered) > limit:

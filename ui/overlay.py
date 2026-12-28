@@ -935,7 +935,10 @@ class WaifuOverlay(QWidget):
             )
         if hasattr(self, "sprite_label"):
             self.sprite_label.setFixedHeight(th)
-            self.setFixedWidth(max(WINDOW_WIDTH, tw + 40))
+            new_w = max(WINDOW_WIDTH, tw + 40)
+            self.setFixedWidth(new_w)
+            if hasattr(self, "_chat_container"):
+                self._chat_container.setFixedWidth(new_w - 20)
             self.set_emotion(self._current_emotion)
             self.adjustSize()
 
@@ -990,8 +993,13 @@ class WaifuOverlay(QWidget):
             self._bubble_opacity = None
             self._bubble_fade = None
 
-        # 3. ПОД ОКНОМ С ЕЁ ОТВЕТОМ: чат общения с ней (поле ввода + кнопки + твоё сообщение)
-        self._chat_container = QWidget(self)
+        # 3. ПОД ОКНОМ С ЕЁ ОТВЕТОМ: фиксированная область-клиппер + выезжающий снизу вверх чат (без дёрганья окна!)
+        self._chat_slide_offset = 36
+        self._chat_viewport = QWidget(self)
+        self._chat_viewport.setStyleSheet("background: transparent;")
+        self._chat_viewport.setFixedHeight(112)
+
+        self._chat_container = QWidget(self._chat_viewport)
         self._chat_container.setStyleSheet("background: transparent;")
         chat_lay = QVBoxLayout(self._chat_container)
         chat_lay.setContentsMargins(0, 6, 0, 0)
@@ -1052,33 +1060,35 @@ class WaifuOverlay(QWidget):
         self.user_bubble.setMaximumHeight(64)
         self.user_bubble.hide()
         chat_lay.addWidget(self.user_bubble)
+        chat_lay.addStretch(1)
+
+        self._chat_container.setFixedSize(WINDOW_WIDTH - 20, 112)
 
         self._chat_anim_group = QParallelAnimationGroup(self)
-        self._chat_h_anim = QPropertyAnimation(self._chat_container, b"maximumHeight", self)
-        self._chat_h_anim.setDuration(280)
-        self._chat_h_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._chat_h_anim.valueChanged.connect(lambda _v: self.adjustSize())
-        self._chat_anim_group.addAnimation(self._chat_h_anim)
+        self._chat_pos_anim = QPropertyAnimation(self._chat_container, b"pos", self)
+        self._chat_pos_anim.setDuration(280)
+        self._chat_pos_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._chat_anim_group.addAnimation(self._chat_pos_anim)
 
         if not IS_WINDOWS:
             self._chat_opacity = QGraphicsOpacityEffect(self._chat_container)
             self._chat_opacity.setOpacity(0.0 if self._autohide_chat_input else 1.0)
             self._chat_container.setGraphicsEffect(self._chat_opacity)
             self._chat_op_anim = QPropertyAnimation(self._chat_opacity, b"opacity", self)
-            self._chat_op_anim.setDuration(260)
+            self._chat_op_anim.setDuration(240)
             self._chat_op_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
             self._chat_anim_group.addAnimation(self._chat_op_anim)
         else:
             self._chat_opacity = None
             self._chat_op_anim = None
 
-        layout.addWidget(self._chat_container)
-        layout.addSpacing(4)
+        layout.addWidget(self._chat_viewport)
         if self._autohide_chat_input:
-            self._chat_container.setMaximumHeight(0)
+            self._chat_container.move(0, self._chat_slide_offset)
             self._chat_container.hide()
         else:
-            self._chat_container.setMaximumHeight(16777215)
+            self._chat_container.move(0, 0)
+            self._chat_container.show()
 
         # 5. КНОПКА ПРОДЛЕНИЯ РЕЖИМА ОБЩЕНИЯ
         self.continue_bar = QWidget()
@@ -1523,23 +1533,20 @@ class WaifuOverlay(QWidget):
 
     # --- Плавное автоскрытие поля ввода чата (под окном ответа) ---
 
-    def _chat_target_height(self) -> int:
-        base_h = 46
-        if self.user_bubble.isVisible():
-            ub_h = self.user_bubble.sizeHint().height()
-            base_h += max(30, min(64, ub_h)) + 6
-        return base_h
+    def _sync_chat_slider_width(self) -> None:
+        if hasattr(self, "_chat_viewport") and hasattr(self, "_chat_container"):
+            w = max(200, self._chat_viewport.width() or (self.width() - 20))
+            self._chat_container.setFixedWidth(w)
 
     def _show_chat_input(self) -> None:
         self._chat_hide_timer.stop()
-        target_h = self._chat_target_height()
+        self._sync_chat_slider_width()
         if (
             self._chat_container.isVisible()
             and self._chat_anim_group.state() == QParallelAnimationGroup.State.Stopped
-            and self._chat_container.height() >= target_h - 2
+            and self._chat_container.y() == 0
             and (self._chat_opacity is None or self._chat_opacity.opacity() >= 0.98)
         ):
-            self._chat_container.setMaximumHeight(16777215)
             return
 
         self._chat_anim_group.stop()
@@ -1548,29 +1555,35 @@ class WaifuOverlay(QWidget):
         except Exception:
             pass
 
-        cur_h = self._chat_container.height() if self._chat_container.isVisible() else 0
-        self._chat_container.setMaximumHeight(cur_h)
-        self._chat_container.show()
+        if not self._chat_container.isVisible():
+            start_pos = QPoint(0, self._chat_slide_offset)
+            self._chat_container.move(start_pos)
+            start_op = 0.0
+            if self._chat_opacity:
+                self._chat_opacity.setOpacity(0.0)
+            self._chat_container.show()
+        else:
+            start_pos = self._chat_container.pos()
+            start_op = self._chat_opacity.opacity() if self._chat_opacity else 1.0
 
-        self._chat_h_anim.setDuration(280)
-        self._chat_h_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._chat_h_anim.setStartValue(cur_h)
-        self._chat_h_anim.setEndValue(target_h)
+        self._chat_pos_anim.setDuration(290)
+        self._chat_pos_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._chat_pos_anim.setStartValue(start_pos)
+        self._chat_pos_anim.setEndValue(QPoint(0, 0))
 
         if self._chat_op_anim and self._chat_opacity:
-            self._chat_op_anim.setDuration(260)
+            self._chat_op_anim.setDuration(250)
             self._chat_op_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-            self._chat_op_anim.setStartValue(self._chat_opacity.opacity() if cur_h > 0 else 0.0)
+            self._chat_op_anim.setStartValue(start_op)
             self._chat_op_anim.setEndValue(1.0)
 
         self._chat_anim_group.finished.connect(self._finish_show_chat_input)
         self._chat_anim_group.start()
 
     def _finish_show_chat_input(self) -> None:
-        self._chat_container.setMaximumHeight(16777215)
+        self._chat_container.move(0, 0)
         if self._chat_opacity:
             self._chat_opacity.setOpacity(1.0)
-        self.adjustSize()
 
     def _maybe_hide_chat_input(self) -> None:
         if not self._autohide_chat_input:
@@ -1592,11 +1605,10 @@ class WaifuOverlay(QWidget):
         except Exception:
             pass
 
-        cur_h = max(1, self._chat_container.height())
-        self._chat_h_anim.setDuration(260)
-        self._chat_h_anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
-        self._chat_h_anim.setStartValue(cur_h)
-        self._chat_h_anim.setEndValue(0)
+        self._chat_pos_anim.setDuration(260)
+        self._chat_pos_anim.setEasingCurve(QEasingCurve.Type.InCubic)
+        self._chat_pos_anim.setStartValue(self._chat_container.pos())
+        self._chat_pos_anim.setEndValue(QPoint(0, self._chat_slide_offset))
 
         if self._chat_op_anim and self._chat_opacity:
             self._chat_op_anim.setDuration(220)
@@ -1608,9 +1620,8 @@ class WaifuOverlay(QWidget):
         self._chat_anim_group.start()
 
     def _finish_hide_chat_input(self) -> None:
-        if self._chat_container.maximumHeight() <= 1:
+        if self._chat_container.y() >= self._chat_slide_offset - 2:
             self._chat_container.hide()
-            self.adjustSize()
 
     def _toggle_autohide_chat_input(self, checked: bool) -> None:
         self._autohide_chat_input = bool(checked)

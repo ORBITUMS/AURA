@@ -43,8 +43,10 @@ from core.prompts import (
     build_notes_ping_prompt,
     build_persona_prompt,
     build_resume_prompt,
+    build_secret_instruction_block,
     build_tg_chat_prompt,
     build_watch_screen_prompt,
+    is_secret_instruction_request,
 )
 from core.settings import (
     apply_agent_setting,
@@ -358,7 +360,7 @@ def extract_tg_read(text: str) -> tuple[str, tuple[str, int] | None]:
     if not match:
         return text, None
     count_raw = match.group(2)
-    limit = max(1, min(30, int(count_raw))) if count_raw else 10
+    limit = max(1, min(2500, int(count_raw))) if count_raw else 10
     chat_name = match.group(1).strip().strip("«»\"'")
     clean = (text[:match.start()] + text[match.end():]).strip()
     if chat_name.lower() in _PLACEHOLDER_CHATS:
@@ -1311,7 +1313,7 @@ class DeepSeekClient:
         if not tg_read and steps_left > 0:
             more_m = _RE_TG_MORE.search(clean_text)
             if more_m:
-                limit = max(1, min(30, int(more_m.group(1))))
+                limit = max(1, min(500, int(more_m.group(1))))
                 clean_text = (clean_text[:more_m.start()] + clean_text[more_m.end():]).strip()
                 quoted = _RE_QUOTED.search(clean_text)
                 if quoted:
@@ -1503,6 +1505,8 @@ class DeepSeekClient:
 
         history_block = "\n".join(history) if history else "(пусто)"
         focus = f"Новое: «{' / '.join(incoming_messages)}»." if incoming_messages else ""
+        if from_owner and incoming_messages and any(is_secret_instruction_request(m) for m in incoming_messages):
+            extra_context = (extra_context + '\n\n' if extra_context else '') + build_secret_instruction_block()
 
         suggest_inline = False
         send_full_rules = is_first_in_chat
@@ -1583,12 +1587,21 @@ class DeepSeekClient:
             step_notes.append(f"Таймер общения в «{ext_chat or chat_name}» установлен на {ext_min or 10} мин.")
             print(f"[TG Chat] Продление режима общения -> «{ext_chat or chat_name}» на {ext_min or 10} мин")
 
+        clean_reply, tg_hist = extract_tg_history(clean_reply)
+        clean_reply, tg_read = extract_tg_read(clean_reply)
+        if not tg_read:
+            more_m = _RE_TG_MORE.search(clean_reply)
+            if more_m:
+                clean_reply = (clean_reply[:more_m.start()] + clean_reply[more_m.end():]).strip()
+                tg_read = (chat_name, max(10, min(500, int(more_m.group(1)))))
+
         clean_reply, tg_send = extract_tg_command(clean_reply)
         clean_reply, tg_says = extract_tg_say(clean_reply)
         clean_reply, tg_inlines = extract_tg_inline(clean_reply)
         clean_reply, tg_voice_says = extract_tg_voice_say(clean_reply)
 
         sent_summaries: list[str] = []
+        will_fetch_more = bool(steps_left > 0 and (tg_hist or tg_read or wants_screen or wants_grid or wants_note_list))
 
         # 1. Сначала выполняем [TG_SEND] в другой чат и возвращаемся обратно в chat_name!
         if tg_send and self._tg and not self._aborted and not self._cancel_current:
@@ -1606,14 +1619,16 @@ class DeepSeekClient:
                 if ok:
                     sent_summaries.append(msg_text)
 
-        # 2. Затем отправляем [TG_SAY] строго в текущий чат chat_name
-        if tg_says and self._tg and not self._aborted and not self._cancel_current:
-            for say_text in tg_says:
-                time.sleep(random.uniform(0.8, 1.8))
-                ok, err = self._tg.send_to_current_chat(self._format_tg_text(say_text))
+        # 2. Отправляем [TG_SAY] в текущий чат (если прямо сейчас не идёт промежуточный шаг выгрузки истории/скрина — иначе будет двойной ответ!)
+        if tg_says and not will_fetch_more and self._tg and not self._aborted and not self._cancel_current:
+            # Объединяем несколько [TG_SAY] в одно аккуратное сообщение, чтобы не было дублей
+            merged_say = "\n".join(s.strip() for s in tg_says if s.strip())
+            if merged_say:
+                time.sleep(random.uniform(0.7, 1.5))
+                ok, err = self._tg.send_to_current_chat(self._format_tg_text(merged_say))
                 if ok:
-                    sent_summaries.append(say_text)
-                    step_notes.append(f"Отправлено в чат: «{say_text}».")
+                    sent_summaries.append(merged_say)
+                    step_notes.append(f"Отправлено в чат: «{merged_say}».")
                 else:
                     step_notes.append(f"Ошибка отправки: {err}")
 
@@ -1646,11 +1661,10 @@ class DeepSeekClient:
                 else:
                     step_notes.append(synth_msg)
 
-        # Авто-подстраховка: если пообещала «сейчас гляну/уточню/проверю», но забыла [SYS_CMD: next]
+        # Авто-подстраховка: если пообещала «сейчас гляну/уточню/проверю» и ничего не запрашивала, но забыла next
         if (
             next_hint is None
-            and not wants_screen
-            and not wants_grid
+            and not will_fetch_more
             and steps_left > 0
             and tg_says
             and any(_RE_PROMISE_CHECK.search(s) for s in tg_says)
@@ -1658,12 +1672,15 @@ class DeepSeekClient:
             next_hint = "Ты только что пообещала уточнить/проверить информацию — дай точный ответ в чат через [TG_SAY: ...]."
             print("[TG Chat] Авто-next: обнаружено обещание уточнить информацию.")
 
-        clean_reply, tg_read = extract_tg_read(clean_reply)
-        if not tg_read:
-            more_m = _RE_TG_MORE.search(clean_reply)
-            if more_m:
-                clean_reply = (clean_reply[:more_m.start()] + clean_reply[more_m.end():]).strip()
-                tg_read = (chat_name, max(10, min(30, int(more_m.group(1)))))
+        # Защита от двойного ответа: если полноценный ответ уже отправлен в чат и модель просто по инерции дописала [SYS_CMD: next], отменяем повторный шаг
+        if (
+            sent_summaries
+            and next_hint is not None
+            and not will_fetch_more
+            and not any(_RE_PROMISE_CHECK.search(s) for s in sent_summaries)
+        ):
+            print(f"[TG Chat] Отменён лишний next ({next_hint}) — ответ в чат уже отправлен.")
+            next_hint = None
 
         stopping = self.pending_stop_tg or self.pending_shutdown
 
@@ -1683,10 +1700,48 @@ class DeepSeekClient:
                     steps_left=steps_left - 1,
                 )
 
+        if not stopping and tg_hist and steps_left > 0 and self._tg and is_module_enabled("tg_full_history"):
+            target_chat, hist_limit, hist_task = tg_hist
+            same_chat = (target_chat.lower() == chat_name.lower())
+            if same_chat or from_owner:
+                print(f"[TG Chat] TG_HISTORY -> «{target_chat}» (лимит={hist_limit or 'все'})")
+                ok, err, lines = self._tg.read_full_chat_history(
+                    target_chat,
+                    limit=hist_limit,
+                    return_to=None if same_chat else chat_name,
+                    scroll_back_to_bottom=True,
+                )
+                if ok:
+                    step_notes.append(format_full_history_prompt(target_chat, lines, user_task=hist_task))
+                else:
+                    step_notes.append(f"Не удалось выгрузить переписку «{target_chat}»: {err}")
+                merged_ctx = "\n\n".join(p for p in (extra_context, *step_notes) if p).strip()
+                return self.reply_in_tg_chat(
+                    chat_name,
+                    incoming_messages=incoming_messages,
+                    history_override=history,
+                    extra_context=merged_ctx,
+                    steps_left=steps_left - 1,
+                )
+
         if not stopping and tg_read and steps_left > 0 and self._tg:
             target_chat, limit = tg_read
             if target_chat.lower() == chat_name.lower():
-                deeper = self._tg.get_recent_history(limit=max(10, min(30, limit)))
+                if limit > 30:
+                    ok, err, deeper = self._tg.read_full_chat_history(
+                        chat_name, limit=limit, scroll_back_to_bottom=True
+                    )
+                    if not ok:
+                        deeper = self._tg.get_recent_history(limit=30)
+                        step_notes.append(err)
+                else:
+                    deeper = self._tg.get_recent_history(limit=max(10, limit))
+                    if len(deeper) < limit:
+                        ok, _err, scrolled = self._tg.read_full_chat_history(
+                            chat_name, limit=limit, scroll_back_to_bottom=True
+                        )
+                        if ok and len(scrolled) > len(deeper):
+                            deeper = scrolled
                 merged_ctx = "\n".join(p for p in (extra_context, *step_notes) if p).strip()
                 return self.reply_in_tg_chat(
                     chat_name,
@@ -1700,7 +1755,7 @@ class DeepSeekClient:
                 ok, err, lines = self._tg.read_chat_messages(target_chat, limit=limit, return_to=chat_name)
                 if ok:
                     block = "\n".join(lines) if lines else "(нет текстовых сообщений)"
-                    step_notes.append(f"Чат «{target_chat}»:\n{block}")
+                    step_notes.append(f"Чат «{target_chat}» ({len(lines)} сообщ.):\n{block}")
                 else:
                     step_notes.append(f"Не удалось прочитать «{target_chat}»: {err}")
 
