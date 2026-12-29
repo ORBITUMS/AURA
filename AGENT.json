@@ -1,0 +1,100 @@
+{
+  "project": "AURA",
+  "version": "5.8",
+  "author_github": "ORBITUMS",
+  "author_youtube": "XD450",
+  "os": "Linux (Ubuntu 24.04)",
+  "paths": {
+    "downloads_dir": "/home/orbitum/Загрузки",
+    "project_dir": "/home/orbitum/Work/Me/AURA"
+  },
+  "assistant_response_rules": {
+    "always_first_bash_deploy_script": false,
+    "deploy_script_behavior": "Пользователь использует утилиту aura_sync_gui.py (алиас pop). Не присылать bash-скрипт деплоя по умолчанию — просто выдавать готовые файлы (и обновлённый sync_map.json при добавлении новых файлов).",
+    "language": "ru",
+    "style": "Прагматичный, конкретный, без воды; все модифицируемые Python-файлы обязательно проверять через py_compile перед отправкой.",
+    "code_delivery": "Присылать готовые полные файлы, а не обрывки diff-ов.",
+    "sync_manifest": "При добавлении новых файлов или изменении структуры проекта присылать обновлённый sync_map.json — скрипт aura_sync_gui.py (алиас pop) автоматически съедает его из /home/orbitum/Загрузки, раскладывает файлы по проекту и удаляет перенесённые/старые дубли из Загрузок."
+  },
+  "architecture": {
+    "core": [
+      "deepseek_client.py",
+      "event_bus.py",
+      "logger.py",
+      "memory.py (SQLite FTS5 + BM25 + memory.json + global_memory.json + 3 слота)",
+      "mock_client.py (тестовый режим python main.py --mock)",
+      "module_manager.py (поддержка .py и папок modules/custom/<dir>/)",
+      "prompts.py",
+      "quick_router.py",
+      "reaction_sounds.py",
+      "settings.py",
+      "system_control.py",
+      "telegram_web.py",
+      "tts.py",
+      "tts_cache.py"
+    ],
+    "modules": [
+      "api_llm.py",
+      "auto_updater.py",
+      "desktop_shortcut.py (ярлык Win/Linux с иконкой neko.png)",
+      "eye_care.py",
+      "file_manager.py (поиск, чтение, создание папок/файлов, замена, перенос, self-mod)",
+      "game_blackjack.py (2D-стол 21 с плавной раздачей и пошаговым раскрытием карт)",
+      "game_pingpong.py (пинг-понг поверх окон с опциональным блюром фона)",
+      "global_hotkey.py (5 хоткеев с возможностью выключения каждого отдельно)",
+      "idle_chat.py",
+      "letter_swap.py (опечатки при печати, выкл по умолчанию, 20%, только в UI — TTS озвучивает чистый текст)",
+      "memology.py",
+      "obsidian_sync.py",
+      "resource_monitor.py",
+      "scenarios.py",
+      "screen_control.py",
+      "second_brain.py",
+      "soundcloud.py",
+      "tg_files.py",
+      "tg_full_history.py",
+      "tg_voice.py",
+      "tg_watcher.py",
+      "timers_notes.py",
+      "voice_input.py",
+      "wedding.py",
+      "window_control.py",
+      "window_watcher.py (тихий режим в IDE/играх + ленивый контекст активного окна)"
+    ],
+    "ui": [
+      "guide_window.py",
+      "long_text_panel.py",
+      "overlay.py (4 скина, SakuraPetalsOverlay на все мониторы, _PixelChatShell, _kill_leftover_children)",
+      "settings_window.py",
+      "setup_wizard.py (CollapsibleSubBlock, PinkComboBox, PinkParticleSlider, PinkHoverNavButton, install_global_button_hover)",
+      "soundcloud_widget.py (включён по умолчанию под полем ввода)",
+      "vn_chat_box.py (draw_themed_box_frame, NameBadgeWidget, 60fps аудио-эквалайзер)"
+    ]
+  },
+  "ui_preferences": {
+    "default_skin": "vn_pixel",
+    "skins": [
+      "vn_pixel",
+      "neko_pixel",
+      "cyber_mono",
+      "classic"
+    ],
+    "desktop_icon": "neko.png",
+    "welcome_window_style": "Тёмный фон + розовый градиент + плавные анимации",
+    "status_lamp_priority": [
+      "red (busy)",
+      "yellow (next)",
+      "pink (tg_chat)",
+      "green (idle)"
+    ],
+    "polish_rules": [
+      "Все зависимые/скрываемые блоки настроек должны плавно сворачиваться и разворачиваться через CollapsibleSubBlock без adjustSize() (чтобы не дрожали и не прыгали ползунки).",
+      "Никаких стандартных Qt QComboBox и серых/тусклых кнопок — использовать кастомные PinkComboBox (1-в-1 в пиксельном стиле бабла с плавной выпирающей подсветкой), PinkParticleSlider (таймер только при активности), MacToggleSwitch, PinkHoverNavButton и яркие розовые кнопки.",
+      "Глобальный hover-эффект кнопок подключён через install_global_button_hover(app) в main.py (использовать functools.partial на destroyed, без lambda с default-аргументами).",
+      "Все элементы оверлея (бабл, _PixelChatShell с полем ввода и SoundCloud, кнопки, уведомления) рисуются через единую draw_themed_box_frame в стиле выбранного скина.",
+      "Надпись имени + лампочка — отдельный независимый NameBadgeWidget, чтобы спрайт был намертво приклеен к баблу без подпрыгиваний.",
+      "SakuraPetalsOverlay покрывает виртуальную область всех мониторов (на Linux с X11BypassWindowManagerHint), спаунит лепестки строго из нижней границы бабла и поддерживает настройки количества, разлёта и силы ветра."
+    ]
+  },
+  "cli_alias": "pop"
+}

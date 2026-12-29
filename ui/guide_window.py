@@ -1,4 +1,4 @@
-"""Окно пошаговой инструкции AURA 5.7: темы слева в столбик, кнопки Назад/Далее слева, автоподключение модулей."""
+"""Окно пошаговой инструкции AURA: темы слева в столбик, кнопки Назад/Далее слева, автоподключение модулей."""
 
 from html import escape
 
@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
 
 from config import APP_VERSION, CREDITS_COMPANIES
 from core.module_manager import get_enabled_module_guides
+from ui.setup_wizard import PinkHoverNavButton
 
 _FONT_STACK = "'SF Pro Text', 'Segoe UI', -apple-system, 'Inter', 'Ubuntu', sans-serif"
 
@@ -36,7 +37,7 @@ QLabel {{
     background: transparent;
 }}
 QLabel#SideBrand {{
-    font-size: 16px;
+    font-size: 22px;
     font-weight: 700;
     color: #FFFFFF;
     padding: 4px 8px;
@@ -58,7 +59,7 @@ QLabel#TopNotice {{
     font-weight: 700;
 }}
 QLabel#Title {{
-    font-size: 23px;
+    font-size: 38px;
     font-weight: 700;
     color: #FFFFFF;
 }}
@@ -120,20 +121,24 @@ QPushButton#MacPrimary {{
 QPushButton#MacPrimary:hover {{
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #FF6FA8, stop:1 #FF99C2);
 }}
-QPushButton#MacPrimary:disabled, QPushButton#MacSecondary:disabled {{
-    opacity: 0.4;
-    color: #636366;
-}}
 QPushButton#MacSecondary {{
-    background-color: #3A3A3C;
-    color: #F5F5F7;
-    border: 1px solid rgba(255, 255, 255, 20);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #D64587, stop:1 #FF6FA8);
+    color: #FFFFFF;
+    border: 1.5px solid rgba(255, 214, 234, 175);
     border-radius: 9px;
     padding: 7px 14px;
     font-size: 12.5px;
+    font-weight: 700;
 }}
 QPushButton#MacSecondary:hover {{
-    background-color: #48484A;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #EB5499, stop:1 #FF8CC0);
+    border: 1.5px solid #FFFFFF;
+    color: #FFFFFF;
+}}
+QPushButton#MacPrimary:disabled, QPushButton#MacSecondary:disabled {{
+    background: rgba(130, 52, 92, 130);
+    border: 1px solid rgba(255, 160, 204, 80);
+    color: rgba(255, 224, 240, 140);
 }}
 QScrollArea {{
     background: transparent;
@@ -273,7 +278,8 @@ class GuideWindow(QWidget):
             ("step1", "1. Первый запуск", self._build_step1_page()),
             ("step2", "2. Голос и RVC", self._build_step2_page()),
             ("step4", "3. Кнопки и команды", self._build_step4_page()),
-            ("step5", "4. Свои модули (+)", self._build_custom_dev_page()),
+            ("requests", "4. О чём её можно попросить", self._build_requests_page()),
+            ("step5", "5. Свои модули (+)", self._build_custom_dev_page()),
         ]
         for idx, (tid, title, page) in enumerate(base_topics):
             self._append_nav_topic(tid, title, page, checked=(idx == 0))
@@ -329,9 +335,7 @@ class GuideWindow(QWidget):
 
     def _append_nav_topic(self, topic_id: str, title: str, page: QWidget, checked: bool = False) -> QPushButton:
         self.stack.addWidget(page)
-        btn = QPushButton(title)
-        btn.setCheckable(True)
-        btn.setProperty("class", "NavBtn")
+        btn = PinkHoverNavButton(title)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setChecked(checked)
         btn.clicked.connect(lambda _c, w=page: self._select_page(w))
@@ -458,9 +462,7 @@ class GuideWindow(QWidget):
             page = _wrap_topic_page(g["title"], [card])
             self.stack.addWidget(page)
 
-            btn = QPushButton(g["title"])
-            btn.setCheckable(True)
-            btn.setProperty("class", "NavBtn")
+            btn = PinkHoverNavButton(g["title"])
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _c, w=page: self._select_page(w))
             self._nav_group.addButton(btn)
@@ -563,6 +565,46 @@ class GuideWindow(QWidget):
         ]
         return _wrap_topic_page("3. Кнопки и команды", cards)
 
+
+    def _build_requests_page(self) -> QWidget:
+        cards = [
+            _make_card(
+                "Файлы, папки и самосоздание модулей",
+                "• <i>«Прочитай файл main.py и объясни, что там происходит»</i> — читает файл с ПК и разбирает его.<br>"
+                "• <i>«Создай папку Проект на рабочем столе»</i> — создаёт папку и запоминает путь.<br>"
+                "• <i>«Создай файл заметки.txt и запиши туда список дел...»</i> — создаёт и заполняет файл.<br>"
+                "• <i>«Замени в файле ... слово X на Y»</i> / <i>«Перемести файл ... в ...»</i> — спрашивает «Это тот файл?» (ответ «да»/«нет» без ИИ).<br>"
+                "• <i>«Создай для себя новый модуль ...»</i> — сама пишет и подключает модуль в <code>modules/custom/</code>.<br>"
+                "• <i>«Перезапусти себя и потом продолжи...»</i> — перезапускает AURA и после старта вспоминает задачу.",
+            ),
+            _make_card(
+                "Telegram и общение",
+                "• <i>«Напиши [имя] в ТГ: привет!»</i> или <i>«Отправь от моего имени (без тега) ...»</i>.<br>"
+                "• <i>«Отправь 10 сообщений подряд в чат ...»</i> — серийная отправка с имитацией живой печати.<br>"
+                "• <i>«Режим общения с [имя] на 10 минут»</i> — сама отвечает в чате и шлёт гифки/стикеры.<br>"
+                "• <i>«Просмотри 200 сообщений (или весь чат) с [имя] и расскажи о нём»</i> — выгружает текстовую историю.<br>"
+                "• <i>«Отправь голосовое в чат ...»</i> и <i>«Отправь файл ... в чат ...»</i>.<br>"
+                "• <i>Наблюдатель входящих:</i> сама сообщает о новых сообщениях и спрашивает «Посмотреть?» → «Ответить?».",
+            ),
+            _make_card(
+                "Память, Глобальная память и Obsidian",
+                "• <i>«Запомни, что ...»</i> / <i>«Запомни ссылку на мой GitHub: https://...»</i> — сохраняет в память текущей ячейки.<br>"
+                "• <i>«Запиши в глобальную память, что ...»</i> — сохраняет в <code>global_memory.json</code> (будет помнить во всех чатах и ячейках!).<br>"
+                "• <i>«Открой мой GitHub»</i> / <i>«Открой свою память»</i> — сразу открывает ссылку или файл.<br>"
+                "• <i>«Запиши в обсидиан заметку Идеи: ...»</i> / <i>«Прочитай заметку ... из обсидиана»</i>.",
+            ),
+            _make_card(
+                "Музыка, YouTube, SoundCloud и ПК",
+                "• <i>«Включи на саундклауд фонк»</i> / <i>«Включи на ютубе ...»</i> / <i>«Пауза»</i> / <i>«Следующий трек»</i> / <i>«Сделай громкость 25»</i>.<br>"
+                "• <i>«Загугли ...»</i> — открывает поиск Google AI Mode.<br>"
+                "• <i>«Закрой браузер»</i> / <i>«Закрой все окна»</i> — закрывает нужное окно или сразу все (кроме AURA).<br>"
+                "• <i>«Посмотри экран»</i> / <i>«Кликни на кнопку ...»</i> — зрение и управление мышью по сетке A1..L8.<br>"
+                "• <i>«Поставь таймер на 15 минут чай»</i> / <i>«Запиши дело сдать лабу»</i> / <i>«Какие у меня дела?»</i>.<br>"
+                "• <i>«Смени имя на ...»</i> / <i>«Сделай голос тише»</i> / <i>«Посмотри секретную инструкцию»</i>.",
+            ),
+        ]
+        return _wrap_topic_page("4. О чём её можно попросить", cards)
+
     def _build_custom_dev_page(self) -> QWidget:
         example_code = (
             "<code>MODULE_META = {<br>"
@@ -582,10 +624,14 @@ class GuideWindow(QWidget):
         cards = [
             _make_card(
                 "Как подключить свой модуль",
-                "1) Напиши обычный <code>.py</code> файл со словарём <code>MODULE_META</code> в верхней части файла.<br>"
-                "2) Открой <b>ПКМ → Настройки → Модули</b> и нажми розовую кнопку <b>«+ Подключить модуль (.py)»</b>.<br>"
-                "3) AURA проверит синтаксис, скопирует файл в <code>modules/custom/</code>, автоматически добавит его раздел "
-                "в это окно <b>Инструкции</b>, создаст вкладку настроек (если указано поле <code>settings</code>) и подмешает <code>prompt_hint</code> в промпт.",
+                "<b>Вариант А — один файл (.py):</b><br>"
+                "1) Создай <code>.py</code> файл со словарём <code>MODULE_META</code> сверху.<br>"
+                "2) Открой <b>ПКМ → Настройки → Модули</b> и нажми <b>«+ Модуль (.py)»</b>.<br><br>"
+                "<b>Вариант Б — папка с модулем и собственным JSON:</b><br>"
+                "1) Собери папку (например <code>my_mod/</code>) с файлом <code>module.py</code> (или <code>__init__.py</code>) и любыми соседними <code>.json</code>/ресурсами.<br>"
+                "2) Нажми <b>«+ Папка модуля»</b> — AURA скопирует всю папку целиком в <code>modules/custom/my_mod/</code>, "
+                "чтобы модуль хранил свои JSON-данные рядом с кодом (<code>Path(__file__).parent / 'data.json'</code>), "
+                "и автоматически подключит его в Инструкцию и Настройки.",
             ),
             _make_card(
                 "Обязательные и дополнительные поля MODULE_META",
@@ -602,4 +648,4 @@ class GuideWindow(QWidget):
                 example_code,
             ),
         ]
-        return _wrap_topic_page("4. Свои модули (+)", cards)
+        return _wrap_topic_page("5. Свои модули (+)", cards)

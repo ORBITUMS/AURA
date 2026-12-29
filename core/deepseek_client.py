@@ -21,6 +21,7 @@ from config import (
     get_slot_file,
     HEADLESS,
     MEMORY_REMIND_EVERY,
+    RESTART_RESUME_FILE,
     TG_CHAT_HISTORY_LIMIT,
     TG_INLINE_MAX_MSGS,
     TG_INLINE_MIN_MSGS,
@@ -29,6 +30,8 @@ from config import (
 )
 from core.memory import (
     add_fact,
+    add_global_fact,
+    delete_global_fact,
     archive_and_reset_memory,
     delete_facts,
     edit_fact,
@@ -62,6 +65,21 @@ from modules.second_brain import SecondBrainManager
 from modules.api_llm import OpenAICompatibleLLMClient
 from modules.tg_files import format_candidates_for_llm, search_files_on_pc
 from modules.tg_full_history import format_full_history_prompt
+from modules.file_manager import (
+    build_self_mod_instruction_prompt,
+    create_directory,
+    create_self_module_from_llm_output,
+    get_self_mod_chat_mode,
+    is_self_mod_enabled,
+    read_file_for_llm,
+    remember_file_path,
+    request_file_move,
+    request_file_replace,
+    request_file_write,
+)
+from modules.letter_swap import apply_letter_swap
+from modules.obsidian_sync import append_or_create_note, open_note_in_obsidian, read_note
+from modules.window_watcher import window_watcher
 from modules.timers_notes import (
     add_note,
     add_timer,
@@ -81,7 +99,19 @@ STEALTH_USER_AGENT = (
 
 _RE_EMOTION = re.compile(r"^\s*\[([A-Za-z]+)\]\s*(.*)", flags=re.DOTALL)
 _RE_TG_SEND = re.compile(r"\[TG_SEND:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_TG_SEND_RAW = re.compile(r"\[TG_SEND_RAW:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
 _RE_TG_SAY = re.compile(r"\[TG_SAY:\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_TG_SAY_RAW = re.compile(r"\[TG_SAY_RAW:\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_FILE_FIND = re.compile(r"\[FILE_FIND:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
+_RE_FILE_READ = re.compile(r"\[FILE_READ:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
+_RE_FILE_REPLACE = re.compile(r"\[FILE_REPLACE:\s*([^|\]]+?)\s*\|\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_FILE_MOVE = re.compile(r"\[FILE_MOVE:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_DIR_CREATE = re.compile(r"\[DIR_CREATE:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
+_RE_FILE_WRITE = re.compile(r"\[FILE_WRITE:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_SELF_MOD_REQ = re.compile(r"\[SELF_MOD_REQUEST:\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_OBS_ADD = re.compile(r"\[OBS_ADD:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_OBS_READ = re.compile(r"\[OBS_READ:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
+_RE_OBS_OPEN = re.compile(r"\[OBS_OPEN:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
 _RE_TG_VOICE = re.compile(r"\[TG_VOICE:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
 _RE_TG_VOICE_SAY = re.compile(r"\[TG_VOICE_SAY:\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
 _RE_TG_FILE = re.compile(r"\[TG_FILE:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
@@ -99,6 +129,8 @@ _RE_TG_READ = re.compile(
 )
 _RE_TG_MORE = re.compile(r"\[TG_MORE:\s*(\d+)\s*\]", flags=re.IGNORECASE)
 _RE_MEM_ADD = re.compile(r"\[MEM_ADD:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
+_RE_MEM_GLOBAL_ADD = re.compile(r"\[MEM_GLOBAL_ADD:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
+_RE_MEM_GLOBAL_DEL = re.compile(r"\[MEM_GLOBAL_DEL:\s*(?:G?#)?(\d+)\s*\]", flags=re.IGNORECASE)
 _RE_MEM_EDIT = re.compile(r"\[MEM_EDIT:\s*#?(\d+)\s*\|\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
 _RE_MEM_DEL = re.compile(r"\[MEM_DEL:\s*#?(\d+)\s*\]", flags=re.IGNORECASE)
 _RE_SET_OPT = re.compile(r"\[SET_OPT:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
@@ -109,7 +141,7 @@ _RE_NOTE_DEL = re.compile(r"\[NOTE_DEL:\s*#?(\d+)\s*\]", flags=re.IGNORECASE)
 _RE_NOTE_LIST = re.compile(r"\[NOTE_LIST(?::[^\]]*)?\]", flags=re.IGNORECASE)
 _RE_SYS_CMD = re.compile(r"\[SYS_CMD:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
 _RE_CLEAN_TAGS = re.compile(
-    r"\[(?:TG_[A-Z_]+|SYS_CMD|MEM_(?:ADD|EDIT|DEL)|SET_OPT|TIMER_SET|NOTE_(?:ADD|DONE|DEL|LIST))(?::[^\]]*)?\]",
+    r"\[(?:TG_[A-Z_]+|SYS_CMD|MEM_(?:ADD|EDIT|DEL|GLOBAL_ADD|GLOBAL_DEL)|SET_OPT|TIMER_SET|NOTE_(?:ADD|DONE|DEL|LIST)|FILE_(?:FIND|READ|REPLACE|MOVE|WRITE)|DIR_CREATE|SELF_MOD_REQUEST|OBS_(?:ADD|READ|OPEN))(?::[^\]]*)?\]",
     flags=re.IGNORECASE,
 )
 _RE_SKIP = re.compile(r"^\s*\[?SKIP\]?\s*$", flags=re.IGNORECASE)
@@ -270,6 +302,30 @@ def extract_tg_command(text: str) -> tuple[str, tuple[str, str] | None]:
     if chat_name.lower() in _PLACEHOLDER_CHATS:
         return clean, None
     return clean, (chat_name, msg_text)
+
+
+def extract_tg_commands_all(text: str, max_items: int = 25) -> tuple[str, list[tuple[str, str, bool]]]:
+    """Извлекает ВСЕ [TG_SEND: чат | текст] (raw=False) и [TG_SEND_RAW: чат | текст] (raw=True) в порядке появления."""
+    found: list[tuple[int, str, str, bool]] = []
+    for m in _RE_TG_SEND.finditer(text):
+        ch = m.group(1).strip().strip("«»\"'")
+        msg = m.group(2).strip()
+        if ch.lower() not in _PLACEHOLDER_CHATS and msg:
+            found.append((m.start(), ch, msg, False))
+    for m in _RE_TG_SEND_RAW.finditer(text):
+        ch = m.group(1).strip().strip("«»\"'")
+        msg = m.group(2).strip()
+        if ch.lower() not in _PLACEHOLDER_CHATS and msg:
+            found.append((m.start(), ch, msg, True))
+    found.sort(key=lambda x: x[0])
+    clean = _RE_TG_SEND_RAW.sub("", _RE_TG_SEND.sub("", text)).strip()
+    return clean, [(ch, msg, is_raw) for _, ch, msg, is_raw in found[:max_items]]
+
+
+def extract_tg_say_raw(text: str) -> tuple[str, list[str]]:
+    says = [m.strip() for m in _RE_TG_SAY_RAW.findall(text) if m.strip()]
+    clean = _RE_TG_SAY_RAW.sub("", text).strip()
+    return clean, says
 
 
 def extract_tg_say(text: str) -> tuple[str, list[str]]:
@@ -438,9 +494,11 @@ class DeepSeekClient:
         self._interim_cb: Callable[[str, str], None] | None = None
         self._setting_changed_cb: Callable[[str, Any], None] | None = None
         self._voice_synth_cb: Callable[[str, str], tuple[Path | None, str]] | None = None
+        self._status_lamp_cb: Callable[[str], None] | None = None
         self.pending_chat_start: tuple[str, int | None] | None = None
         self.pending_stop_tg = False
         self.pending_shutdown = False
+        self.pending_restart: str | None = None
         self.last_error_kind: str | None = None
 
         self._pw = None
@@ -480,6 +538,21 @@ class DeepSeekClient:
 
     def set_voice_synthesizer(self, cb: Callable[[str, str], tuple[Path | None, str]] | None) -> None:
         self._voice_synth_cb = cb
+
+    def set_status_lamp_callback(self, cb: Callable[[str], None] | None) -> None:
+        self._status_lamp_cb = cb
+
+    def _emit_lamp(self, state: str) -> None:
+        if self._status_lamp_cb:
+            try:
+                self._status_lamp_cb(state)
+            except Exception:
+                pass
+
+    def poll_tg_unread(self) -> list[tuple[str, int]]:
+        if not self._tg:
+            return []
+        return self._tg.poll_unread_chats()
 
     def set_screen_geometry(self, x: int, y: int, width: int, height: int) -> None:
         self._screen_ctrl.set_monitor_geometry(x, y, width, height)
@@ -709,7 +782,26 @@ class DeepSeekClient:
         self._tg_rules_chat = None
         self._second_brain.reset_buffer()
 
+        restart_note = ""
+        if RESTART_RESUME_FILE.is_file():
+            import json as _json
+            try:
+                rdata = _json.loads(RESTART_RESUME_FILE.read_text(encoding="utf-8"))
+                restart_note = str(rdata.get("task", "")).strip()
+            except Exception:
+                restart_note = ""
+            try:
+                RESTART_RESUME_FILE.unlink(missing_ok=True)
+            except Exception:
+                pass
+
         prompt = build_resume_prompt() if resuming else self._build_persona_prompt()
+        if restart_note:
+            prompt += (
+                f"\n\n[СИСТЕМА — ТЫ ТОЛЬКО ЧТО ПЕРЕЗАПУСТИЛА САМУ СЕБЯ. "
+                f"Вот что ты делала до перезапуска и должна продолжить: «{restart_note}». "
+                "Коротко сообщи, что перезапустилась, и продолжи задачу!]"
+            )
         emo, reply = self.send_message(prompt, include_time=True, include_memory=resuming, include_hints=False)
         self._save_chat_url(target_slot)
         if not resuming:
@@ -1087,8 +1179,15 @@ class DeepSeekClient:
             return None
 
     def _apply_memory_ops(self, text: str) -> str:
-        clean, adds, edits, dels = extract_memory_ops(text)
+        g_adds = [m.strip() for m in _RE_MEM_GLOBAL_ADD.findall(text) if m.strip()]
+        g_dels = [int(i) for i in _RE_MEM_GLOBAL_DEL.findall(text)]
+        clean = _RE_MEM_GLOBAL_DEL.sub("", _RE_MEM_GLOBAL_ADD.sub("", text)).strip()
+        clean, adds, edits, dels = extract_memory_ops(clean)
         if self.memory_enabled:
+            for idx in sorted(set(g_dels), reverse=True):
+                delete_global_fact(idx)
+            for gf in g_adds:
+                add_global_fact(gf)
             for idx, val in edits:
                 edit_fact(idx, val)
             if dels:
@@ -1165,6 +1264,21 @@ class DeepSeekClient:
                 self.pending_shutdown = True
                 self.stop_tg_chat_mode()
                 results.append((True, "Выключаюсь..."))
+                continue
+            if action in ("app_restart", "restart"):
+                import json as _json
+                note = arg or "Перезапустила себя после обновления и готова продолжить."
+                try:
+                    RESTART_RESUME_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    RESTART_RESUME_FILE.write_text(
+                        _json.dumps({"task": note, "ts": time.time()}, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                except Exception as e_r:
+                    print(f"[Restart] Не удалось сохранить restart_resume.json: {e_r}")
+                self.pending_restart = note
+                self.stop_tg_chat_mode()
+                results.append((True, "Перезапускаюсь, через пару секунд вернусь и продолжу!"))
                 continue
             if action in ("tg_chat_stop", "tg_stop", "stop_tg", "stop_chat", "chat_stop"):
                 self.pending_stop_tg = True
@@ -1357,22 +1471,170 @@ class DeepSeekClient:
         if chat_start:
             self.pending_chat_start = chat_start
 
-        clean_text, tg_cmd = extract_tg_command(clean_text)
-        if tg_cmd and not chat_start:
-            chat_name, msg_text = tg_cmd
+        # Поддержка [TG_SAY] и [TG_SAY_RAW] прямо из основного чата, если активен чат Telegram (фикс 1txt.txt!)
+        clean_text, direct_says_raw = extract_tg_say_raw(clean_text)
+        clean_text, direct_says = extract_tg_say(clean_text)
+        if (direct_says or direct_says_raw) and self._tg and self.tg_enabled and is_module_enabled("telegram"):
+            self._emit_lamp("red")
+            for s_txt in direct_says_raw:
+                ok_s, err_s = self._tg.send_to_current_chat(s_txt.strip())
+                if not ok_s:
+                    clean_text = f"{clean_text}\n({err_s})" if clean_text else err_s
+            for s_txt in direct_says:
+                ok_s, err_s = self._tg.send_to_current_chat(self._format_tg_text(s_txt))
+                if not ok_s:
+                    clean_text = f"{clean_text}\n({err_s})" if clean_text else err_s
+
+        # Поддержка отправки одного или МНОГИХ сообщений в Telegram (включая [TG_SEND_RAW] без тега!)
+        clean_text, tg_cmds_all = extract_tg_commands_all(clean_text, max_items=25)
+        if tg_cmds_all and not chat_start:
             if not (self.tg_enabled and is_module_enabled("telegram")):
                 return "shy", "У меня сейчас выключен модуль Telegram — включи его в настройках!"
-            if self._tg:
-                outgoing = self._format_tg_text(msg_text)
-                ok, status_msg = self._tg.send_message(chat_name, outgoing)
-                print(f"[Telegram] {status_msg}")
-                if not ok:
-                    return "sad", status_msg
-                report = f"(Написала в ТГ → {chat_name}: «{msg_text}»)"
+            if self._ensure_browser_for_tg():
+                self._emit_lamp("red")
+                sent_cnt = 0
+                last_chat = ""
+                last_msg = ""
+                is_multi = len(tg_cmds_all) > 1
+                for idx_m, (chat_name, msg_text, is_raw) in enumerate(tg_cmds_all):
+                    if self._aborted or self._cancel_current:
+                        break
+                    outgoing = msg_text.strip() if is_raw else self._format_tg_text(msg_text)
+                    if idx_m > 0 and chat_name.lower() == last_chat.lower():
+                        ok, status_msg = self._tg.send_to_current_chat(outgoing, human_typing=is_multi)
+                    else:
+                        ok, status_msg = self._tg.send_message(chat_name, outgoing, human_typing=is_multi)
+                    print(f"[Telegram] {status_msg}")
+                    if not ok:
+                        return "sad", status_msg
+                    sent_cnt += 1
+                    last_chat = chat_name
+                    last_msg = msg_text
+                    if is_multi and idx_m < len(tg_cmds_all) - 1:
+                        # Антибан-пауза при серийной отправке (имитация живого человека)
+                        pause = random.uniform(3.8, 6.2) if ((idx_m + 1) % 5 == 0) else random.uniform(1.6, 3.4)
+                        time.sleep(pause)
+                if sent_cnt == 1:
+                    report = f"(Написала в ТГ → {last_chat}: «{last_msg}»)"
+                else:
+                    report = f"(Отправила {sent_cnt} сообщ. в ТГ → {last_chat})"
                 if not clean_text:
                     clean_text = report
-                elif chat_name.lower() not in clean_text.lower():
+                elif last_chat.lower() not in clean_text.lower():
                     clean_text = f"{clean_text}\n{report}"
+
+        # Чтение файла с ПК и передача содержимого DeepSeek ([FILE_READ: файл])
+        m_fread = _RE_FILE_READ.search(clean_text)
+        if m_fread and steps_left > 0:
+            q_fr = m_fread.group(1).strip()
+            clean_text = _RE_FILE_READ.sub("", clean_text).strip()
+            self._emit_lamp("red")
+            ok_fr, content_fr, _fpath = read_file_for_llm(q_fr)
+            if not ok_fr:
+                return "sad", content_fr
+            return self.send_message(
+                f"[СИСТЕМА — Содержимое файла с ПК]:\n{content_fr}\nПроанализируй файл и ответь пользователю.",
+                include_time=False,
+                steps_left=steps_left - 1,
+                include_memory=False,
+            )
+
+        # Модуль управления файлами: [FILE_FIND], [FILE_REPLACE], [FILE_MOVE]
+        m_ff = _RE_FILE_FIND.search(clean_text)
+        if m_ff and steps_left > 0:
+            q_ff = m_ff.group(1).strip()
+            clean_text = _RE_FILE_FIND.sub("", clean_text).strip()
+            cands = search_files_on_pc(q_ff, max_results=6)
+            for p_f, _sc in cands[:3]:
+                remember_file_path(p_f, p_f.name, also_memory=False)
+            listing = format_candidates_for_llm(q_ff, cands)
+            return self.send_message(
+                f"[СИСТЕМА — Поиск файлов]:\n{listing}\nОтветь пользователю или выполни нужную команду.",
+                include_time=False,
+                steps_left=steps_left - 1,
+                include_memory=False,
+            )
+
+        for m_fr in list(_RE_FILE_REPLACE.finditer(clean_text)):
+            ok_r, msg_r = request_file_replace(m_fr.group(1), m_fr.group(2), m_fr.group(3))
+            clean_text = f"{clean_text}\n{msg_r}" if clean_text else msg_r
+        clean_text = _RE_FILE_REPLACE.sub("", clean_text).strip()
+
+        for m_fm in list(_RE_FILE_MOVE.finditer(clean_text)):
+            ok_m, msg_m = request_file_move(m_fm.group(1), m_fm.group(2))
+            clean_text = f"{clean_text}\n{msg_m}" if clean_text else msg_m
+        clean_text = _RE_FILE_MOVE.sub("", clean_text).strip()
+
+        for m_dc in list(_RE_DIR_CREATE.finditer(clean_text)):
+            _ok_d, msg_d = create_directory(m_dc.group(1))
+            clean_text = f"{clean_text}\n{msg_d}" if clean_text else msg_d
+        clean_text = _RE_DIR_CREATE.sub("", clean_text).strip()
+
+        for m_fw in list(_RE_FILE_WRITE.finditer(clean_text)):
+            _ok_w, msg_w = request_file_write(m_fw.group(1), m_fw.group(2))
+            clean_text = f"{clean_text}\n{msg_w}" if clean_text else msg_w
+        clean_text = _RE_FILE_WRITE.sub("", clean_text).strip()
+
+        m_sm = _RE_SELF_MOD_REQ.search(clean_text)
+        if m_sm and steps_left > 0:
+            task_desc = m_sm.group(1).strip()
+            clean_text = _RE_SELF_MOD_REQ.sub("", clean_text).strip()
+            if not is_self_mod_enabled():
+                return "shy", "Создание собственных модулей выключено в Настройках → Файлы и пути."
+            self._emit_lamp("red")
+            mod_prompt = build_self_mod_instruction_prompt(task_desc)
+            chat_mode = get_self_mod_chat_mode()
+            raw_mod_reply = ""
+            if chat_mode == "separate" and not self._using_api_engine() and self._context is not None:
+                print("[SelfMod] Открываю отдельную вкладку DeepSeek для генерации модуля...")
+                mod_page = None
+                try:
+                    mod_page = self._context.new_page()
+                    mod_page.goto(DEEPSEEK_URL, wait_until="domcontentloaded", timeout=45_000)
+                    raw_mod_reply = self._ask_on_page(mod_page, mod_prompt)
+                except Exception as e:
+                    return "sad", f"Не удалось открыть отдельную вкладку для создания модуля: {e}"
+                finally:
+                    if mod_page is not None:
+                        try:
+                            mod_page.close()
+                        except Exception:
+                            pass
+            else:
+                _e, raw_mod_reply = self.send_message(
+                    mod_prompt,
+                    include_time=False,
+                    raw_mode=True,
+                    include_memory=False,
+                    include_hints=False,
+                )
+            ok_sm, msg_sm = create_self_module_from_llm_output(raw_mod_reply)
+            return ("happy" if ok_sm else "sad"), msg_sm
+
+        # Модуль Obsidian: [OBS_ADD], [OBS_READ], [OBS_OPEN]
+        for m_oa in list(_RE_OBS_ADD.finditer(clean_text)):
+            _ok_o, msg_o = append_or_create_note(m_oa.group(1), m_oa.group(2))
+            clean_text = f"{clean_text}\n({msg_o})" if clean_text else msg_o
+        clean_text = _RE_OBS_ADD.sub("", clean_text).strip()
+
+        for m_oo in list(_RE_OBS_OPEN.finditer(clean_text)):
+            _ok_o, msg_o = open_note_in_obsidian(m_oo.group(1))
+            clean_text = f"{clean_text}\n({msg_o})" if clean_text else msg_o
+        clean_text = _RE_OBS_OPEN.sub("", clean_text).strip()
+
+        m_or = _RE_OBS_READ.search(clean_text)
+        if m_or and steps_left > 0:
+            q_or = m_or.group(1).strip()
+            clean_text = _RE_OBS_READ.sub("", clean_text).strip()
+            ok_r, content_r = read_note(q_or)
+            if not ok_r:
+                return "sad", content_r
+            return self.send_message(
+                f"[СИСТЕМА — Заметка из Obsidian]:\n{content_r}\nОтветь пользователю на основе этой заметки.",
+                include_time=False,
+                steps_left=steps_left - 1,
+                include_memory=False,
+            )
 
         clean_text, tg_voice = extract_tg_voice(clean_text)
         if tg_voice:
@@ -1447,6 +1709,7 @@ class DeepSeekClient:
         clean_text = clean_deepseek_citations(_RE_ANY_EMOTION.sub("", _RE_CLEAN_TAGS.sub("", clean_text)))
 
         if next_hint is not None and steps_left > 0 and not self._aborted and not self._cancel_current:
+            self._emit_lamp("yellow")
             if clean_text and self._interim_cb:
                 self._interim_cb(emotion, clean_text)
             next_prompt = (
@@ -1596,6 +1859,7 @@ class DeepSeekClient:
                 tg_read = (chat_name, max(10, min(500, int(more_m.group(1)))))
 
         clean_reply, tg_send = extract_tg_command(clean_reply)
+        clean_reply, tg_says_raw = extract_tg_say_raw(clean_reply)
         clean_reply, tg_says = extract_tg_say(clean_reply)
         clean_reply, tg_inlines = extract_tg_inline(clean_reply)
         clean_reply, tg_voice_says = extract_tg_voice_say(clean_reply)
@@ -1629,6 +1893,17 @@ class DeepSeekClient:
                 if ok:
                     sent_summaries.append(merged_say)
                     step_notes.append(f"Отправлено в чат: «{merged_say}».")
+                else:
+                    step_notes.append(f"Ошибка отправки: {err}")
+
+        if tg_says_raw and not will_fetch_more and self._tg and not self._aborted and not self._cancel_current:
+            merged_raw = "\n".join(s.strip() for s in tg_says_raw if s.strip())
+            if merged_raw:
+                time.sleep(random.uniform(0.6, 1.2))
+                ok, err = self._tg.send_to_current_chat(merged_raw)
+                if ok:
+                    sent_summaries.append(merged_raw)
+                    step_notes.append(f"Отправлено без тега: «{merged_raw}».")
                 else:
                     step_notes.append(f"Ошибка отправки: {err}")
 
@@ -1769,6 +2044,7 @@ class DeepSeekClient:
                 )
 
         if not stopping and allow_commands and (next_hint is not None or wants_note_list) and steps_left > 0:
+            self._emit_lamp("yellow")
             if next_hint is not None:
                 step_notes.append(f"Следующий шаг: {next_hint or 'продолжи/дай другой вариант'}.")
             merged_ctx = "\n".join(p for p in (extra_context, *step_notes) if p).strip()
@@ -1841,6 +2117,10 @@ class DeepSeekClient:
             if include_time:
                 self._msg_counter += 1
                 prefix_parts.append(get_time_context())
+            if not raw_mode:
+                ww_note = window_watcher.get_lazy_context_note()
+                if ww_note:
+                    prefix_parts.append(ww_note)
             if include_memory and self.memory_enabled and not raw_mode and include_time:
                 mem_first = format_memory_first_context(text)
                 if mem_first:
@@ -1890,6 +2170,10 @@ class DeepSeekClient:
         if include_time:
             self._msg_counter += 1
             prefix_parts.append(get_time_context())
+            if not raw_mode:
+                ww_note = window_watcher.get_lazy_context_note()
+                if ww_note:
+                    prefix_parts.append(ww_note)
 
         remind_now = include_memory and self._should_remind_now(text)
         if remind_now and self.memory_enabled:

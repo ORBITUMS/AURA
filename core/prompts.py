@@ -1,4 +1,4 @@
-"""Системные промпты, триггерные шпаргалки и случайные реплики AURA 5.7."""
+"""Системные промпты, триггерные шпаргалки и случайные реплики AURA."""
 
 import random
 
@@ -13,6 +13,8 @@ from core.module_manager import (
 )
 from core.settings import get_access_mode
 from modules.wedding import build_wedding_prompt_block, get_wedding_pet_name, is_wedding_active
+from modules.file_manager import format_saved_paths_hint
+from modules.memology import build_memology_prompt_block
 
 # --- Триггеры для точечных микро-подсказок ---
 
@@ -52,6 +54,7 @@ _MUSIC_TRIGGERS = (
     "выключи звук", "выключи музык", "саундклауд", "саундкауд", "soundcloud", "ск ",
 )
 _WINDOW_CLOSE_TRIGGERS = ("закрой ", "выключи ", "заверши ")
+_OBSIDIAN_TRIGGERS = ("обсидиан", "obsidian", "волт", "vault")
 _TG_SEND_VERBS = ("напиши ", "отправь ", "перешли ", "скинь ", "черкни ")
 _TIMER_TRIGGERS = (
     "таймер", "напоминал", "напомни", "засеки", "будильник", "через ", "минут", "секунд",
@@ -176,7 +179,8 @@ def build_available_commands_text(compact: bool = False) -> str:
         sections.append(
             f"{idx}. Telegram:\n"
             "- Прочитать сообщения (любое число, например 10, 50 или 200): [TG_READ: Название чата | количество]\n"
-            "- Отправить сообщение: [TG_SEND: Название чата | Текст сообщения]\n"
+            "- Отправить сообщение (можно несколько подряд, до 25 шт.): [TG_SEND: Название чата | Текст сообщения]\n"
+            "- Отправить БЕЗ подписи/тега (от имени пользователя): [TG_SEND_RAW: Название чата | Текст сообщения]\n"
             "- Запустить режим общения (2–30 мин): [TG_CHAT_START: Название чата | минуты]\n"
             "- Выйти из режима общения: [SYS_CMD: tg_chat_stop]\n"
             + ("- Отправить голосовое сообщение (MP3 своим голосом): [TG_VOICE: Название чата | текст]\n" if tg_voice_on else "")
@@ -197,7 +201,8 @@ def build_available_commands_text(compact: bool = False) -> str:
 
     sections.append(
         f"{idx}. Долгосрочная память и сохранённые ссылки (записи пронумерованы #1, #2, ...):\n"
-        "- Добавить факт или ссылку: [MEM_ADD: Ссылка на TikTok: https://...]\n"
+        "- Добавить факт или ссылку в текущую ячейку: [MEM_ADD: Ссылка на TikTok: https://...]\n"
+        "- Добавить в ГЛОБАЛЬНУЮ память (общую для всех чатов — ТОЛЬКО если пользователь прямо попросил записать в глобальную память!): [MEM_GLOBAL_ADD: факт]\n"
         "- Обновить существующую запись: [MEM_EDIT: номер | новый текст]\n"
         "- Удалить лишнее или дубль: [MEM_DEL: номер]\n"
         "- Открыть сохранённую ссылку/страницу в браузере: [SYS_CMD: open_url | https://...]"
@@ -235,7 +240,13 @@ def build_available_commands_text(compact: bool = False) -> str:
     if vscode_on:
         sys_lines.append("- Открыть VS Code: [SYS_CMD: open_vscode]")
     if is_module_enabled("window_control"):
-        sys_lines.append("- Закрыть окно или программу: [SYS_CMD: close_window | название]")
+        sys_lines.append("- Закрыть окно/программу или все окна сразу: [SYS_CMD: close_window | название или все окна]")
+    if is_module_enabled("file_manager"):
+        sys_lines.append("- Файлы и папки: [FILE_READ: путь_или_имя], [DIR_CREATE: путь], [FILE_WRITE: путь | текст], [FILE_FIND: запрос], [FILE_REPLACE: файл | старый | новый], [FILE_MOVE: файл | куда]")
+        sys_lines.append("- Создать новый модуль для самой себя (AURA): [SELF_MOD_REQUEST: подробное описание модуля]")
+    if is_module_enabled("obsidian_sync"):
+        sys_lines.append("- Obsidian: [OBS_ADD: заметка | текст], [OBS_READ: заметка], [OBS_OPEN: заметка]")
+    sys_lines.append("- Перезапустить себя (после обновления модуля, с сохранением контекста): [SYS_CMD: app_restart | что делала]")
     sys_lines.append("- Выключить приложение: [SYS_CMD: app_exit]")
     sections.append(f"{idx}. Управление ПК, браузером, зрением и музыкой:\n" + "\n".join(sys_lines))
     idx += 1
@@ -271,6 +282,8 @@ def build_persona_prompt(include_memory: bool = True) -> str:
     name = get_assistant_name()
     commands_block = build_available_commands_text(compact=False)
     wedding_block = f"\n\n{build_wedding_prompt_block()}" if is_wedding_active() else ""
+    memo_raw = build_memology_prompt_block()
+    memo_block = f"\n\n{memo_raw}" if memo_raw else ""
 
     custom_hints = get_custom_module_prompts()
     custom_block = (
@@ -309,7 +322,7 @@ def build_persona_prompt(include_memory: bool = True) -> str:
 - [SLEEPY] — поздно ночью, усталость, уютная сонливость
 - [SAD] — сочувствие, грусть, ошибка
 - [ANGRY] — цундере-ворчание, шутливая обида
-- [EXPLAIN] — подробный развёрнутый ответ или код{wedding_block}{custom_block}
+- [EXPLAIN] — подробный развёрнутый ответ или код{wedding_block}{memo_block}{custom_block}
 
 КОМАНДЫ (ставь строго в самом конце ответа):
 {commands_block}
@@ -404,6 +417,17 @@ def build_context_hints(
     if is_secret_instruction_request(text):
         return build_secret_instruction_block()
 
+    # Мемология: подмешиваем динамически, чтобы модуль работал сразу после включения даже в старом чате!
+    memo_live = build_memology_prompt_block()
+    if memo_live:
+        hints.append(memo_live)
+
+    if "глобальн" in low and ("памят" in low or "запомн" in low or "запиш" in low):
+        hints.append(
+            "Глобальная память: пользователь просит записать в ГЛОБАЛЬНУЮ память (доступную во всех чатах) — "
+            "используй тег [MEM_GLOBAL_ADD: факт] (или [MEM_GLOBAL_DEL: номер] для удаления)."
+        )
+
     wants_tg_send = (
         tg_enabled
         and is_module_enabled("telegram")
@@ -434,11 +458,22 @@ def build_context_hints(
             "если просят открыть сохранённую страницу — найди URL в памяти и вызови [SYS_CMD: open_url | https://...]."
         )
 
-    if any(k in low for k in _FILE_TRIGGERS):
+    if any(k in low for k in _FILE_TRIGGERS) or any(w in low for w in ("замени", "перемести", "переименуй", "перестав", "создай", "сделай папку", "сделай файл", "напиши модуль", "создай модуль")):
+        fm_hint = (
+            "Файлы, папки и модули на ПК: прочитать файл в чат — [FILE_READ: путь_или_имя]; создать папку — [DIR_CREATE: путь]; создать/записать файл — [FILE_WRITE: путь | содержимое]; "
+            "открыть — [SYS_CMD: open_file | путь_или_имя]; найти — [FILE_FIND: запрос]; "
+            "заменить текст — [FILE_REPLACE: файл | старый | новый]; переместить/переименовать — [FILE_MOVE: файл | куда]; "
+            "если пользователь просит создать новый модуль для самой себя (AURA) — вызови [SELF_MOD_REQUEST: подробное описание задачи]."
+        )
+        saved_fm = format_saved_paths_hint(text) if is_module_enabled("file_manager") else ""
+        if saved_fm:
+            fm_hint += " " + saved_fm
+        hints.append(fm_hint)
+
+    if is_module_enabled("obsidian_sync") and any(k in low for k in _OBSIDIAN_TRIGGERS):
         hints.append(
-            "Файлы на ПК: если просят ОТКРЫТЬ файл/папку (например «открой свою память», memory.json, memory_old.json, "
-            "notes.json или любой файл/путь) — вызывай [SYS_CMD: open_file | memory.json] (или нужный путь/имя), "
-            "а не просто пересказывай текстом! Путь к внешнему файлу сохранится автоматически (или через [MEM_ADD: ...])."
+            "Obsidian: записать/дополнить заметку — [OBS_ADD: название | текст], "
+            "прочитать — [OBS_READ: название], открыть — [OBS_OPEN: название]."
         )
 
     if has_image:
@@ -475,7 +510,7 @@ def build_context_hints(
         hints.append("VS Code: [SYS_CMD: open_vscode].")
 
     if is_module_enabled("window_control") and any(k in low for k in _WINDOW_CLOSE_TRIGGERS):
-        hints.append("Закрытие окна/программы: [SYS_CMD: close_window | название окна или программы].")
+        hints.append("Закрытие окон: [SYS_CMD: close_window | название] или [SYS_CMD: close_window | все окна] чтобы закрыть сразу все.")
 
     if tg_enabled and is_module_enabled("telegram") and any(k in low for k in _TG_TRIGGERS):
         tg_hint = (
@@ -483,7 +518,7 @@ def build_context_hints(
             "[TG_READ: ИмяЧата | 10], [TG_CHAT_START: ИмяЧата | 10], [SYS_CMD: tg_chat_stop]"
         )
         if tg_auto or wants_tg_send or any(v in low for v in _TG_SEND_VERBS):
-            tg_hint += ", отправить сообщение: [TG_SEND: ИмяЧата | текст]"
+            tg_hint += ", отправить (можно несколько [TG_SEND] подряд, до 25 шт.): [TG_SEND: ИмяЧата | текст], без тега/от имени хозяина: [TG_SEND_RAW: ИмяЧата | текст]"
         if is_module_enabled("tg_voice"):
             tg_hint += ", голосовое MP3 своим голосом: [TG_VOICE: ИмяЧата | текст]"
         elif "голосов" in low:
@@ -569,6 +604,7 @@ def build_tg_chat_prompt(
             f"«{name} (ты):» — твои реплики; «Пользователь:» — твой хозяин (ему отвечай и выполняй его команды); остальные — собеседники.\n"
             f"История:\n{history_block}{extra_block}\n{focus}{access_rule}\n"
             "ВАЖНО: обычный текст в чат НЕ отправляется! Всё взаимодействие идёт СТРОГО через команды:\n"
+            "- Ответить БЕЗ тега/подписи (от имени хозяина): [TG_SAY_RAW: текст ответа]\n"
             "- Ответить в текущий чат: [TG_SAY: текст ответа] (если пишешь «сейчас гляну / уточню / проверю» — ОБЯЗАТЕЛЬНО добавь в этом же ответе [SYS_CMD: next | что уточнить]!)\n"
             "- Продлить время общения в этом чате: [TG_CHAT_START: Название чата | минуты]\n"
             + ("- Отправить голосовое MP3 в текущий чат: [TG_VOICE_SAY: текст]\n" if is_module_enabled("tg_voice") else "")

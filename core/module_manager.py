@@ -1,4 +1,4 @@
-"""Реестр модулей AURA 5.7 (базовые, дополнительные, пользовательские, платные),
+"""Реестр модулей AURA (базовые, дополнительные, пользовательские, платные),
 автоподключение в инструкции и автопроверка ПК."""
 
 import ast
@@ -166,7 +166,7 @@ MODULES: tuple[ModuleSpec, ...] = (
         title="Второй мозг",
         description="Раз в 50/75/100 ответов сжимает историю чата, открывает чистый диалог и переносит факты в память.",
         category="extra",
-        default_enabled=False,
+        default_enabled=True,
         guide_title="Второй мозг",
         guide_body=(
             "Чтобы длинный диалог не тормозил, «Второй мозг» периодически делает краткую выжимку во второй вкладке, "
@@ -316,7 +316,89 @@ MODULES: tuple[ModuleSpec, ...] = (
             "Сама AURA и системные процессы защищены."
         ),
     ),
-    # --- Платные модули (заглушки) ---
+    ModuleSpec(
+        id="tg_watcher",
+        title="Наблюдатель входящих в Telegram",
+        description="Следит за новыми входящими в Telegram без участия ИИ, уведомляет и предлагает посмотреть или ответить.",
+        category="extra",
+        default_enabled=False,
+        guide_title="Наблюдатель входящих в Telegram",
+        guide_body=(
+            "Проверяет непрочитанные чаты без запросов к ИИ и спрашивает: «Тебе/вам написали в Telegram, посмотреть?» "
+            "Ответь «да» или «нет» (текстом или голосом)."
+        ),
+    ),
+    ModuleSpec(
+        id="file_manager",
+        title="Управление файлами и путями",
+        description="Поиск файлов, замена текста, перенос, отдельный реестр путей (file_paths.json) и подтверждение «да/нет» без ИИ.",
+        category="extra",
+        default_enabled=True,
+        guide_title="Управление файлами и путями",
+        guide_body=(
+            "Ищет файлы, заменяет текст, переносит файлы и запоминает пути в свой file_paths.json и в память. "
+            "Перед изменением спрашивает «Это тот файл?» — можно ответить «да»/«нет» голосом или текстом без ИИ."
+        ),
+    ),
+    ModuleSpec(
+        id="obsidian_sync",
+        title="Интеграция с Obsidian",
+        description="Чтение, создание и дополнение заметок Obsidian (папка Vault, obsidian:// URI или Local REST API).",
+        category="extra",
+        default_enabled=False,
+        guide_title="Интеграция с Obsidian",
+        guide_body=(
+            "Подключи свой Obsidian Vault в Настройки → Obsidian (3 режима на выбор: папка .md, URI или Local REST API)."
+        ),
+    ),
+    ModuleSpec(
+        id="letter_swap",
+        title="Замена букв (я→ч, ю→б)",
+        description="Забавный модуль: меняет в ответах букву «я» на «ч» и «ю» на «б».",
+        category="extra",
+        default_enabled=False,
+        guide_title="Замена букв (я→ч, ю→б)",
+        guide_body="Заменяет в выводимых ответах «я»→«ч» и «ю»→«б» с сохранением регистра.",
+    ),
+    ModuleSpec(
+        id="memology",
+        title="Мемология (20 мемов TikTok)",
+        description="Иногда вставляет 20 трендовых мемов из TikTok (сикс севен, шкибиди и др.) или отвечает «не скажу».",
+        category="extra",
+        default_enabled=False,
+        guide_title="Мемология (TikTok)",
+        guide_body="Добавляет 20 популярных мемов TikTok и редкий шутливый ответ «не скажу».",
+    ),
+    ModuleSpec(
+        id="window_watcher",
+        title="Контекст активного окна (Тихий режим)",
+        description="В IDE и играх автоматически включает тихий режим, а при смене окна даёт контекст Ауре.",
+        category="extra",
+        default_enabled=False,
+        guide_title="Контекст активного окна (Window Watcher)",
+        guide_body="Автоматически включает тихий режим в IDE (VS Code, PyCharm) и играх, а при смене окна лениво передаёт контекст.",
+    ),
+    # --- Расширенные / Платные модули ---
+    ModuleSpec(
+        id="game_pingpong",
+        title="Пинг-Понг с Аурой (90-е)",
+        description="Ретро Пинг-Понг прямо поверх рабочего стола против Ауры (разблокируется бесплатно!).",
+        category="paid",
+        default_enabled=False,
+        is_stub=False,
+        guide_title="Пинг-Понг с Аурой",
+        guide_body="Играй в классический Пинг-Понг 90-х поверх всех окон (мышь или W/S).",
+    ),
+    ModuleSpec(
+        id="game_blackjack",
+        title="Двадцать одно (21) с Аурой",
+        description="Карточная игра «21» против Ауры в стиле приветственного окна (разблокируется бесплатно!).",
+        category="paid",
+        default_enabled=False,
+        is_stub=False,
+        guide_title="Двадцать одно (21)",
+        guide_body="Набирай карты ближе к 21, но без перебора! Запускается из ПКМ-меню или Настроек.",
+    ),
     ModuleSpec(
         id="tiktok_pro",
         title="Вести TikTok (скоро)",
@@ -337,9 +419,10 @@ MODULES: tuple[ModuleSpec, ...] = (
 
 MODULES_BY_ID: dict[str, ModuleSpec] = {m.id: m for m in MODULES}
 BASE_MODULE_IDS: tuple[str, ...] = tuple(m.id for m in MODULES if m.category == "base")
-TELEGRAM_MODULE_IDS: tuple[str, ...] = ("telegram", "tg_voice", "tg_files", "tg_full_history")
+TELEGRAM_MODULE_IDS: tuple[str, ...] = ("telegram", "tg_voice", "tg_files", "tg_full_history", "tg_watcher")
 
 _CUSTOM_MODULES_CACHE: list[ModuleSpec] = []
+_BROKEN_CUSTOM_MODULES: list[dict[str, str]] = []
 
 PC_TOOL_LABELS: dict[str, str] = {
     "vscode": "Visual Studio Code (команда открытия редактора)",
@@ -364,26 +447,61 @@ def _slugify_id(raw: str) -> str:
     return slug or "custom_module"
 
 
+
+
+def _validate_custom_meta(raw_meta: object, filename: str) -> tuple[bool, str]:
+    """Строгая валидация типов MODULE_META (без сторонних зависимостей)."""
+    if not isinstance(raw_meta, dict):
+        return False, f"MODULE_META в {filename} должен быть словарём (dict), а получено: {type(raw_meta).__name__}."
+    for str_key in ("id", "title", "description", "guide_title", "guide_body", "prompt_hint"):
+        if str_key in raw_meta and raw_meta[str_key] is not None and not isinstance(raw_meta[str_key], str):
+            return False, f"Поле MODULE_META['{str_key}'] должно быть строкой (str), а получено {type(raw_meta[str_key]).__name__}."
+    if "settings" in raw_meta and raw_meta["settings"] is not None:
+        if not isinstance(raw_meta["settings"], (list, tuple)):
+            return False, f"Поле MODULE_META['settings'] должно быть списком (list), а получено {type(raw_meta['settings']).__name__}."
+        for idx, item in enumerate(raw_meta["settings"]):
+            if not isinstance(item, dict) or not isinstance(item.get("key"), str) or not isinstance(item.get("label"), str):
+                return False, f"Элемент settings[{idx}] должен быть dict со строковыми полями 'key' и 'label'."
+    return True, ""
+
+
+def get_broken_custom_modules() -> list[dict[str, str]]:
+    """Возвращает список пользовательских модулей с ошибками валидации/синтаксиса для отображения в Настройках."""
+    return list(_BROKEN_CUSTOM_MODULES)
+
+
 def _parse_custom_module_file(py_file: Path) -> ModuleSpec | None:
-    """Безопасно извлекает MODULE_META из пользовательского .py файла через AST без его исполнения."""
+    """Безопасно извлекает и валидирует MODULE_META из пользовательского .py файла через AST."""
     try:
         src = py_file.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(py_file))
     except Exception as e:
-        print(f"[Modules] Пропущен пользовательский модуль {py_file.name}: {e}")
+        err = f"Синтаксическая ошибка: {e}"
+        _BROKEN_CUSTOM_MODULES.append({"file": py_file.name, "path": str(py_file), "error": err})
+        print(f"[Modules] Пропущен пользовательский модуль {py_file.name}: {err}")
         return None
 
     raw_meta: dict = {}
+    found_meta = False
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id == "MODULE_META":
+                    found_meta = True
                     try:
                         val = ast.literal_eval(node.value)
-                        if isinstance(val, dict):
-                            raw_meta = val
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        err = f"MODULE_META содержит недопустимое выражение: {e}"
+                        _BROKEN_CUSTOM_MODULES.append({"file": py_file.name, "path": str(py_file), "error": err})
+                        return None
+                    ok_v, err_v = _validate_custom_meta(val, py_file.name)
+                    if not ok_v:
+                        _BROKEN_CUSTOM_MODULES.append({"file": py_file.name, "path": str(py_file), "error": err_v})
+                        print(f"[Modules] Ошибка валидации {py_file.name}: {err_v}")
+                        return None
+                    raw_meta = val
+    if not found_meta:
+        raw_meta = {}
 
     def _mstr(key: str) -> str:
         v = raw_meta.get(key)
@@ -517,9 +635,21 @@ def _merge_builtin_module_metas() -> None:
     BASE_MODULE_IDS = tuple(m.id for m in MODULES if m.category == "base")
 
 
+def _find_folder_entry_py(folder: Path) -> Path | None:
+    for cand in ("module.py", "__init__.py", f"{folder.name}.py"):
+        p = folder / cand
+        if p.is_file():
+            return p
+    for p in sorted(folder.glob("*.py")):
+        if not p.name.startswith("_"):
+            return p
+    return None
+
+
 def reload_custom_modules() -> list[ModuleSpec]:
-    """Сканирует modules/custom/*.py и обновляет кэш пользовательских модулей."""
-    global _CUSTOM_MODULES_CACHE
+    """Сканирует modules/custom/*.py и папки modules/custom/<mod_dir>/ (с собственным JSON рядом)."""
+    global _CUSTOM_MODULES_CACHE, _BROKEN_CUSTOM_MODULES
+    _BROKEN_CUSTOM_MODULES = []
     USER_MODULES_DIR.mkdir(parents=True, exist_ok=True)
     found: list[ModuleSpec] = []
     seen: set[str] = set()
@@ -530,8 +660,50 @@ def reload_custom_modules() -> list[ModuleSpec]:
         if spec and spec.id not in seen:
             seen.add(spec.id)
             found.append(spec)
+    for sub in sorted(USER_MODULES_DIR.iterdir()):
+        if not sub.is_dir() or sub.name.startswith(("_", ".")):
+            continue
+        entry = _find_folder_entry_py(sub)
+        if not entry:
+            continue
+        spec = _parse_custom_module_file(entry)
+        if spec and spec.id not in seen:
+            seen.add(spec.id)
+            found.append(spec)
     _CUSTOM_MODULES_CACHE = found
     return list(found)
+
+
+def install_custom_module_folder(src_dir: str | Path) -> tuple[bool, str, ModuleSpec | None]:
+    """Подключает папку с модулем (вместе с соседними .json / ресурсами) в modules/custom/<папка>/."""
+    src = Path(src_dir)
+    if not src.is_dir():
+        return False, "Выберите папку с модулем.", None
+    entry = _find_folder_entry_py(src)
+    if not entry:
+        return False, f"В папке «{src.name}» не найден Python-файл (.py).", None
+    try:
+        compile(entry.read_text(encoding="utf-8"), str(entry), "exec")
+    except Exception as e:
+        return False, f"Ошибка синтаксиса в {entry.name}: {e}", None
+
+    USER_MODULES_DIR.mkdir(parents=True, exist_ok=True)
+    dst_dir = USER_MODULES_DIR / _slugify_id(src.name)
+    try:
+        if dst_dir.exists():
+            shutil.rmtree(dst_dir)
+        shutil.copytree(src, dst_dir)
+    except Exception as e:
+        return False, f"Не удалось скопировать папку модуля: {e}", None
+
+    reload_custom_modules()
+    dst_entry = _find_folder_entry_py(dst_dir)
+    spec = _parse_custom_module_file(dst_entry) if dst_entry else None
+    if not spec:
+        return False, "Папка скопирована, но не удалось прочитать MODULE_META.", None
+    set_module_enabled(spec.id, True)
+    print(f"[Modules] Подключена папка модуля: {spec.title} ({dst_dir.name}/)")
+    return True, f"Папка модуля «{spec.title}» подключена вместе со всеми JSON-файлами!", spec
 
 
 def get_custom_modules() -> list[ModuleSpec]:
@@ -642,9 +814,13 @@ def remove_custom_module(module_id: str) -> tuple[bool, str]:
     if not spec or spec.category != "custom" or not spec.source_path:
         return False, "Можно удалять только пользовательские модули."
     try:
-        Path(spec.source_path).unlink(missing_ok=True)
+        sp = Path(spec.source_path)
+        if sp.parent != USER_MODULES_DIR and USER_MODULES_DIR.resolve() in sp.resolve().parents:
+            shutil.rmtree(sp.parent, ignore_errors=True)
+        else:
+            sp.unlink(missing_ok=True)
     except Exception as e:
-        return False, f"Не удалось удалить файл: {e}"
+        return False, f"Не удалось удалить модуль: {e}"
     reload_custom_modules()
     return True, f"Модуль «{spec.title}» удалён."
 
@@ -763,6 +939,26 @@ def get_enabled_modules_map() -> dict[str, bool]:
     return result
 
 
+def is_paid_unlocked(module_id: str) -> bool:
+    unlocked = load_settings().get("unlocked_paid_modules")
+    return isinstance(unlocked, list) and module_id in unlocked
+
+
+def unlock_paid_module(module_id: str) -> bool:
+    spec = get_module_by_id(module_id)
+    if not spec or spec.category != "paid" or spec.is_stub:
+        return False
+    settings = load_settings()
+    unlocked = list(settings.get("unlocked_paid_modules") or [])
+    if module_id not in unlocked:
+        unlocked.append(module_id)
+    mods = dict(settings.get("modules") or {})
+    mods[module_id] = True
+    update_settings(unlocked_paid_modules=unlocked, modules=mods)
+    print(f"[Modules] Разблокирован расширенный модуль: {spec.title}")
+    return True
+
+
 def is_module_enabled(module_id: str) -> bool:
     spec = get_module_by_id(module_id)
     if not spec:
@@ -770,13 +966,18 @@ def is_module_enabled(module_id: str) -> bool:
     if spec.category == "base":
         return get_base_module() == module_id
     if spec.category == "paid":
-        return False
+        if spec.is_stub or not is_paid_unlocked(module_id):
+            return False
+        saved_map = load_settings().get("modules")
+        return bool(saved_map.get(module_id, True)) if isinstance(saved_map, dict) else True
     return get_enabled_modules_map().get(module_id, spec.default_enabled)
 
 
 def set_module_enabled(module_id: str, enabled: bool) -> bool:
     spec = get_module_by_id(module_id)
-    if not spec or spec.category == "paid":
+    if not spec:
+        return False
+    if spec.category == "paid" and (spec.is_stub or not is_paid_unlocked(module_id)):
         return False
     if spec.category == "base":
         if enabled:

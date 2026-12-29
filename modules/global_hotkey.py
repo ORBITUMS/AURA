@@ -63,6 +63,17 @@ _WIN_VK_MAP = {
 }
 
 
+def is_hotkey_enabled(action: str) -> bool:
+    if action not in HOTKEY_DEFAULTS:
+        return False
+    return bool(load_settings().get(f"hotkey_enabled_{action}", True))
+
+
+def set_hotkey_enabled(action: str, enabled: bool) -> None:
+    if action in HOTKEY_DEFAULTS:
+        update_settings(**{f"hotkey_enabled_{action}": bool(enabled)})
+
+
 def get_hotkey_combo(action: str = "toggle_overlay") -> str:
     key, default = HOTKEY_DEFAULTS.get(action, ("global_hotkey_combo", "alt+a"))
     raw = str(load_settings().get(key, default) or default).strip().lower()
@@ -71,13 +82,28 @@ def get_hotkey_combo(action: str = "toggle_overlay") -> str:
 
 def set_hotkey_combo(combo: str, action: str = "toggle_overlay") -> str:
     key, default = HOTKEY_DEFAULTS.get(action, ("global_hotkey_combo", "alt+a"))
-    clean = "+".join(p.strip().lower() for p in combo.split("+") if p.strip()) or default
+    clean = "+".join(p.strip().lower() for p in combo.split("+") if p.strip())
+    if not clean:
+        set_hotkey_enabled(action, False)
+        return get_hotkey_combo(action)
     update_settings(**{key: clean})
     return clean
 
 
 def get_all_hotkeys() -> dict[str, str]:
     return {action: get_hotkey_combo(action) for action in HOTKEY_DEFAULTS}
+
+
+def get_active_hotkeys() -> dict[str, str]:
+    """Возвращает только включённые хоткеи с непустой комбинацией."""
+    active: dict[str, str] = {}
+    for action in HOTKEY_DEFAULTS:
+        if not is_hotkey_enabled(action):
+            continue
+        combo = get_hotkey_combo(action)
+        if combo:
+            active[action] = combo
+    return active
 
 
 def _to_pynput_combo(combo: str) -> str:
@@ -127,7 +153,10 @@ class GlobalHotkeyController:
         if not is_module_enabled("global_hotkey"):
             return False
 
-        combos = get_all_hotkeys()
+        combos = get_active_hotkeys()
+        if not combos:
+            print("[Hotkey] Все отдельные хоткеи выключены.")
+            return False
         self._stop_event.clear()
 
         if IS_WINDOWS:
@@ -203,6 +232,8 @@ class GlobalHotkeyController:
                 mapping[pynput_str] = lambda a=action: self._fire_debounced(a)
                 labels.append(f"{action}={combo.upper()}")
 
+        if not mapping:
+            return False
         try:
             listener = pynput_kb.GlobalHotKeys(mapping)
             listener.daemon = True

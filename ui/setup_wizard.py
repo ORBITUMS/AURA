@@ -1,5 +1,6 @@
-"""Окно первого запуска AURA 5.7: опросник со спрайтом на фоне, правами доступа и розовой шкалой с частицами."""
+"""Окно первого запуска AURA: опросник со спрайтом на фоне, правами доступа и розовой шкалой с частицами."""
 
+import functools
 import math
 import random
 import subprocess
@@ -8,6 +9,8 @@ import threading
 
 from PyQt6.QtCore import (
     QEasingCurve,
+    QEvent,
+    QObject,
     QPointF,
     QPropertyAnimation,
     QRectF,
@@ -22,13 +25,17 @@ from PyQt6.QtGui import (
     QLinearGradient,
     QPainter,
     QPainterPath,
+    QPen,
     QPixmap,
+    QPolygonF,
     QRadialGradient,
 )
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QComboBox,
+    QListView,
     QDialog,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -216,21 +223,122 @@ QPushButton#MacPrimary:pressed {{
     background-color: #E85A94;
 }}
 QPushButton#MacSecondary {{
-    background-color: rgba(58, 58, 64, 232);
-    color: #F5F5F7;
-    border: 1px solid rgba(255, 255, 255, 24);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #D64587, stop:1 #FF6FA8);
+    color: #FFFFFF;
+    border: 1.5px solid rgba(255, 214, 234, 175);
     border-radius: 10px;
     padding: 9px 16px;
     font-size: 13px;
-    font-weight: 500;
+    font-weight: 700;
 }}
 QPushButton#MacSecondary:hover {{
-    background-color: rgba(74, 74, 82, 242);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #EB5499, stop:1 #FF8CC0);
+    border: 1.5px solid #FFFFFF;
+    color: #FFFFFF;
 }}
 QPushButton#MacSecondary:pressed {{
-    background-color: rgba(44, 44, 48, 242);
+    background-color: #B83572;
 }}
 """
+
+
+
+class PinkHoverNavButton(QPushButton):
+    """Кнопка раздела/темы с крупной, яркой розовой подсветкой, лёгким увеличением и плавным затуханием."""
+
+    def __init__(self, text: str, parent=None):
+        super().__init__(text, parent)
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hover_alpha = 0.0
+        self._anim = QPropertyAnimation(self, b"hover_alpha", self)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.setMinimumHeight(36)
+        self.setStyleSheet(
+            """
+            QPushButton {
+                background: transparent;
+                color: #D8D4DE;
+                border: none;
+                border-radius: 10px;
+                padding: 8px 13px;
+                text-align: left;
+                font-size: 13px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                color: #FFFFFF;
+                font-weight: 600;
+            }
+            QPushButton:checked {
+                color: #FFFFFF;
+                font-weight: 700;
+            }
+            """
+        )
+
+    def _get_hover_alpha(self) -> float:
+        return self._hover_alpha
+
+    def _set_hover_alpha(self, val: float) -> None:
+        self._hover_alpha = max(0.0, min(1.0, float(val)))
+        self.update()
+
+    hover_alpha = pyqtProperty(float, fget=_get_hover_alpha, fset=_set_hover_alpha)
+
+    def enterEvent(self, event) -> None:
+        self._anim.stop()
+        self._anim.setDuration(140)
+        self._anim.setStartValue(self._hover_alpha)
+        self._anim.setEndValue(1.0)
+        self._anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._anim.stop()
+        self._anim.setDuration(280)
+        self._anim.setStartValue(self._hover_alpha)
+        self._anim.setEndValue(0.0)
+        self._anim.start()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        t = self._hover_alpha
+
+        # При наведении плашка заметно расширяется и всплывает
+        inset_x = 3.0 * (1.0 - t) if not self.isChecked() else 0.5
+        inset_y = 2.5 * (1.0 - t) if not self.isChecked() else 1.0
+        rect = QRectF(inset_x, inset_y, self.width() - inset_x * 2.0, self.height() - inset_y * 2.0)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 10.0, 10.0)
+
+        if self.isChecked():
+            grad = QLinearGradient(0.0, 0.0, float(self.width()), 0.0)
+            grad.setColorAt(0.0, QColor("#FF4F94"))
+            grad.setColorAt(1.0, QColor("#FF8CC0"))
+            p.setPen(QPen(QColor(255, 224, 240, 185), 1.3))
+            p.setBrush(grad)
+            p.drawPath(path)
+        elif t > 0.01:
+            # Яркий розовый градиент + выразительное свечение и рамка
+            glow_rect = rect.adjusted(-1.0, -1.0, 1.0, 1.0)
+            glow_path = QPainterPath()
+            glow_path.addRoundedRect(glow_rect, 11.0, 11.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 111, 168, int(55 * t)))
+            p.drawPath(glow_path)
+
+            grad = QLinearGradient(rect.left(), 0.0, rect.right(), 0.0)
+            grad.setColorAt(0.0, QColor(255, 92, 158, int(135 * t)))
+            grad.setColorAt(1.0, QColor(255, 158, 205, int(105 * t)))
+            p.setPen(QPen(QColor(255, 204, 230, int(205 * t)), 1.5))
+            p.setBrush(grad)
+            p.drawPath(path)
+
+        p.end()
+        super().paintEvent(event)
 
 
 class MacToggleSwitch(QCheckBox):
@@ -428,6 +536,721 @@ class PinkParticleProgressBar(QWidget):
 
 
 
+
+
+class PinkParticleSlider(QWidget):
+    """Кастомный розовый ползунок с градиентом, свечением и плавающими частицами (поддерживает min_val..max_val)."""
+
+    valueChanged = pyqtSignal(int)
+    sliderReleased = pyqtSignal(int)
+
+    def __init__(self, value: int = 40, parent=None, min_val: int = 0, max_val: int = 100):
+        super().__init__(parent)
+        self._min = int(min_val)
+        self._max = max(self._min + 1, int(max_val))
+        self._value = max(self._min, min(self._max, int(value)))
+        self._dragging = False
+        self._hovered = False
+        self._particles: list[dict[str, float]] = []
+        self.setFixedHeight(26)
+        self.setMinimumWidth(110)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self._pt_timer = QTimer(self)
+        self._pt_timer.setInterval(36)
+        self._pt_timer.timeout.connect(self._step_particles)
+        # Запускаем таймер только при наведении/перетаскивании/живых частицах — 0% нагрузки в простое
+
+    def _ratio(self) -> float:
+        return (self._value - self._min) / float(self._max - self._min)
+
+    def value(self) -> int:
+        return self._value
+
+    def setValue(self, val: int) -> None:
+        clamped = max(self._min, min(self._max, int(val)))
+        if clamped != self._value:
+            self._value = clamped
+            self.update()
+
+    def _spawn(self, count: int = 1) -> None:
+        pad = 10.0
+        w = max(20.0, float(self.width()) - pad * 2.0)
+        kx = pad + w * self._ratio()
+        cy = self.height() / 2.0
+        for _ in range(count):
+            self._particles.append({
+                "x": kx + random.uniform(-10.0, 6.0),
+                "y": cy + random.uniform(-3.0, 3.0),
+                "vx": random.uniform(-0.35, 0.45),
+                "vy": random.uniform(-0.95, -0.3),
+                "r": random.uniform(1.2, 2.7),
+                "life": 1.0,
+                "decay": random.uniform(0.035, 0.065),
+            })
+        if len(self._particles) > 22:
+            self._particles = self._particles[-22:]
+
+    def _step_particles(self) -> None:
+        if not self.isVisible():
+            return
+        if (self._dragging or self._hovered) and random.random() < 0.5:
+            self._spawn(1)
+        alive = []
+        for pt in self._particles:
+            pt["x"] += pt["vx"]
+            pt["y"] += pt["vy"]
+            pt["life"] -= pt["decay"]
+            if pt["life"] > 0.04:
+                alive.append(pt)
+        self._particles = alive
+        if alive or self._dragging or self._hovered:
+            self.update()
+        else:
+            self._pt_timer.stop()
+
+    def _pos_to_val(self, x: float) -> int:
+        pad = 10.0
+        w = max(10.0, float(self.width()) - pad * 2.0)
+        ratio = max(0.0, min(1.0, (x - pad) / w))
+        return int(round(self._min + ratio * (self._max - self._min)))
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self._spawn(3)
+        if not self._pt_timer.isActive():
+            self._pt_timer.start()
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            nv = self._pos_to_val(float(event.position().x()))
+            if nv != self._value:
+                self._value = nv
+                self.valueChanged.emit(nv)
+            self._spawn(4)
+            if not self._pt_timer.isActive():
+                self._pt_timer.start()
+            self.update()
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging:
+            nv = self._pos_to_val(float(event.position().x()))
+            if nv != self._value:
+                self._value = nv
+                self.valueChanged.emit(nv)
+            self._spawn(1)
+            self.update()
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._dragging:
+            self._dragging = False
+            self.sliderReleased.emit(self._value)
+            self.update()
+            event.accept()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pad = 10.0
+        w = max(10.0, float(self.width()) - pad * 2.0)
+        cy = float(self.height()) / 2.0
+        bar_h = 6.0
+        bar_y = cy - bar_h / 2.0
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 34))
+        p.drawRoundedRect(QRectF(pad, bar_y, w, bar_h), 3.0, 3.0)
+
+        ratio = self._ratio()
+        fill_w = max(bar_h, w * ratio)
+        grad = QLinearGradient(pad, bar_y, pad + fill_w, bar_y)
+        grad.setColorAt(0.0, QColor("#FF5498"))
+        grad.setColorAt(0.7, QColor("#FF85B8"))
+        grad.setColorAt(1.0, QColor("#FFD6EA"))
+        p.setBrush(grad)
+        p.drawRoundedRect(QRectF(pad, bar_y, fill_w, bar_h), 3.0, 3.0)
+
+        kx = pad + w * ratio
+        glow_r = 12.0 if (self._dragging or self._hovered) else 8.5
+        glow = QRadialGradient(QPointF(kx, cy), glow_r)
+        glow.setColorAt(0.0, QColor(255, 190, 224, 195))
+        glow.setColorAt(1.0, QColor(255, 100, 165, 0))
+        p.setBrush(glow)
+        p.drawEllipse(QPointF(kx, cy), glow_r, glow_r)
+
+        knob_r = 6.5 if (self._dragging or self._hovered) else 5.5
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(QPointF(kx, cy), knob_r, knob_r)
+
+        for pt in self._particles:
+            a = int(max(0.0, min(1.0, pt["life"])) * 220)
+            p.setBrush(QColor(255, 180, 218, a))
+            p.drawEllipse(QPointF(pt["x"], pt["y"]), pt["r"], pt["r"])
+        p.end()
+
+
+
+
+class CollapsibleSubBlock(QWidget):
+    """Контейнер зависимых настроек с гладким сворачиванием-шторкой (НЕ меняет ширину, ползунки не дёргаются!)."""
+
+    def __init__(self, expanded: bool = True, parent=None):
+        super().__init__(parent)
+        self._expanded = bool(expanded)
+        self._inner = QWidget(self)
+        self.content_layout = QVBoxLayout(self._inner)
+        self.content_layout.setContentsMargins(0, 0, 0, 0)
+        self.content_layout.setSpacing(8)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.setAlignment(Qt.AlignmentFlag.AlignTop)
+        outer.addWidget(self._inner)
+
+        self._anim = QPropertyAnimation(self, b"maximumHeight", self)
+        self._anim.setDuration(240)
+        self._anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._anim.finished.connect(self._on_anim_finished)
+
+        if not self._expanded:
+            self.setMaximumHeight(0)
+            self.hide()
+
+    def _on_anim_finished(self) -> None:
+        self._inner.setMinimumHeight(0)
+        self._inner.setMaximumHeight(16777215)
+        if self._expanded:
+            self.setMaximumHeight(16777215)
+        else:
+            self.setMaximumHeight(0)
+            self.hide()
+
+    def set_expanded(self, expanded: bool, animated: bool = True) -> None:
+        want = bool(expanded)
+        if want == self._expanded and (self.isVisible() == want):
+            return
+        self._expanded = want
+        self._anim.stop()
+
+        if not animated or (not self.isVisible() and not want):
+            self._inner.setMinimumHeight(0)
+            self._inner.setMaximumHeight(16777215)
+            if want:
+                self.setMaximumHeight(16777215)
+                self.show()
+            else:
+                self.setMaximumHeight(0)
+                self.hide()
+            return
+
+        # ВАЖНО: не вызываем adjustSize(), чтобы ширина self._inner и ползунков внутри не сжималась!
+        self._inner.setMinimumHeight(0)
+        self._inner.setMaximumHeight(16777215)
+        self.content_layout.activate()
+
+        if want:
+            target_h = max(1, self._inner.sizeHint().height())
+            self._inner.setFixedHeight(target_h)
+            self.setMaximumHeight(0)
+            self.show()
+            self._anim.setStartValue(0)
+            self._anim.setEndValue(target_h)
+            self._anim.start()
+        else:
+            cur_h = max(1, self._inner.height() if self._inner.height() > 0 else self._inner.sizeHint().height())
+            self._inner.setFixedHeight(cur_h)
+            self.setMaximumHeight(cur_h)
+            self._anim.setStartValue(cur_h)
+            self._anim.setEndValue(0)
+            self._anim.start()
+
+
+def _draw_vn_pixel_stepped_box(
+    p: QPainter,
+    rect: QRectF,
+    bg: QColor,
+    border: QColor,
+    inner: QColor,
+    step: float = 3.0,
+) -> None:
+    """Рисует ступенчатую пиксельную рамку 1-в-1 как у диалогового окна Ауры (внешняя + внутренняя + угловые пиксели)."""
+    s = step
+    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+    poly = QPolygonF([
+        QPointF(x + s, y),
+        QPointF(x + w - s, y),
+        QPointF(x + w - s, y + s),
+        QPointF(x + w, y + s),
+        QPointF(x + w, y + h - s),
+        QPointF(x + w - s, y + h - s),
+        QPointF(x + w - s, y + h),
+        QPointF(x + s, y + h),
+        QPointF(x + s, y + h - s),
+        QPointF(x, y + h - s),
+        QPointF(x, y + s),
+        QPointF(x + s, y + s),
+    ])
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(bg)
+    p.drawPolygon(poly)
+
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(inner, 1.5))
+    p.drawRect(QRectF(x + s + 1.0, y + s + 1.0, max(2.0, w - 2.0 * s - 2.0), max(2.0, h - 2.0 * s - 2.0)))
+
+    p.setPen(QPen(border, 2.0))
+    p.drawPolygon(poly)
+
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(border)
+    for px, py in (
+        (x + s, y + s),
+        (x + w - 2.0 * s, y + s),
+        (x + s, y + h - 2.0 * s),
+        (x + w - 2.0 * s, y + h - 2.0 * s),
+    ):
+        p.drawRect(QRectF(px, py, s * 0.75, s * 0.75))
+    p.restore()
+
+
+class _PixelComboListView(QListView):
+    """Выпадающий список со ступенчатой пиксельной рамкой и плавной выпирающей за границы подсветкой."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._bg = QColor("#221826")
+        self._border = QColor("#F9B5D0")
+        self._inner = QColor("#6E3B59")
+        self._hi_bg = QColor("#FF5C9E")
+        self._hi_bord = QColor("#FFD8E8")
+        self._hi_inner = QColor("#FF99C2")
+        self._is_pixel = True
+
+        self._hi_y = 0.0
+        self._hi_h = 0.0
+        self._hi_target_y = 0.0
+        self._hi_target_h = 0.0
+        self._hi_alpha = 0.0
+        self._hi_has_target = False
+
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setSpacing(1)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.setVerticalScrollMode(QListView.ScrollMode.ScrollPerPixel)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        # Боковой отступ 13px даёт место для выпирающей за границы пиксельной подсветки!
+        self.setViewportMargins(13, 8, 13, 8)
+
+        self._hi_timer = QTimer(self)
+        self._hi_timer.setInterval(16)
+        self._hi_timer.timeout.connect(self._step_highlight)
+
+    def set_frame_colors(
+        self,
+        bg: str,
+        border: str,
+        inner: str,
+        hi_bg: str,
+        hi_bord: str,
+        hi_inner: str,
+        is_pixel: bool,
+    ) -> None:
+        self._bg = QColor(bg)
+        self._bg.setAlpha(246)
+        self._border = QColor(border)
+        self._inner = QColor(inner)
+        self._hi_bg = QColor(hi_bg)
+        self._hi_bord = QColor(hi_bord)
+        self._hi_inner = QColor(hi_inner)
+        self._is_pixel = is_pixel
+        self.viewport().update()
+
+    def _set_target_index(self, idx, snap: bool = False) -> None:
+        if not idx.isValid():
+            return
+        r = self.visualRect(idx)
+        if r.height() <= 0:
+            return
+        ty = float(r.top())
+        th = float(r.height())
+        if snap or not self._hi_has_target:
+            self._hi_y = ty
+            self._hi_h = th
+            self._hi_alpha = 1.0
+        self._hi_target_y = ty
+        self._hi_target_h = th
+        self._hi_has_target = True
+        if not self._hi_timer.isActive():
+            self._hi_timer.start()
+        self.viewport().update()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        cur = self.currentIndex()
+        if cur.isValid():
+            QTimer.singleShot(0, lambda: self._set_target_index(self.currentIndex(), snap=True))
+
+    def mouseMoveEvent(self, event) -> None:
+        idx = self.indexAt(event.position().toPoint())
+        if idx.isValid():
+            self._set_target_index(idx, snap=False)
+        super().mouseMoveEvent(event)
+
+    def currentChanged(self, current, previous) -> None:
+        super().currentChanged(current, previous)
+        if current.isValid():
+            self._set_target_index(current, snap=False)
+
+    def _step_highlight(self) -> None:
+        if not self.isVisible():
+            self._hi_timer.stop()
+            return
+        dy = self._hi_target_y - self._hi_y
+        dh = self._hi_target_h - self._hi_h
+        da = 1.0 - self._hi_alpha
+        self._hi_y += dy * 0.28
+        self._hi_h += dh * 0.28
+        self._hi_alpha += da * 0.24
+        if abs(dy) < 0.35 and abs(dh) < 0.35 and abs(da) < 0.02:
+            self._hi_y = self._hi_target_y
+            self._hi_h = self._hi_target_h
+            self._hi_alpha = 1.0
+            self._hi_timer.stop()
+        self.viewport().update()
+
+    def paintEvent(self, event) -> None:
+        # 1. Рисуем ступенчатую рамку списка с отступом 6px по бокам
+        p = QPainter(self.viewport())
+        vw = float(self.viewport().width())
+        vh = float(self.viewport().height())
+        frame_rect = QRectF(6.0, 2.0, max(10.0, vw - 12.0), max(10.0, vh - 4.0))
+        if self._is_pixel:
+            _draw_vn_pixel_stepped_box(p, frame_rect, self._bg, self._border, self._inner, step=4.0)
+        else:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            path = QPainterPath()
+            path.addRoundedRect(frame_rect, 10.0, 10.0)
+            p.setPen(QPen(self._border, 1.5))
+            p.setBrush(self._bg)
+            p.drawPath(path)
+
+        # 2. Плавная выпирающая за границы (x=1..vw-1) пиксельная подсветка активного пункта!
+        if self._hi_has_target and self._hi_h > 2.0 and self._hi_alpha > 0.02:
+            # Смещение координат item (visualRect) относительно viewport
+            hi_rect = QRectF(1.0, self._hi_y - 1.0, max(12.0, vw - 2.0), self._hi_h + 2.0)
+            bg_c = QColor(self._hi_bg)
+            bg_c.setAlpha(int(242 * self._hi_alpha))
+            bord_c = QColor(self._hi_bord)
+            bord_c.setAlpha(int(255 * self._hi_alpha))
+            in_c = QColor(self._hi_inner)
+            in_c.setAlpha(int(220 * self._hi_alpha))
+            if self._is_pixel:
+                _draw_vn_pixel_stepped_box(p, hi_rect, bg_c, bord_c, in_c, step=3.0)
+            else:
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                hp = QPainterPath()
+                hp.addRoundedRect(hi_rect, 8.0, 8.0)
+                p.setPen(QPen(bord_c, 1.5))
+                p.setBrush(bg_c)
+                p.drawPath(hp)
+        p.end()
+
+        # 3. Поверх рисуем текст пунктов (фон самих item прозрачный)
+        super().paintEvent(event)
+
+
+class PinkComboBox(QComboBox):
+    """Кастомный выпадающий список 1-в-1 в стиле пиксельного розового окна ответа Ауры (vn_pixel)."""
+
+    def __init__(self, parent=None, pixel_theme: str | None = None):
+        super().__init__(parent)
+        self._pixel_theme = pixel_theme
+        self._ui_scale = 1.0
+        self._hovered = False
+        self._bg_col = QColor("#221826")
+        self._bord_col = QColor("#F9B5D0")
+        self._inner_col = QColor("#6E3B59")
+        self._txt_col = QColor("#FFF5FA")
+        self._is_pixel = True
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lv = _PixelComboListView(self)
+        self.setView(lv)
+
+        popup = self.view().window()
+        if popup is not None:
+            popup.setWindowFlags(
+                Qt.WindowType.Popup
+                | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.NoDropShadowWindowHint
+            )
+            popup.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            popup.setAutoFillBackground(False)
+            if isinstance(popup, QFrame):
+                popup.setFrameShape(QFrame.Shape.NoFrame)
+                popup.setLineWidth(0)
+            popup.setStyleSheet("background: transparent; border: none; margin: 0px; padding: 0px;")
+
+        self.apply_style(pixel_theme, self._ui_scale)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def showPopup(self) -> None:
+        popup = self.view().window()
+        if popup is not None:
+            popup.setStyleSheet("background: transparent; border: none; margin: 0px; padding: 0px;")
+        super().showPopup()
+
+    def apply_style(self, pixel_theme: str | None = None, scale: float = 1.0) -> None:
+        self._pixel_theme = pixel_theme
+        self._ui_scale = max(0.75, min(1.5, float(scale)))
+        fs = max(9.5, round(12.0 * self._ui_scale, 1))
+
+        if pixel_theme == "cyber_mono":
+            bg, bord, inner, txt = "#0D0D0F", "#F5F5F7", "#52525A", "#FFFFFF"
+            hi_bg, hi_bord, hi_inner = "#32323A", "#FFFFFF", "#8A8A96"
+            font = "'JetBrains Mono', 'Consolas', monospace"
+            is_pixel = True
+        elif pixel_theme == "neko_pixel":
+            bg, bord, inner, txt = "#281C22", "#FFB7C5", "#FFD8A8", "#FFF6EE"
+            hi_bg, hi_bord, hi_inner = "#FF759F", "#FFE5B4", "#FFB7C5"
+            font = "'JetBrains Mono', 'Consolas', monospace"
+            is_pixel = True
+        elif pixel_theme == "classic":
+            bg, bord, inner, txt = "#1C1C1E", "#5A5A60", "#3A3A3E", "#F5F5F7"
+            hi_bg, hi_bord, hi_inner = "#FF5C9E", "#FFD8E8", "#FF8FC0"
+            font = _FONT_STACK
+            is_pixel = False
+        else:
+            # 1-в-1 как розовое пиксельное окно ответа Ауры (vn_pixel)!
+            bg, bord, inner, txt = "#221826", "#F9B5D0", "#6E3B59", "#FFF5FA"
+            hi_bg, hi_bord, hi_inner = "#FF5C9E", "#FFD8E8", "#FF99C2"
+            font = "'JetBrains Mono', 'Consolas', monospace"
+            is_pixel = True
+
+        self._bg_col = QColor(bg)
+        self._bg_col.setAlpha(242)
+        self._bord_col = QColor(bord)
+        self._inner_col = QColor(inner)
+        self._txt_col = QColor(txt)
+        self._is_pixel = is_pixel
+
+        pad_v = "4px" if pixel_theme else "6px"
+        self.setStyleSheet(
+            f"""
+            QComboBox {{
+                background: transparent;
+                color: {txt};
+                border: none;
+                padding: {pad_v} 26px {pad_v} 11px;
+                font-size: {fs}px;
+                font-weight: 600;
+                font-family: {font};
+            }}
+            QComboBox::drop-down {{
+                border: none;
+                background: transparent;
+                width: 24px;
+            }}
+            QComboBox::down-arrow {{
+                image: none;
+                border: none;
+                width: 0px;
+                height: 0px;
+            }}
+            """
+        )
+        lv = self.view()
+        if isinstance(lv, _PixelComboListView):
+            lv.set_frame_colors(bg, bord, inner, hi_bg, hi_bord, hi_inner, is_pixel)
+        lv.setStyleSheet(
+            f"""
+            QListView {{
+                background: transparent;
+                color: {txt};
+                border: none;
+                outline: 0;
+                font-size: {fs}px;
+                font-family: {font};
+            }}
+            QListView::item {{
+                padding: 6px 10px;
+                color: {txt};
+                background: transparent;
+                border: none;
+            }}
+            QListView::item:hover {{
+                background: transparent;
+                color: #FFFFFF;
+                font-weight: 700;
+            }}
+            QListView::item:selected {{
+                background: transparent;
+                color: #FFFFFF;
+                font-weight: 700;
+            }}
+            """
+        )
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        bord = QColor("#FFFFFF") if self._hovered else self._bord_col
+        if self._is_pixel:
+            _draw_vn_pixel_stepped_box(p, rect, self._bg_col, bord, self._inner_col, step=3.0)
+        else:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            path = QPainterPath()
+            path.addRoundedRect(rect, 9.0, 9.0)
+            p.setPen(QPen(bord, 1.5))
+            p.setBrush(self._bg_col)
+            p.drawPath(path)
+
+        p.setPen(self._txt_col)
+        p.setFont(self.font())
+        text_rect = QRectF(11.0, 2.0, max(10.0, self.width() - 34.0), self.height() - 4.0)
+        fm = self.fontMetrics()
+        elided = fm.elidedText(self.currentText(), Qt.TextElideMode.ElideRight, int(text_rect.width()))
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
+
+        cx = float(self.width()) - 14.0
+        cy = float(self.height()) / 2.0
+        arrow_col = QColor("#FFFFFF") if self._hovered else self._bord_col
+        if self._is_pixel:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(arrow_col)
+            p.drawRect(QRectF(cx - 4.0, cy - 2.0, 8.0, 2.0))
+            p.drawRect(QRectF(cx - 2.0, cy, 4.0, 2.0))
+            p.drawRect(QRectF(cx - 1.0, cy + 2.0, 2.0, 2.0))
+        else:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setPen(QPen(arrow_col, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.drawLine(QPointF(cx - 4.0, cy - 2.0), QPointF(cx, cy + 2.2))
+            p.drawLine(QPointF(cx, cy + 2.2), QPointF(cx + 4.0, cy - 2.0))
+        p.end()
+
+
+class _GlobalButtonHoverFilter(QObject):
+    """Глобальный фильтр наведения: все кнопки по проекту плавно подсвечиваются и слегка увеличиваются/всплывают."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._anims: dict[int, tuple[QPropertyAnimation, QGraphicsDropShadowEffect]] = {}
+        self._icon_bases: dict[int, QSize] = {}
+
+    def _is_eligible(self, obj) -> bool:
+        if not isinstance(obj, QPushButton):
+            return False
+        if isinstance(obj, (PinkHoverNavButton, GlowingStartButton)):
+            return False
+        if not obj.isEnabled() or obj.width() < 22 or obj.height() < 20:
+            return False
+        return True
+
+    def _ensure_shadow(self, btn: QPushButton) -> tuple[QPropertyAnimation, QGraphicsDropShadowEffect] | None:
+        bid = id(btn)
+        existing = self._anims.get(bid)
+        if existing is not None:
+            return existing
+        if btn.graphicsEffect() is not None:
+            return None
+        eff = QGraphicsDropShadowEffect(btn)
+        eff.setOffset(0, 0)
+        eff.setColor(QColor(255, 111, 168, 0))
+        eff.setBlurRadius(0.0)
+        btn.setGraphicsEffect(eff)
+
+        anim = QPropertyAnimation(eff, b"blurRadius", btn)
+        anim.setDuration(150)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anims[bid] = (anim, eff)
+        btn.destroyed.connect(functools.partial(self._cleanup_btn, bid))
+        return anim, eff
+
+    def _cleanup_btn(self, bid: int, *_args) -> None:
+        self._anims.pop(bid, None)
+        self._icon_bases.pop(bid, None)
+
+    def eventFilter(self, obj, event) -> bool:
+        etype = event.type()
+        if etype == QEvent.Type.Enter and self._is_eligible(obj):
+            pair = self._ensure_shadow(obj)
+            if pair:
+                anim, eff = pair
+                eff.setColor(QColor(255, 126, 184, 185))
+                anim.stop()
+                anim.setStartValue(eff.blurRadius())
+                anim.setEndValue(18.0)
+                anim.start()
+            if not obj.icon().isNull():
+                bid = id(obj)
+                base = self._icon_bases.setdefault(bid, obj.iconSize())
+                obj.setIconSize(QSize(base.width() + 2, base.height() + 2))
+            if obj.width() >= 52:
+                # Аккуратное визуальное увеличение шрифта/масштаба без сдвига соседних виджетов
+                f = obj.font()
+                if not obj.property("_hover_orig_ps"):
+                    ps = f.pointSizeF()
+                    if ps > 0:
+                        obj.setProperty("_hover_orig_ps", ps)
+                        f.setPointSizeF(ps + 0.6)
+                        obj.setFont(f)
+        elif etype == QEvent.Type.Leave and isinstance(obj, QPushButton):
+            bid = id(obj)
+            pair = self._anims.get(bid)
+            if pair:
+                anim, eff = pair
+                anim.stop()
+                anim.setStartValue(eff.blurRadius())
+                anim.setEndValue(0.0)
+                anim.start()
+            if bid in self._icon_bases:
+                obj.setIconSize(self._icon_bases[bid])
+            orig_ps = obj.property("_hover_orig_ps")
+            if orig_ps:
+                f = obj.font()
+                f.setPointSizeF(float(orig_ps))
+                obj.setFont(f)
+                obj.setProperty("_hover_orig_ps", None)
+        return False
+
+
+_GLOBAL_HOVER_FILTER: _GlobalButtonHoverFilter | None = None
+
+
+def install_global_button_hover(app: QApplication) -> None:
+    """Подключает плавное свечение и лёгкое увеличение ко всем кнопкам приложения."""
+    global _GLOBAL_HOVER_FILTER
+    if _GLOBAL_HOVER_FILTER is None and app is not None:
+        _GLOBAL_HOVER_FILTER = _GlobalButtonHoverFilter(app)
+        app.installEventFilter(_GLOBAL_HOVER_FILTER)
+
+
 _TOOL_INSTALL_INFO: dict[str, dict[str, object]] = {
     "vscode": {
         "title": "Visual Studio Code",
@@ -616,7 +1439,7 @@ class ToolInstallerDialog(QDialog):
 
 class SetupWizard(QDialog):
     """
-    Обновлённое приветственное окно AURA 5.7:
+    Приветственное окно AURA:
     - Спрайт персонажа на заднем фоне (меняется с плавным переходом на каждом шаге, на старте — neko.png).
     - Пошаговый опросник: приветствие -> имя -> права управления -> проверка ПК -> финал.
     - Розовая шкала прогресса снизу с частицами.
@@ -848,16 +1671,18 @@ class SetupWizard(QDialog):
         auto_btn.setStyleSheet(
             """
             QPushButton {
-                background-color: rgba(52, 52, 58, 170);
-                color: #98989D;
-                border: 1px solid rgba(255, 255, 255, 16);
+                background-color: rgba(74, 34, 58, 190);
+                color: #FFB3D4;
+                border: 1px solid rgba(255, 142, 192, 90);
                 border-radius: 9px;
                 padding: 8px 14px;
                 font-size: 12px;
+                font-weight: 600;
             }
             QPushButton:hover {
-                background-color: rgba(68, 68, 76, 210);
-                color: #D1D1D6;
+                background-color: rgba(108, 44, 82, 225);
+                color: #FFFFFF;
+                border: 1px solid #FFB3D4;
             }
             """
         )
@@ -1150,8 +1975,15 @@ class SetupWizard(QDialog):
         rescan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         rescan_btn.setStyleSheet("padding: 4px 10px; font-size: 11px; border-radius: 8px;")
         rescan_btn.clicked.connect(self._rescan_pc)
+
+        deps_btn = QPushButton("Установить недостающие библиотеки")
+        deps_btn.setObjectName("MacPrimary")
+        deps_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        deps_btn.setStyleSheet("padding: 4px 10px; font-size: 11px; border-radius: 8px;")
+        deps_btn.clicked.connect(self._install_missing_python_deps)
         p_head.addWidget(p_title)
         p_head.addStretch()
+        p_head.addWidget(deps_btn)
         p_head.addWidget(rescan_btn)
         p_lay.addLayout(p_head)
 
@@ -1309,6 +2141,28 @@ class SetupWizard(QDialog):
         g_lay.addWidget(self.manual_guide_switch)
         lay.addWidget(guide_card)
 
+        desk_card = QFrame()
+        desk_card.setObjectName("Card")
+        d_lay = QHBoxLayout(desk_card)
+        d_lay.setContentsMargins(16, 12, 16, 12)
+        d_lbl = QLabel("Создать ярлык AURA на Рабочем столе (Windows / Linux)")
+        d_lbl.setStyleSheet("font-size: 12.5px; color: #F5F5F7;")
+        self.desktop_shortcut_switch = MacToggleSwitch(checked=True)
+        d_lay.addWidget(d_lbl, stretch=1)
+        d_lay.addWidget(self.desktop_shortcut_switch)
+        lay.addWidget(desk_card)
+
+        sak_card = QFrame()
+        sak_card.setObjectName("Card")
+        sk_lay = QHBoxLayout(sak_card)
+        sk_lay.setContentsMargins(16, 12, 16, 12)
+        sk_lbl = QLabel("Включить лепестки сакуры с ветром под окном Ауры")
+        sk_lbl.setStyleSheet("font-size: 12.5px; color: #F5F5F7;")
+        self.sakura_switch = MacToggleSwitch(checked=bool(load_settings().get("sakura_petals_enabled", True)))
+        sk_lay.addWidget(sk_lbl, stretch=1)
+        sk_lay.addWidget(self.sakura_switch)
+        lay.addWidget(sak_card)
+
         lay.addStretch()
 
         nav = QHBoxLayout()
@@ -1351,6 +2205,34 @@ class SetupWizard(QDialog):
         dlg.exec()
         self._rescan_pc()
 
+
+    def _install_missing_python_deps(self) -> None:
+        import importlib.util
+        needed = [
+            ("patchright", "patchright"),
+            ("yt_dlp", "yt-dlp"),
+            ("psutil", "psutil"),
+            ("pyautogui", "pyautogui"),
+            ("speech_recognition", "SpeechRecognition"),
+        ]
+        if sys.platform != "win32":
+            needed.append(("pynput", "pynput"))
+        missing = [pip_name for mod_name, pip_name in needed if importlib.util.find_spec(mod_name) is None]
+        if not missing:
+            QMessageBox.information(self, "Библиотеки Python", "Все основные библиотеки уже установлены!")
+            return
+        cmd = [sys.executable, "-m", "pip", "install", "-U", *missing]
+        self.progress_bar.set_target_progress(0.92, burst=True)
+        kwargs = {"capture_output": True, "text": True, "check": False}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(cmd, **kwargs)
+        self._rescan_pc()
+        if res.returncode == 0:
+            QMessageBox.information(self, "Готово", f"Установлены библиотеки: {', '.join(missing)}")
+        else:
+            QMessageBox.warning(self, "Ошибка установки", (res.stderr or res.stdout or "Ошибка pip")[-260:])
+
     def _rescan_pc(self) -> None:
         detected = detect_pc_capabilities()
         for tool_id, sw in self._tool_switches.items():
@@ -1391,9 +2273,16 @@ class SetupWizard(QDialog):
             access_mode=mode,
             voice_engine_mode=voice_mode,
             owner_tg_name=self.owner_nick_input.text().strip(),
+            sakura_petals_enabled=bool(self.sakura_switch.isChecked()) if hasattr(self, "sakura_switch") else False,
         )
         tools = {tid: sw.isChecked() for tid, sw in self._tool_switches.items()}
         set_pc_tools(tools)
         mark_setup_completed()
+        if not self._is_reconfigure and hasattr(self, "desktop_shortcut_switch") and self.desktop_shortcut_switch.isChecked():
+            try:
+                from modules.desktop_shortcut import create_desktop_shortcut
+                create_desktop_shortcut()
+            except Exception as e:
+                print(f"[SetupWizard] Ошибка создания ярлыка: {e}")
         self.wants_guide = False if self._is_reconfigure else self.manual_guide_switch.isChecked()
         self.accept()

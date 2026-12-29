@@ -2,7 +2,7 @@ from pathlib import Path
 import sys
 
 # --- Версия ---
-APP_VERSION = "5.7"
+APP_VERSION = "5.8"
 
 # --- Пути ---
 BASE_DIR = Path(__file__).resolve().parent
@@ -20,11 +20,13 @@ SLOTS_DIR = BROWSER_PROFILE_DIR / "slots"
 MEMORY_SLOTS_COUNT = 3
 LOG_FILE = BROWSER_PROFILE_DIR / "aura.log"
 SETTINGS_FILE = BROWSER_PROFILE_DIR / "settings.json"
+RESTART_RESUME_FILE = BROWSER_PROFILE_DIR / "restart_resume.json"
 
 # Базовые пути (совместимость); актуальные файлы слотов читаются через get_slot_file()
 CHAT_URL_FILE = SLOTS_DIR / "slot_1" / "last_chat_url.txt"
 MEMORY_FILE = SLOTS_DIR / "slot_1" / "memory.json"
 MEMORY_OLD_FILE = BROWSER_PROFILE_DIR / "memory_old.json"
+GLOBAL_MEMORY_FILE = BROWSER_PROFILE_DIR / "global_memory.json"
 NOTES_FILE = SLOTS_DIR / "slot_1" / "notes.json"
 TIMERS_FILE = SLOTS_DIR / "slot_1" / "timers.json"
 
@@ -242,3 +244,21 @@ PERSONA_PROMPT = """
 RESUME_PROMPT = """
 [СИСТЕМА: Пользователь только что снова открыл приложение и вернулся в наш чат. Продолжай общение с учётом всей прошлой истории и текущего времени суток, оставайся в образе и обязательно поставь тег эмоции в квадратных скобках в самом начале. Тепло и весело поздоровайся с возвращением, можешь коротко и естественно упомянуть что-то из прошлого разговора.]
 """.strip()
+
+
+EMOTION_DESCRIPTIONS: dict[str, str] = {
+    "neutral": "Спокойный, обычный тон",
+    "happy": "Радость, улыбка, смех",
+    "love": "Нежность, забота, сердечко",
+    "wink": "Игривость, шутка, флирт",
+    "shy": "Милое смущение, комплимент",
+    "smug": "Хитрый подкол, самодовольство",
+    "neko": "Игривое кошачье настроение",
+    "idea": "Подсказка, совет, озарение",
+    "search": "Поиск, проверка памяти и файлов",
+    "surprised": "Удивление, неожиданный факт",
+    "sleepy": "Сонливость, уютный отдых",
+    "sad": "Сочувствие, грусть, ошибка",
+    "angry": "Цундере-ворчание, шутливая обида",
+    "explain": "Подробный разбор или код (боковое окно)",
+}

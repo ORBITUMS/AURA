@@ -7,7 +7,7 @@ import shutil
 import urllib.request
 import zipfile
 
-from config import BASE_DIR
+from config import APP_VERSION, BASE_DIR
 from core.settings import load_settings, update_settings
 
 MODULE_META = {
@@ -76,7 +76,7 @@ def check_for_updates(timeout: float = 10.0) -> tuple[bool, dict]:
     req = urllib.request.Request(
         COMMIT_API_URL,
         headers={
-            "User-Agent": "AURA-Updater/5.7",
+            "User-Agent": f"AURA-Updater/{APP_VERSION}",
             "Accept": "application/vnd.github+json",
         },
     )
@@ -112,7 +112,7 @@ def download_and_apply_zip_update(timeout: float = 35.0) -> tuple[bool, str, int
 
     req = urllib.request.Request(
         ARCHIVE_ZIP_URL,
-        headers={"User-Agent": "AURA-Updater/5.7"},
+        headers={"User-Agent": f"AURA-Updater/{APP_VERSION}"},
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -150,6 +150,27 @@ def download_and_apply_zip_update(timeout: float = 35.0) -> tuple[bool, str, int
 
     if latest_sha:
         update_settings(github_last_commit=latest_sha)
+
+    # Если у пользователя уже был ярлык на Рабочем столе — автоматически обновляем его иконку и версию
+    try:
+        import os as _os
+        import sys as _sys
+        from modules.desktop_shortcut import create_desktop_shortcut
+
+        has_shortcut = False
+        if _sys.platform == "win32":
+            desk = Path.home() / "Desktop"
+            if desk.is_dir() and any(desk.glob("AURA*.lnk")):
+                has_shortcut = True
+        else:
+            app_entry = Path.home() / ".local" / "share" / "applications" / "aura.desktop"
+            if app_entry.is_file() or (Path.home() / "Desktop" / "AURA.desktop").is_file() or (Path.home() / "Рабочий стол" / "AURA.desktop").is_file():
+                has_shortcut = True
+        if has_shortcut:
+            create_desktop_shortcut()
+            print("[Updater] Ярлык и иконка AURA на Рабочем столе обновлены.")
+    except Exception as e_sc:
+        print(f"[Updater] Не удалось обновить ярлык: {e_sc}")
 
     print(f"[Updater] Обновлено файлов: {updated} (commit: {latest_sha[:7] or 'main'})")
     return True, f"Обновление установлено! Обновлено файлов: {updated}. Перезапусти AURA для применения.", updated

@@ -1,9 +1,6 @@
-"""[Модуль] Таймер заботы о глазах 20-20-20 и мягкое определение активного окна ."""
+"""[Модуль] Таймер заботы о глазах 20-20-20."""
 
 import random
-import shutil
-import subprocess
-import sys
 import time
 
 from core.module_manager import is_module_enabled
@@ -12,14 +9,14 @@ from core.settings import load_settings
 MODULE_META = {
     "id": "eye_care",
     "title": "Забота о глазах (20-20-20)",
-    "description": "Раз в 20 минут мягко напоминает оторваться от экрана на 20 секунд .",
+    "description": "Раз в 20 минут мягко напоминает оторваться от экрана на 20 секунд.",
     "category": "extra",
     "default_enabled": False,
-    "guide_title": "Таймер 20-20-20 и активное окно",
+    "guide_title": "Таймер 20-20-20",
     "guide_body": (
         "Каждые 20 минут работы за экраном помощница "
         "со спрайтом sleepy.png или idea.png напоминает посмотреть вдаль (на 6+ метров) на 20 секунд, "
-        "а затем мягко сообщает, что перерыв окончен. Учитывает активное окно, чтобы напоминания звучали живее."
+        "а затем мягко сообщает, что перерыв окончен."
     ),
     "settings": [
         {
@@ -39,12 +36,10 @@ MODULE_META = {
     ],
 }
 
-IS_WINDOWS = sys.platform == "win32"
-
 _BREAK_START_PHRASES: tuple[tuple[str, str], ...] = (
     ("sleepy", "Прошло {work} мин! Отведи взгляд от экрана на {sec} сек и посмотри вдаль, побереги глазки!"),
     ("idea", "Перерыв 20-20-20! Посмотри в окно или вдаль на {sec} секунд и поморгай — я засекла время!"),
-    ("sleepy", "Ты уже {work} минут смотришь в монитор{ctx}. Дай глазам отдохнуть {sec} секунд, я подожду!"),
+    ("sleepy", "Ты уже {work} минут смотришь в монитор. Дай глазам отдохнуть {sec} секунд, я подожду!"),
 )
 
 _BREAK_DONE_PHRASES: tuple[tuple[str, str], ...] = (
@@ -53,41 +48,8 @@ _BREAK_DONE_PHRASES: tuple[tuple[str, str], ...] = (
 )
 
 
-def get_active_window_title() -> str:
-    """Мягко получает заголовок текущего активного окна (Windows / Linux X11)."""
-    try:
-        if IS_WINDOWS:
-            import ctypes
-
-            user32 = ctypes.windll.user32
-            hwnd = user32.GetForegroundWindow()
-            if not hwnd:
-                return ""
-            length = user32.GetWindowTextLengthW(hwnd)
-            if length <= 0:
-                return ""
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            return buf.value.strip()
-        if sys.platform.startswith("linux"):
-            xdotool = shutil.which("xdotool")
-            if xdotool:
-                res = subprocess.run(
-                    [xdotool, "getactivewindow", "getwindowname"],
-                    capture_output=True,
-                    text=True,
-                    timeout=1.0,
-                    check=False,
-                )
-                if res.returncode == 0:
-                    return res.stdout.strip()
-    except Exception:
-        pass
-    return ""
-
-
 class EyeCareTracker:
-    """Локальный трекер правила 20-20-20 (работа -> короткий отдых 20 сек -> завершение)."""
+    """Трекер правила 20-20-20 (работа -> короткий отдых 20 сек -> завершение)."""
 
     def __init__(self):
         self._last_break_ts: float = time.monotonic()
@@ -114,7 +76,6 @@ class EyeCareTracker:
             return 20
 
     def poll(self, is_busy: bool = False) -> tuple[str, str] | None:
-        """Вызывается по таймеру из UI. Возвращает (emotion, text) при начале/конце перерыва или None."""
         if not is_module_enabled("eye_care"):
             return None
 
@@ -136,9 +97,7 @@ class EyeCareTracker:
         if (now - self._last_break_ts) >= work_min * 60:
             self._in_break = True
             self._break_end_ts = now + sec
-            win = get_active_window_title()
-            ctx = f" ({win[:32]})" if win and "AURA" not in win.upper() else ""
             emo, tpl = random.choice(_BREAK_START_PHRASES)
-            return emo, tpl.format(work=work_min, sec=sec, ctx=ctx)
+            return emo, tpl.format(work=work_min, sec=sec)
 
         return None

@@ -1,4 +1,4 @@
-"""Локальный роутер быстрых команд AURA 5.7 (Zero-Latency Command Router):
+"""Локальный роутер быстрых команд AURA (Zero-Latency Command Router):
 перехватывает типовые команды за ~0.05 сек без обращения к DeepSeek."""
 
 from dataclasses import dataclass
@@ -7,6 +7,8 @@ import re
 from core.module_manager import is_module_enabled
 from modules.scenarios import match_scenario
 from modules.timers_notes import add_timer
+from modules.file_manager import handle_confirmation_reply
+from modules.tg_watcher import tg_watcher
 from modules.window_control import close_window_or_app
 
 _RE_VOL_SET = re.compile(
@@ -50,11 +52,48 @@ class QuickCommandRouter:
             return QuickRouteResult(handled=False)
         low = text.lower().rstrip("!.?")
 
+        # -2. Мгновенное подтверждение «да / нет» для модуля файлов (текстом или голосом, без ИИ!)
+        fm_ans = handle_confirmation_reply(text)
+        if fm_ans is not None:
+            ok_fm, msg_fm = fm_ans
+            return QuickRouteResult(handled=True, emotion="happy" if ok_fm else "sad", reply=msg_fm, use_tts_cache=False)
+
+        # -1. Мгновенное подтверждение «да / нет» для наблюдателя входящих Telegram (без ИИ!)
+        tgw_ans = tg_watcher.handle_user_answer(text)
+        if tgw_ans is not None:
+            act, chat_t, extra = tgw_ans
+            if act == "cancel":
+                return QuickRouteResult(handled=True, emotion="wink", reply=extra, use_tts_cache=True)
+            if act == "read":
+                return QuickRouteResult(
+                    handled=False,
+                    llm_prompt=(
+                        f"[СИСТЕМА: Пользователь согласился посмотреть новые сообщения в Telegram (чат «{chat_t}»). "
+                        f"Сразу прочитай чат через [TG_READ: {chat_t} | 10], коротко перескажи, что там написали, "
+                        "и в конце спроси пользователя: «Ответить?»]"
+                    ),
+                )
+            if act == "reply_prompt":
+                detail = f" Пожелание пользователя: «{extra}»." if extra else " Напиши уместный короткий ответ."
+                return QuickRouteResult(
+                    handled=False,
+                    llm_prompt=(
+                        f"[СИСТЕМА: Пользователь подтвердил, что нужно ответить в чат «{chat_t}».{detail} "
+                        f"Сразу отправь ответ через [TG_SEND: {chat_t} | текст] и коротко подтверди.]"
+                    ),
+                )
+
         # 0. Пользовательские сценарии (приоритет №1, мгновенно без ИИ)
         scen = match_scenario(text)
         if scen:
-            emo, rep = scen
-            print(f"[QuickRouter] Сценарий -> [{emo.upper()}] {rep[:60]}")
+            mode, emo, rep = scen
+            if mode == "prompt":
+                print(f"[QuickRouter] Сценарий (задание Ауре) -> {rep[:60]}")
+                return QuickRouteResult(
+                    handled=False,
+                    llm_prompt=f"[СИСТЕМА — Выполни пользовательский сценарий]: {rep}",
+                )
+            print(f"[QuickRouter] Сценарий (мгновенно) -> [{emo.upper()}] {rep[:60]}")
             return QuickRouteResult(handled=True, emotion=emo, reply=rep, use_tts_cache=True)
 
         # 1. Если на прошлом шаге спросили «где включить музыку?»

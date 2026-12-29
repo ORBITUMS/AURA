@@ -370,7 +370,7 @@ class TelegramWebClient:
             self.last_poll_from_owner = has_owner
         return new_texts
 
-    def send_to_current_chat(self, text: str) -> tuple[bool, str]:
+    def send_to_current_chat(self, text: str, human_typing: bool = False) -> tuple[bool, str]:
         page = self._ensure_page()
 
         msg_box = None
@@ -385,16 +385,20 @@ class TelegramWebClient:
             return False, "Поле ввода в чате недоступно (возможно, открыт канал или не выбран чат)."
 
         msg_box.click()
-        time.sleep(random.uniform(0.25, 0.55))
+        time.sleep(random.uniform(0.3, 0.7) if human_typing else random.uniform(0.15, 0.35))
 
         parts = text.splitlines()
         for idx, line in enumerate(parts):
             if line:
-                page.keyboard.insert_text(line)
+                if human_typing:
+                    # Имитация живой печати (показывает «печатает...» в Telegram и защищает от антиспам-бана)
+                    page.keyboard.type(line, delay=random.randint(45, 95))
+                else:
+                    page.keyboard.insert_text(line)
             if idx < len(parts) - 1:
                 page.keyboard.press("Shift+Enter")
 
-        time.sleep(random.uniform(0.35, 0.85))
+        time.sleep(random.uniform(0.45, 1.05) if human_typing else random.uniform(0.2, 0.45))
         page.keyboard.press("Enter")
         time.sleep(0.6)
 
@@ -468,13 +472,14 @@ class TelegramWebClient:
         chat_name: str,
         text: str,
         return_to: str | None = None,
+        human_typing: bool = False,
     ) -> tuple[bool, str]:
         page = self._ensure_page()
         page.bring_to_front()
         ok, err = self._select_chat(page, chat_name)
         if not ok:
             return False, err
-        ok, err = self.send_to_current_chat(text)
+        ok, err = self.send_to_current_chat(text, human_typing=human_typing)
         if return_to and return_to.lower() != chat_name.lower():
             self._select_chat(page, return_to)
         if not ok:
@@ -836,3 +841,36 @@ class TelegramWebClient:
 
         print(f"[Telegram FullHistory] «{chat_name}»: выгружено {len(ordered)} текстовых сообщ. (лимит={limit or 'все'})")
         return True, "OK", ordered
+
+    def poll_unread_chats(self) -> list[tuple[str, int]]:
+        """Локально (без ИИ) читает список чатов с непрочитанными сообщениями в Telegram Web K."""
+        if self._page is None or self._page.is_closed():
+            for p in self._context.pages:
+                if "web.telegram.org" in p.url:
+                    self._page = p
+                    break
+        if self._page is None or self._page.is_closed() or "web.telegram.org" not in self._page.url:
+            return []
+        try:
+            items = self._page.evaluate(
+                """
+                () => {
+                    const out = [];
+                    const chats = document.querySelectorAll('#folders-container .chatlist-chat, .chatlist-top .chatlist-chat');
+                    for (const ch of chats) {
+                        const badge = ch.querySelector('.dialog-subtitle-badge.unread, .badge.unread, .dialog-badge');
+                        if (!badge) continue;
+                        if (badge.classList.contains('is-muted') || ch.classList.contains('is-muted')) continue;
+                        const raw = (badge.innerText || '').trim();
+                        const cnt = parseInt(raw, 10) || 1;
+                        const titleEl = ch.querySelector('.peer-title');
+                        const title = titleEl ? (titleEl.innerText || '').trim() : '';
+                        if (title) out.push([title, cnt]);
+                    }
+                    return out.slice(0, 10);
+                }
+                """
+            )
+            return [(str(t), int(c)) for t, c in (items or []) if t]
+        except Exception:
+            return []

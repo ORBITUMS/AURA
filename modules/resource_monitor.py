@@ -1,5 +1,7 @@
-"""[Модуль] Отслеживание потребления CPU, RAM и GPU процессом AURA."""
+"""[Модуль] Отслеживание потребления CPU, RAM и GPU именно процессом AURA (Windows / Linux)."""
 
+import ctypes
+from ctypes import wintypes
 import os
 from pathlib import Path
 import shutil
@@ -13,33 +15,41 @@ try:
 except ImportError:
     psutil = None
 
-MODULE_META = {
-    "id": "resource_monitor",
-    "title": "Мониторинг ресурсов ПК",
-    "description": "Отображение потребления CPU, RAM и GPU процессом приложения в меню настроек.",
-    "category": "extra",
-    "default_enabled": True,
-    "guide_title": "Мониторинг ресурсов ПК",
-    "guide_body": (
-        "В окне настроек на вкладке «Общие» в реальном времени показывается нагрузка AURA на CPU, RAM и GPU "
-        "(для полной статистики нужен пакет psutil)."
-    ),
-}
-
 IS_WINDOWS = sys.platform == "win32"
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
+
+
+class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("PageFaultCount", wintypes.DWORD),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
 
 
 class ResourceMonitor:
     def __init__(self):
         self._proc = psutil.Process(os.getpid()) if psutil else None
+        self._tracked: dict[int, Any] = {}
         self._cache: dict[str, Any] | None = None
         self._cache_ts: float = 0.0
+        self._win_prev_wall: float = 0.0
+        self._win_prev_cpu: float = 0.0
         if self._proc:
             try:
+                self._tracked[self._proc.pid] = self._proc
                 self._proc.cpu_percent(interval=None)
             except Exception:
                 pass
+        elif IS_WINDOWS:
+            self._read_win_self_cpu_and_ram()
 
     def _read_linux_rss_mb(self) -> float | None:
         status_path = Path("/proc/self/status")
@@ -53,6 +63,50 @@ class ResourceMonitor:
         except Exception:
             pass
         return None
+
+    def _read_win_self_cpu_and_ram(self) -> tuple[float | None, float | None]:
+        """Нативный WinAPI-фоллбэк (работает на Windows даже без psutil, считает именно процесс AURA)."""
+        if not IS_WINDOWS:
+            return None, None
+        cpu_pct: float | None = None
+        ram_mb: float | None = None
+        try:
+            kernel32 = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            hproc = kernel32.GetCurrentProcess()
+
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(pmc)
+            if psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
+                ram_mb = round(pmc.WorkingSetSize / (1024.0 * 1024.0), 1)
+
+            ft_create = wintypes.FILETIME()
+            ft_exit = wintypes.FILETIME()
+            ft_kernel = wintypes.FILETIME()
+            ft_user = wintypes.FILETIME()
+            if kernel32.GetProcessTimes(
+                hproc,
+                ctypes.byref(ft_create),
+                ctypes.byref(ft_exit),
+                ctypes.byref(ft_kernel),
+                ctypes.byref(ft_user),
+            ):
+                k_sec = ((ft_kernel.dwHighDateTime << 32) | ft_kernel.dwLowDateTime) / 1e7
+                u_sec = ((ft_user.dwHighDateTime << 32) | ft_user.dwLowDateTime) / 1e7
+                total_cpu = k_sec + u_sec
+                now = time.monotonic()
+                if self._win_prev_wall > 0 and (now - self._win_prev_wall) > 0.15:
+                    cores = max(1, os.cpu_count() or 1)
+                    delta_cpu = max(0.0, total_cpu - self._win_prev_cpu)
+                    delta_wall = now - self._win_prev_wall
+                    cpu_pct = round(min(100.0, (delta_cpu / delta_wall) * 100.0 / cores), 1)
+                else:
+                    cpu_pct = 0.0
+                self._win_prev_wall = now
+                self._win_prev_cpu = total_cpu
+        except Exception:
+            pass
+        return cpu_pct, ram_mb
 
     def _read_gpu_usage(self) -> str | None:
         nvidia_smi = shutil.which("nvidia-smi")
@@ -93,7 +147,7 @@ class ResourceMonitor:
                     continue
         return None
 
-    def get_snapshot(self, cache_ttl: float = 2.0) -> dict[str, Any]:
+    def get_snapshot(self, cache_ttl: float = 1.8) -> dict[str, Any]:
         now = time.monotonic()
         if self._cache is not None and (now - self._cache_ts) < cache_ttl:
             return self._cache
@@ -104,11 +158,25 @@ class ResourceMonitor:
 
         if self._proc and psutil:
             try:
-                procs = [self._proc] + self._proc.children(recursive=True)
-                child_count = max(0, len(procs) - 1)
+                current_procs = [self._proc] + self._proc.children(recursive=True)
+                alive_pids = {p.pid for p in current_procs}
+                # Чистим завершившиеся процессы из кэша
+                for old_pid in list(self._tracked.keys()):
+                    if old_pid not in alive_pids:
+                        self._tracked.pop(old_pid, None)
+
+                for p in current_procs:
+                    if p.pid not in self._tracked:
+                        self._tracked[p.pid] = p
+                        try:
+                            p.cpu_percent(interval=None)  # первичный замер
+                        except Exception:
+                            pass
+
+                child_count = max(0, len(self._tracked) - 1)
                 total_cpu = 0.0
                 total_rss = 0
-                for p in procs:
+                for p in list(self._tracked.values()):
                     try:
                         total_cpu += p.cpu_percent(interval=None)
                         total_rss += p.memory_info().rss
@@ -119,6 +187,8 @@ class ResourceMonitor:
                 ram_mb = round(total_rss / (1024 * 1024), 1)
             except Exception:
                 pass
+        elif IS_WINDOWS:
+            cpu_pct, ram_mb = self._read_win_self_cpu_and_ram()
         else:
             ram_mb = self._read_linux_rss_mb()
             if ram_mb is not None:
@@ -137,15 +207,17 @@ class ResourceMonitor:
         return snap
 
     def format_summary(self) -> str:
-        """Короткая строка для отображения в меню настроек."""
+        """Показывает ресурсы именно AURA (главный процесс + дочерние Chromium/аудио)."""
         snap = self.get_snapshot()
         parts: list[str] = []
         if snap["cpu_pct"] is not None:
-            parts.append(f"CPU: {snap['cpu_pct']:.1f}%")
+            parts.append(f"AURA CPU: {snap['cpu_pct']:.1f}%")
         if snap["ram_mb"] is not None:
             parts.append(f"RAM: {snap['ram_mb']:.0f} МБ")
+        if snap["children"] > 0:
+            parts.append(f"процессов: {snap['children'] + 1}")
         if snap["gpu"]:
             parts.append(f"GPU: {snap['gpu']}")
         if not parts:
-            return "Мониторинг: установи psutil"
+            return "Мониторинг AURA: нет данных"
         return " | ".join(parts)

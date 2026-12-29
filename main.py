@@ -8,7 +8,8 @@ elif sys.platform == "win32":
     # Чтобы на панели задач Windows отображалась иконка AURA, а не стандартная иконка Python
     try:
         import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ApexNightshot.AURA.5.7")
+        from config import APP_VERSION as _VER
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"ApexNightshot.AURA.{_VER}")
     except Exception:
         pass
 
@@ -25,7 +26,7 @@ from ui.setup_wizard import SetupWizard
 
 def _load_app_icon() -> QIcon:
     """Создаёт аккуратную круглую иконку приложения из спрайта AURA (или assets/sprites/icon.png)."""
-    for candidate in ("icon.ico", "icon.png", "love.png", "neko.png", "happy.png", "neutral.png"):
+    for candidate in ("neko.png", "icon.ico", "icon.png", "love.png", "happy.png", "neutral.png"):
         path = SPRITES_DIR / candidate
         if not path.is_file():
             continue
@@ -57,11 +58,16 @@ def _load_app_icon() -> QIcon:
 
 
 def main() -> None:
+    if "--mock" in sys.argv[1:]:
+        os.environ["AURA_MOCK_MODE"] = "1"
+        print("[AURA] Запущен тестовый режим --mock (без браузера Chromium)")
     setup_logging()
     USER_MODULES_DIR.mkdir(parents=True, exist_ok=True)
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    from ui.setup_wizard import install_global_button_hover
+    install_global_button_hover(app)
     app.setApplicationName("AURA")
     app.setApplicationVersion(APP_VERSION)
 

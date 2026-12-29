@@ -289,10 +289,63 @@ class SystemController:
             except Exception:
                 pass
 
+    def _mpv_ipc_command(self, payload: dict) -> bool:
+        if IS_WINDOWS or not self._mpv_ipc or not Path(self._mpv_ipc).exists():
+            return False
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.6)
+                s.connect(self._mpv_ipc)
+                s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            return True
+        except Exception:
+            return False
+
+    def _set_pulse_mute_for_aura(self, muted: bool) -> None:
+        if IS_WINDOWS or not shutil.which("pactl"):
+            return
+        try:
+            res = subprocess.run(
+                ["pactl", "list", "sink-inputs"],
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if res.returncode != 0:
+                return
+            flag = "1" if muted else "0"
+            for block in res.stdout.split("Sink Input #")[1:]:
+                low_blk = block.lower()
+                if (
+                    'application.process.binary = "ffplay"' in low_blk
+                    or 'application.process.binary = "mpv"' in low_blk
+                ):
+                    sid = block.splitlines()[0].strip()
+                    if sid.isdigit():
+                        subprocess.run(
+                            ["pactl", "set-sink-input-mute", sid, flag],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                        )
+        except Exception:
+            pass
+
     def _pause_running_locked(self, suspend: bool) -> None:
+        # 1. Для mpv на Linux используем нативную паузу через IPC-сокет (без зависания аудио-буфера и писка!)
+        if self._mpv_ipc_command({"command": ["set_property", "pause", bool(suspend)]}):
+            return
+        # 2. Для ffplay глушим sink-input в PulseAudio/PipeWire ПЕРЕД SIGSTOP, чтобы буфер не зациклился и не пищал!
+        if suspend:
+            self._set_pulse_mute_for_aura(True)
+            time.sleep(0.04)
         for p in (self._proc, self._yt_proc):
             if p and p.poll() is None:
                 _set_process_suspended(p, suspend=suspend)
+        if not suspend:
+            time.sleep(0.04)
+            self._set_pulse_mute_for_aura(False)
 
     def _start_track_locked(self) -> tuple[bool, str]:
         if not self._ffplay:

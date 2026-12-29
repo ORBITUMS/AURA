@@ -1,15 +1,20 @@
+"""Долгосрочная память AURA: SQLite FTS5 + BM25 + авто-теги + decay по давности,
+полностью синхронизированная с человекочитаемым memory.json."""
+
 from datetime import datetime
 import json
 from pathlib import Path
 import re
+import sqlite3
 import threading
+import time
 from typing import Any
 
-from config import MEMORY_OLD_FILE, get_active_memory_slot, get_slot_file
+from config import GLOBAL_MEMORY_FILE, MEMORY_OLD_FILE, get_active_memory_slot, get_slot_file
 
 _lock = threading.Lock()
 _last_synced_mtime: float = -1.0
-MAX_FACTS = 60
+MAX_FACTS = 250
 
 DEFAULT_TEMPLATE = [
     "Не называй пользователя по имени в каждом сообщении.",
@@ -54,9 +59,121 @@ _FILE_QUERY_MARKERS = (
     "таймер", "настройк", "settings", "архив", "документ", "путь", "директори",
 )
 
+_FTS_AVAILABLE: bool | None = None
+
 
 def get_current_memory_file(slot: int | None = None) -> Path:
     return get_slot_file("memory.json", slot=slot)
+
+
+def _get_fts_db_file(slot: int | None = None) -> Path:
+    return get_slot_file("memory_fts.db", slot=slot)
+
+
+def _infer_tags(fact: str) -> str:
+    low = fact.lower()
+    tags: list[str] = []
+    if low.startswith(("команда //", "команда ..")) or "префиксом //" in low or "не называй пользователя" in low:
+        tags.append("#правила")
+    if _RE_URL.search(fact) or any(w in low for w in ("ссылк", "http", "github", "tiktok", "youtube")):
+        tags.append("#ссылки")
+    if _RE_FILE_PATH.search(fact) or any(w in low for w in ("файл", "папк", "путь", "директори")):
+        tags.append("#файлы")
+    if any(w in low for w in ("ник ", "телеграм", "тг", "друг", "брат", "подруг", "одногрупп", "препод", "чат ")):
+        tags.append("#люди")
+    if any(w in low for w in ("проект", "код", "бот", "игр", "модул", "экзамен", "колледж", "лаб")):
+        tags.append("#проекты")
+    if not tags:
+        tags.append("#общее")
+    return " ".join(tags)
+
+
+def _open_fts_db(slot: int | None = None) -> sqlite3.Connection | None:
+    global _FTS_AVAILABLE
+    if _FTS_AVAILABLE is False:
+        return None
+    db_path = _get_fts_db_file(slot)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS facts_meta (
+                idx INTEGER PRIMARY KEY,
+                content TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                last_used_at REAL NOT NULL,
+                use_count INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
+                content,
+                tags,
+                tokenize='unicode61'
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sync_state (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL
+            )
+            """
+        )
+        _FTS_AVAILABLE = True
+        return conn
+    except Exception as e:
+        print(f"[Memory/FTS5] SQLite FTS5 недоступен, использую фоллбэк: {e}")
+        _FTS_AVAILABLE = False
+        return None
+
+
+def _sync_fts_unlocked(facts: list[str], force: bool = False) -> None:
+    """Синхронизирует memory_fts.db с текущим списком memory.json, сохраняя last_used_at и use_count."""
+    conn = _open_fts_db()
+    if conn is None:
+        return
+    try:
+        mtime_str = f"{_get_mtime():.6f}:{len(facts)}"
+        if not force:
+            row = conn.execute("SELECT v FROM sync_state WHERE k='sig'").fetchone()
+            if row and row[0] == mtime_str:
+                return
+
+        old_stats: dict[str, tuple[float, float, int]] = {}
+        for content, c_at, u_at, u_cnt in conn.execute(
+            "SELECT content, created_at, last_used_at, use_count FROM facts_meta"
+        ).fetchall():
+            old_stats[str(content).lower()] = (float(c_at), float(u_at), int(u_cnt))
+
+        now = time.time()
+        conn.execute("DELETE FROM facts_meta")
+        conn.execute("DELETE FROM facts_fts")
+        for idx, fact in enumerate(facts, start=1):
+            tags = _infer_tags(fact)
+            prev = old_stats.get(fact.lower())
+            c_at = prev[0] if prev else now
+            u_at = prev[1] if prev else now
+            u_cnt = prev[2] if prev else 0
+            conn.execute(
+                "INSERT INTO facts_meta(idx, content, tags, created_at, last_used_at, use_count) VALUES (?,?,?,?,?,?)",
+                (idx, fact, tags, c_at, u_at, u_cnt),
+            )
+            conn.execute(
+                "INSERT INTO facts_fts(rowid, content, tags) VALUES (?,?,?)",
+                (idx, fact, tags),
+            )
+        conn.execute("INSERT OR REPLACE INTO sync_state(k, v) VALUES ('sig', ?)", (mtime_str,))
+        conn.commit()
+    except Exception as e:
+        print(f"[Memory/FTS5] Ошибка синхронизации индекса: {e}")
+    finally:
+        conn.close()
 
 
 def _get_mtime() -> float:
@@ -75,6 +192,7 @@ def _write_atomic(data: list[str]) -> None:
     global _last_synced_mtime
     _write_json_atomic(get_current_memory_file(), data)
     _last_synced_mtime = _get_mtime()
+    _sync_fts_unlocked(data, force=True)
 
 
 def _read_list_unlocked() -> list[str]:
@@ -121,6 +239,8 @@ def _ensure_unlocked() -> list[str]:
     if not facts:
         facts = list(DEFAULT_TEMPLATE)
         _write_atomic(facts)
+    else:
+        _sync_fts_unlocked(facts, force=False)
     return facts
 
 
@@ -234,7 +354,7 @@ def delete_facts(indices: list[int]) -> int:
 
 
 def clear_current_slot_memory() -> tuple[int, int]:
-    """Очищает текущую ячейку памяти до базового шаблона (без memory_old.json)."""
+    """Очищает текущую ячейку памяти до базового шаблона."""
     with _lock:
         slot = get_active_memory_slot()
         current = _read_list_unlocked()
@@ -246,12 +366,10 @@ def clear_current_slot_memory() -> tuple[int, int]:
 
 
 def archive_and_reset_memory() -> tuple[int, int]:
-    """Совместимость: очищает текущую ячейку памяти (в 5.7 используются слоты 1–3)."""
     return clear_current_slot_memory()
 
 
 def restore_last_archive() -> int:
-    """Восстанавливает последний снимок из memory_old.json в memory.json."""
     with _lock:
         archives = _read_archives_unlocked()
         if not archives:
@@ -262,10 +380,9 @@ def restore_last_archive() -> int:
         return len(restored)
 
 
-# --- Поиск сохранённых ссылок в памяти ---
+# --- Поиск сохранённых ссылок и путей в памяти ---
 
 def list_saved_links() -> list[tuple[int, str, str]]:
-    """Возвращает [(#index, fact_text, url)] для всех записей памяти, содержащих URL."""
     facts = load_facts()
     links: list[tuple[int, str, str]] = []
     for i, fact in enumerate(facts, start=1):
@@ -277,7 +394,6 @@ def list_saved_links() -> list[tuple[int, str, str]]:
 
 
 def find_saved_links(query: str, max_results: int = 6) -> list[tuple[int, str, str]]:
-    """Находит сохранённые ссылки, подходящие под запрос (например, «открой мой тик ток»)."""
     all_links = list_saved_links()
     if not all_links:
         return []
@@ -303,10 +419,7 @@ def find_saved_links(query: str, max_results: int = 6) -> list[tuple[int, str, s
     return [(idx, fact, url) for _, idx, fact, url in scored[:max_results]]
 
 
-# --- Поиск сохранённых путей к файлам и папкам в памяти ---
-
 def list_saved_paths() -> list[tuple[int, str, str]]:
-    """Возвращает [(#index, fact_text, path)] для всех записей памяти, содержащих путь к файлу/папке."""
     facts = load_facts()
     found: list[tuple[int, str, str]] = []
     for i, fact in enumerate(facts, start=1):
@@ -342,10 +455,9 @@ def find_saved_paths(query: str, max_results: int = 6) -> list[tuple[int, str, s
     return [(idx, fact, fpath) for _, idx, fact, fpath in scored[:max_results]]
 
 
-# --- Локальный поиск по памяти перед каждым вопросом (Memory-First) ---
+# --- Поиск по памяти: SQLite FTS5 + BM25 + decay по дате последнего упоминания ---
 
 def _extract_stems(text: str) -> list[tuple[str, str]]:
-    """Возвращает [(полное_слово, корень)] для быстрого поиска с учётом падежей."""
     result: list[tuple[str, str]] = []
     seen: set[str] = set()
     for raw in _RE_WORD.findall(text.lower()):
@@ -362,31 +474,92 @@ def _extract_stems(text: str) -> list[tuple[str, str]]:
     return result
 
 
+def _is_cmd_rule(fact: str) -> bool:
+    low = fact.lower()
+    return (
+        low.startswith(("команда //", "команда .."))
+        or "префиксом //" in low
+        or "на какие команды ты изменила" in low
+    )
+
+
 def search_relevant_facts(query: str, max_results: int = 8) -> list[tuple[int, str]]:
-    """Находит наиболее релевантные записи в memory.json по границам слов (без ложных срабатываний на команды //)."""
-    facts = load_facts()
-    if not facts:
-        return []
+    """
+    Ищет наиболее релевантные факты через SQLite FTS5 + BM25 + учет свежести (last_used_at) и тегов.
+    Если FTS5 недоступен — автоматически использует точный фоллбэк по словам.
+    """
+    with _lock:
+        facts = _ensure_unlocked()
+        if not facts:
+            return []
 
-    q_low = (query or "").lower()
-    asks_cmd = ("//" in q_low) or (".." in q_low) or ("команд" in q_low)
+        q_low = (query or "").lower()
+        asks_cmd = ("//" in q_low) or (".." in q_low) or ("команд" in q_low)
+        stems = _extract_stems(query)
+        if not stems:
+            return []
 
-    stems = _extract_stems(query)
-    if not stems:
-        return []
+        conn = _open_fts_db()
+        if conn is not None:
+            try:
+                # Префиксный FTS5-запрос (учитывает падежи русского языка: "сон*" найдёт "Соня", "Соне", "Соню")
+                terms: list[str] = []
+                for full_w, stem in stems[:10]:
+                    safe_full = re.sub(r"[^а-яёa-z0-9]", "", full_w)
+                    safe_stem = re.sub(r"[^а-яёa-z0-9]", "", stem)
+                    if safe_full:
+                        terms.append(f'"{safe_full}"')
+                    if len(safe_stem) >= 4 and safe_stem != safe_full:
+                        terms.append(f"{safe_stem}*")
+                if terms:
+                    fts_expr = " OR ".join(dict.fromkeys(terms))
+                    rows = conn.execute(
+                        """
+                        SELECT m.idx, m.content, m.tags, m.last_used_at, m.use_count, bm25(facts_fts) AS rank
+                        FROM facts_fts
+                        JOIN facts_meta m ON m.idx = facts_fts.rowid
+                        WHERE facts_fts MATCH ?
+                        ORDER BY rank ASC
+                        LIMIT ?
+                        """,
+                        (fts_expr, max_results * 3),
+                    ).fetchall()
 
+                    now = time.time()
+                    ranked: list[tuple[float, int, str]] = []
+                    for idx, content, tags, last_used, use_cnt, bm25_val in rows:
+                        if not asks_cmd and _is_cmd_rule(content):
+                            continue
+                        # bm25() в SQLite отрицательный (чем меньше/отрицательнее, тем лучше совпадение)
+                        bm25_score = max(0.1, -float(bm25_val))
+                        days_old = max(0.0, (now - float(last_used)) / 86400.0)
+                        recency_boost = 1.0 / (1.0 + 0.04 * days_old)
+                        freq_boost = 1.0 + min(0.35, int(use_cnt) * 0.05)
+                        final_score = bm25_score * (0.75 + 0.25 * recency_boost) * freq_boost
+                        ranked.append((final_score, int(idx), str(content)))
+
+                    if ranked:
+                        ranked.sort(key=lambda x: (-x[0], x[1]))
+                        top = ranked[:max_results]
+                        # Обновляем last_used_at и use_count для найденных фактов
+                        for _sc, idx, _c in top:
+                            conn.execute(
+                                "UPDATE facts_meta SET last_used_at = ?, use_count = use_count + 1 WHERE idx = ?",
+                                (now, idx),
+                            )
+                        conn.commit()
+                        return [(idx, content) for _, idx, content in top]
+            except Exception as e:
+                print(f"[Memory/FTS5] Ошибка поиска, переключаюсь на фоллбэк: {e}")
+            finally:
+                conn.close()
+
+    # Фоллбэк (если FTS5 ничего не нашёл или недоступен)
     scored: list[tuple[int, int, str]] = []
     for i, fact in enumerate(facts, start=1):
-        low = fact.lower()
-        # Инструкции к командам // и .. подмешиваем ТОЛЬКО если пользователь реально написал //, .. или «команд»
-        if not asks_cmd and (
-            low.startswith(("команда //", "команда .."))
-            or "префиксом //" in low
-            or "на какие команды ты изменила" in low
-        ):
+        if not asks_cmd and _is_cmd_rule(fact):
             continue
-
-        fact_words = _RE_WORD.findall(low)
+        fact_words = _RE_WORD.findall(fact.lower())
         score = 0
         for full_w, stem in stems:
             if full_w in fact_words:
@@ -395,17 +568,11 @@ def search_relevant_facts(query: str, max_results: int = 8) -> list[tuple[int, s
                 score += 1
         if score > 0:
             scored.append((score, i, fact))
-
     scored.sort(key=lambda x: (-x[0], x[1]))
     return [(idx, fact) for _, idx, fact in scored[:max_results]]
 
 
 def format_memory_first_context(query: str) -> str:
-    """
-    Формирует приоритетный блок из memory.json перед отправкой вопроса в DeepSeek,
-    чтобы помощница ВСЕГДА сначала опиралась на память (включая сохранённые ссылки),
-    и только потом шла в ТГ / другие места.
-    """
     low = (query or "").strip().lower()
     if not low:
         return ""
@@ -432,11 +599,16 @@ def format_memory_first_context(query: str) -> str:
                 f"{path_items}]"
             )
 
+    g_facts = load_global_facts()
+    if g_facts:
+        g_items = " | ".join(f"G#{i + 1} {f}" for i, f in enumerate(g_facts))
+        parts.append(f"[ГЛОБАЛЬНАЯ ПАМЯТЬ (активна во всех чатах): {g_items}]")
+
     matches = search_relevant_facts(query, max_results=8)
     if matches:
         items = " | ".join(f"#{i} {f}" for i, f in matches)
         parts.append(
-            f"[СНАЧАЛА ПРОВЕРЬ ПАМЯТЬ (если ответ есть здесь — отвечай сразу и НЕ иди в ТГ/другие места): "
+            f"[СНАЧАЛА ПРОВЕРЬ ПАМЯТЬ (FTS5+BM25; если ответ есть здесь — отвечай сразу и НЕ иди в ТГ/другие места): "
             f"{items}]"
         )
         return " ".join(parts)
@@ -458,24 +630,93 @@ def format_memory_first_context(query: str) -> str:
     return " ".join(parts)
 
 
+
+
+# --- Глобальная память (общая для всех 3 ячеек и всех чатов; запись только по прямой просьбе) ---
+
+def _read_global_unlocked() -> list[str]:
+    if not GLOBAL_MEMORY_FILE.exists():
+        return []
+    try:
+        raw = json.loads(GLOBAL_MEMORY_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return [str(x).strip() for x in raw if str(x).strip()]
+    except Exception as e:
+        print(f"[GlobalMemory] Ошибка чтения global_memory.json: {e}")
+    return []
+
+
+def ensure_global_memory_file() -> None:
+    with _lock:
+        if not GLOBAL_MEMORY_FILE.exists():
+            _write_json_atomic(GLOBAL_MEMORY_FILE, [])
+
+
+def load_global_facts() -> list[str]:
+    with _lock:
+        return _read_global_unlocked()
+
+
+def add_global_fact(fact: str) -> bool:
+    clean = (fact or "").strip()
+    if not clean:
+        return False
+    with _lock:
+        data = _read_global_unlocked()
+        if any(x.lower() == clean.lower() for x in data):
+            return False
+        data.append(clean)
+        _write_json_atomic(GLOBAL_MEMORY_FILE, data[-120:])
+        print(f"[GlobalMemory] + Добавила (G#{len(data)}): {clean}")
+        return True
+
+
+def delete_global_fact(index: int) -> bool:
+    with _lock:
+        data = _read_global_unlocked()
+        idx = index - 1
+        if not (0 <= idx < len(data)):
+            return False
+        old = data.pop(idx)
+        _write_json_atomic(GLOBAL_MEMORY_FILE, data)
+        print(f"[GlobalMemory] - Удалила (G#{index}): {old}")
+        return True
+
+
 def format_memory_reminder() -> str:
     facts = load_facts()
-    if not facts:
+    g_facts = load_global_facts()
+    parts: list[str] = []
+    if g_facts:
+        g_items = " | ".join(f"G#{i + 1} {f}" for i, f in enumerate(g_facts))
+        parts.append(f"[Глобальная память (во всех чатах): {g_items}]")
+    if facts:
+        items = " | ".join(f"#{i + 1} {f}" for i, f in enumerate(facts))
+        parts.append(f"[Память ячейки: {items}]")
+    if not parts:
         return ""
-    items = " | ".join(f"#{i + 1} {f}" for i, f in enumerate(facts))
     return (
-        f"[Память: {items}] "
-        "(Новое: [MEM_ADD: факт], обновить/объединить: [MEM_EDIT: # | новый текст], удалить лишнее: [MEM_DEL: #].)"
+        " ".join(parts)
+        + " (Новое: [MEM_ADD: факт], обновить: [MEM_EDIT: # | текст], удалить: [MEM_DEL: #]; "
+        "в глобальную память записывай ТОЛЬКО по прямой просьбе пользователя: [MEM_GLOBAL_ADD: факт].)"
     )
 
 
 def format_memory_block() -> str:
     facts = load_facts()
-    if not facts:
-        return ""
-    lines = "\n".join(f"#{i + 1}. {f}" for i, f in enumerate(facts))
-    return (
-        "\n\n[Долгосрочная память — ПРИОРИТЕТНЫЙ источник знаний. "
-        "Сначала проверяй этот список (включая сохранённые ссылки), не пересказывай его целиком]:\n"
-        f"{lines}"
-    )
+    g_facts = load_global_facts()
+    out = ""
+    if g_facts:
+        g_lines = "\n".join(f"G#{i + 1}. {f}" for i, f in enumerate(g_facts))
+        out += (
+            "\n\n[Глобальная память (активна во всех чатах и ячейках)]:\n"
+            f"{g_lines}"
+        )
+    if facts:
+        lines = "\n".join(f"#{i + 1}. {f}" for i, f in enumerate(facts))
+        out += (
+            "\n\n[Долгосрочная память ячейки — ПРИОРИТЕТНЫЙ источник знаний. "
+            "Сначала проверяй этот список (включая сохранённые ссылки), не пересказывай его целиком]:\n"
+            f"{lines}"
+        )
+    return out
