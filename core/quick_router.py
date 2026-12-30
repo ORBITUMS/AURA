@@ -1,10 +1,11 @@
-"""Локальный роутер быстрых команд AURA (Zero-Latency Command Router):
-перехватывает типовые команды за ~0.05 сек без обращения к DeepSeek."""
+# AURA 5.9
+"""Локальный роутер быстрых команд AURA 5.9 (Zero-Latency Command Router):
+перехватывает типовые команды (музыка/СК, настройки, инструкции, игры, таймеры, Google, окна) за ~0.05 сек без LLM."""
 
 from dataclasses import dataclass
 import re
 
-from core.module_manager import is_module_enabled
+from core.module_manager import is_module_enabled, is_paid_unlocked
 from modules.scenarios import match_scenario
 from modules.timers_notes import add_timer
 from modules.file_manager import handle_confirmation_reply
@@ -21,10 +22,40 @@ _RE_TIMER = re.compile(
     flags=re.IGNORECASE,
 )
 _RE_CLOSE_WIN = re.compile(r"^(?:закрой|выключи|заверши)\s+(.+)$", flags=re.IGNORECASE)
+_RE_YT_STOP = re.compile(r"^(?:закрой|выключи|останови|убери)\s+(?:окно\s+|мини[\s-]?окно\s+)?(?:ютуб\w*|youtube|видео|ролик)$", flags=re.IGNORECASE)
+_RE_OPEN_APP = re.compile(r"^(?:открой|запусти)\s+(?:приложение\s+|программу\s+)?(.+)$", flags=re.IGNORECASE)
+_RE_BRIGHTNESS = re.compile(r"^(?:сделай\s+|поставь\s+|выстави\s+)?яркость\s+(?:экрана\s+)?(?:на\s+)?([+-]?\d{1,3})\s*%?$", flags=re.IGNORECASE)
+_RE_WORKSPACE = re.compile(r"^(?:включи\s+|запусти\s+|активируй\s+)?режим\s+(кода|код|разработки|игры|игра|фокуса|фокус|уч[её]бы)$", flags=re.IGNORECASE)
+_RE_SORT_DL = re.compile(r"^(?:разбери|отсортируй|прибери)\s+(?:папку\s+)?загрузк\w*(.*)$", flags=re.IGNORECASE)
+_RE_POWER_SHUT = re.compile(r"^выключи\s+(?:пк|комп|компьютер)\s+через\s+(\d{1,4})\s*(?:м|мин\w*|ч|час\w*)?$", flags=re.IGNORECASE)
+_RE_TUNNEL_START = re.compile(r"^(?:подними|запусти|открой)\s+(?:ssh[\s-]?)?туннель\s+(?:на\s+)?(?:порт\s+)?(\d{2,5})(?:\s+(pinggy|localhost\.run))?$", flags=re.IGNORECASE)
+_RE_TRANSLATE_DIRECT = re.compile(r"^переведи\s+(.+)$", flags=re.IGNORECASE)
 _RE_MUSIC_BARE = re.compile(r"^(?:включи|поставь|запусти)\s+музык\w*$", flags=re.IGNORECASE)
 _RE_MUSIC_SRC = re.compile(
     r"^(?:включи|поставь|запусти)?\s*(?:музык\w*|трек\w*|песн\w*)?\s*(?:в|на|из|через)\s+"
-    r"(ск|саундклауд\w*|soundcloud|ютуб\w*|youtube|файл\w*|папк\w*|локальн\w*)(?:\s+(.+))?$",
+    r"(ск|sc|саундклауд\w*|soundcloud|ютуб\w*|youtube|файл\w*|папк\w*|локальн\w*)(?:\s+(.+))?$",
+    flags=re.IGNORECASE,
+)
+# Ловит фразы вида «включи намёки в ск», «поставь фонк на ск», «включи лофи на ютубе» (тема ПЕРЕД источником!)
+_RE_MUSIC_TOPIC_FIRST = re.compile(
+    r"^(?:включи|поставь|запусти|найди)\s+(.+?)\s+(?:в|на|через)\s+"
+    r"(ск|sc|саундклауд\w*|soundcloud|ютуб\w*|youtube)$",
+    flags=re.IGNORECASE,
+)
+_RE_OPEN_SETTINGS = re.compile(
+    r"^(?:открой|покажи|запусти)\s+(?:мне\s+)?(?:свои\s+|твои\s+)?настройк\w*$",
+    flags=re.IGNORECASE,
+)
+_RE_OPEN_GUIDE = re.compile(
+    r"^(?:открой|покажи|запусти)\s+(?:мне\s+)?(?:свою\s+|твою\s+)?(?:инструкц\w*|гайд|справк\w*)$",
+    flags=re.IGNORECASE,
+)
+_RE_GAME_PINGPONG = re.compile(
+    r"^(?:запусти|открой|включи|давай\s+(?:поиграем|сыграем)\s+в|поиграем\s+в|сыграем\s+в)\s+(?:игру\s+)?(?:пинг[\s-]?понг|ping[\s-]?pong)$",
+    flags=re.IGNORECASE,
+)
+_RE_GAME_BLACKJACK = re.compile(
+    r"^(?:запусти|открой|включи|давай\s+(?:поиграем|сыграем)\s+в|поиграем\s+в|сыграем\s+в)\s+(?:игру\s+)?(?:21|двадцать\s+одно|бл[эе]кджек|blackjack)$",
     flags=re.IGNORECASE,
 )
 
@@ -35,8 +66,9 @@ class QuickRouteResult:
     emotion: str = "happy"
     reply: str = ""
     use_tts_cache: bool = True
-    # Если не None — перенаправляем подготовленный системный промпт в LLM (например, подбор трека по теме)
     llm_prompt: str | None = None
+    # Мгновенное UI-действие для WaifuOverlay ("open_settings" | "open_guide" | "start_game:game_pingpong" | ...)
+    ui_action: str | None = None
 
 
 class QuickCommandRouter:
@@ -45,6 +77,10 @@ class QuickCommandRouter:
     def __init__(self, sys_ctrl):
         self._sys = sys_ctrl
         self._awaiting_music_source = False
+        self._awaiting_rasskazhem_egg = False
+
+    def arm_rasskazhem_egg(self) -> None:
+        self._awaiting_rasskazhem_egg = True
 
     def route(self, raw_text: str) -> QuickRouteResult:
         text = " ".join((raw_text or "").strip().split())
@@ -52,14 +88,49 @@ class QuickCommandRouter:
             return QuickRouteResult(handled=False)
         low = text.lower().rstrip("!.?")
 
-        # -2. Мгновенное подтверждение «да / нет» для модуля файлов (текстом или голосом, без ИИ!)
+        # -2. Мгновенное подтверждение «да / нет» для модуля файлов (без ИИ)
         fm_ans = handle_confirmation_reply(text)
         if fm_ans is not None:
             ok_fm, msg_fm = fm_ans
             return QuickRouteResult(handled=True, emotion="happy" if ok_fm else "sad", reply=msg_fm, use_tts_cache=False)
 
-        # -1. Мгновенное подтверждение «да / нет» для наблюдателя входящих Telegram (без ИИ!)
-        tgw_ans = tg_watcher.handle_user_answer(text)
+        # -1.8 Подтверждение «да/нет» для Shell-агента (без ИИ)
+        try:
+            from modules.shell_agent import handle_shell_confirmation
+            sh_ans = handle_shell_confirmation(text)
+            if sh_ans is not None:
+                ok_sh, msg_sh = sh_ans
+                return QuickRouteResult(handled=True, emotion="explain" if len(msg_sh) > 180 else ("happy" if ok_sh else "sad"), reply=msg_sh, use_tts_cache=False)
+        except Exception:
+            pass
+
+        # -1.7 Подтверждение «да/нет» для Clipboard Sense (без ИИ)
+        try:
+            from modules.clipboard_sense import clipboard_sense
+            cs_ans = clipboard_sense.handle_user_reply(text)
+            if cs_ans is not None:
+                kind_cs, payload_cs = cs_ans
+                if kind_cs == "cancel":
+                    return QuickRouteResult(handled=True, emotion="wink", reply=payload_cs, use_tts_cache=True)
+                if kind_cs == "llm_prompt":
+                    return QuickRouteResult(handled=False, llm_prompt=payload_cs)
+                if kind_cs == "sys_cmd":
+                    return QuickRouteResult(handled=False, llm_prompt=f"[СИСТЕМА: Выполни сразу [SYS_CMD: {payload_cs}].]")
+        except Exception:
+            pass
+
+        # -1.6 Быстрое закрытие перегруженного процесса из Монитора аномалий
+        if low in ("убей процесс", "убей его", "закрой процесс", "закрой его"):
+            try:
+                from modules.anomaly_monitor import anomaly_monitor
+                ok_am, msg_am = anomaly_monitor.kill_last_culprit()
+                if ok_am or "недавнего" not in msg_am:
+                    return QuickRouteResult(handled=True, emotion="wink" if ok_am else "sad", reply=msg_am, use_tts_cache=False)
+            except Exception:
+                pass
+
+        # -1. Мгновенное подтверждение «да / нет» для наблюдателя входящих Telegram (без ИИ)
+        tgw_ans = tg_watcher.handle_user_answer(text) if len(low.split()) <= 3 else None
         if tgw_ans is not None:
             act, chat_t, extra = tgw_ans
             if act == "cancel":
@@ -83,7 +154,33 @@ class QuickCommandRouter:
                     ),
                 )
 
-        # 0. Пользовательские сценарии (приоритет №1, мгновенно без ИИ)
+        # -0.5 Пасхалка: ответ «да/нет» на предложение послушать «Расскажем» в SoundCloud
+        if self._awaiting_rasskazhem_egg:
+            self._awaiting_rasskazhem_egg = False
+            yes_w = {"да", "давай", "го", "включай", "включи", "ага", "конечно", "ок", "окей", "yes"}
+            no_w = {"нет", "неа", "не надо", "потом", "не хочу", "no"}
+            if low in yes_w or any(low.startswith(w + " ") for w in ("да", "давай", "включай", "включи")):
+                ok_egg, msg_egg = self._sys.execute("sc_play | расскажем")
+                return QuickRouteResult(
+                    handled=True,
+                    emotion="love" if ok_egg else "sad",
+                    reply=f"Ура, включаю «Расскажем» в SoundCloud! ♡ ({msg_egg})" if ok_egg else msg_egg,
+                    use_tts_cache=False,
+                )
+            if low in no_w:
+                return QuickRouteResult(handled=True, emotion="wink", reply="Ладно-ладно, в другой раз послушаем ♡", use_tts_cache=True)
+
+        # -0.2 Команда //хелп — выводит вообще все команды мгновенно БЕЗ участия LLM
+        if low in ("//хелп", "//помощь", "//команды", "//help"):
+            from modules.tg_remote_bot import build_all_commands_help_text
+            return QuickRouteResult(
+                handled=True,
+                emotion="explain",
+                reply=build_all_commands_help_text(),
+                use_tts_cache=False,
+            )
+
+        # 0. Пользовательские сценарии
         scen = match_scenario(text)
         if scen:
             mode, emo, rep = scen
@@ -96,6 +193,50 @@ class QuickCommandRouter:
             print(f"[QuickRouter] Сценарий (мгновенно) -> [{emo.upper()}] {rep[:60]}")
             return QuickRouteResult(handled=True, emotion=emo, reply=rep, use_tts_cache=True)
 
+        # 0.5 Открытие настроек, инструкции и встроенных игр (без ИИ!)
+        if _RE_OPEN_SETTINGS.match(low):
+            return QuickRouteResult(
+                handled=True,
+                emotion="wink",
+                reply="Открываю настройки!",
+                ui_action="open_settings",
+            )
+        if _RE_OPEN_GUIDE.match(low):
+            return QuickRouteResult(
+                handled=True,
+                emotion="idea",
+                reply="Открываю инструкцию!",
+                ui_action="open_guide",
+            )
+        if _RE_GAME_PINGPONG.match(low):
+            if is_paid_unlocked("game_pingpong"):
+                return QuickRouteResult(
+                    handled=True,
+                    emotion="happy",
+                    reply="Запускаю Пинг-Понг 90-х! Готовься, я не поддаюсь ♡",
+                    ui_action="start_game:game_pingpong",
+                )
+            return QuickRouteResult(
+                handled=True,
+                emotion="shy",
+                reply="Пинг-Понг пока закрыт — разблокируй его бесплатно в Настройках → Модули → Расширенные модули!",
+                ui_action="open_settings",
+            )
+        if _RE_GAME_BLACKJACK.match(low):
+            if is_paid_unlocked("game_blackjack"):
+                return QuickRouteResult(
+                    handled=True,
+                    emotion="smug",
+                    reply="Раскладываю карты — играем в 21! Посмотрим, кому повезёт ♡",
+                    ui_action="start_game:game_blackjack",
+                )
+            return QuickRouteResult(
+                handled=True,
+                emotion="shy",
+                reply="Игра «21» пока закрыта — разблокируй её бесплатно в Настройках → Модули → Расширенные модули!",
+                ui_action="open_settings",
+            )
+
         # 1. Если на прошлом шаге спросили «где включить музыку?»
         if self._awaiting_music_source:
             self._awaiting_music_source = False
@@ -103,23 +244,46 @@ class QuickCommandRouter:
             if m_src is not None:
                 return m_src
 
-        # 2. Базовые команды музыки без ИИ
+        # 2. Базовые команды музыки без ИИ (включая «включи намёки в ск» — тема до источника!)
         if _RE_MUSIC_BARE.match(low):
             self._awaiting_music_source = True
             return QuickRouteResult(
                 handled=True,
                 emotion="wink",
-                reply="Где включить музыку — в SoundCloud (ск), на YouTube или из локальных файлов? Можешь сразу дописать тему!",
+                reply="Где включить музыку — в SoundCloud (ск), на YouTube или из локальных файлов? Можешь сразу дописать название трека!",
                 use_tts_cache=True,
             )
 
-        m_ms = _RE_MUSIC_SRC.match(text)
+        m_tf = _RE_MUSIC_TOPIC_FIRST.match(low)
+        if m_tf:
+            topic = (m_tf.group(1) or "").strip()
+            src_raw = (m_tf.group(2) or "").lower()
+            # Если просят избранное/лайки — отдаём в LLM с точной командой sc_play_likes
+            if any(w in topic for w in ("избранн", "лайк", "фейворит", "favorite")):
+                return QuickRouteResult(
+                    handled=False,
+                    llm_prompt=(
+                        "[СИСТЕМА: Пользователь просит включить или посмотреть Избранное (лайки) в SoundCloud! "
+                        "Используй [SYS_CMD: sc_likes] или [SYS_CMD: sc_play_likes] — НЕ используй look_screen.]"
+                    ),
+                )
+            return self._play_direct_source(src_raw, topic)
+
+        m_ms = _RE_MUSIC_SRC.match(low)
         if m_ms:
             src_raw = m_ms.group(1).lower()
             topic = (m_ms.group(2) or "").strip()
+            if topic and any(w in topic for w in ("избранн", "лайк", "фейворит", "favorite")):
+                return QuickRouteResult(
+                    handled=False,
+                    llm_prompt=(
+                        "[СИСТЕМА: Пользователь просит Избранное (лайки) в SoundCloud! "
+                        "Используй [SYS_CMD: sc_likes] или [SYS_CMD: sc_play_likes] — НЕ используй look_screen.]"
+                    ),
+                )
             return self._handle_music_with_source(src_raw, topic)
 
-        # 3. Управление плеером (пауза / дальше / назад / стоп)
+        # 3. Управление плеером
         if low in ("пауза", "поставь паузу", "поставь на паузу", "паузу"):
             ok, msg = self._sys.execute("music_pause")
             return QuickRouteResult(handled=True, emotion="wink" if ok else "sad", reply=msg)
@@ -168,24 +332,175 @@ class QuickCommandRouter:
                 ok, msg = add_timer(dur, lbl)
                 return QuickRouteResult(handled=True, emotion="happy" if ok else "sad", reply=msg)
 
-        # 7. Закрытие окон/программ (не перехватываем музыку/звук/программу)
+        # 6.5 Закрытие мини-окна YouTube (mpv / ffplay)
+        if _RE_YT_STOP.match(low):
+            ok, msg = self._sys.execute("yt_stop")
+            return QuickRouteResult(handled=True, emotion="wink" if ok else "sad", reply=msg)
+
+        # 7. Закрытие окон/программ
         if is_module_enabled("window_control"):
             m_c = _RE_CLOSE_WIN.match(text)
             if m_c:
                 target = m_c.group(1).strip()
                 t_low = target.lower()
                 if not any(w in t_low for w in ("музык", "звук", "себя", "ауру", "режим", "таймер", "пк", "комп")):
-                    ok, msg = close_window_or_app(target)
+                    ok, msg = self._sys.execute(f"close_window | {target}")
                     if ok:
                         return QuickRouteResult(handled=True, emotion="wink", reply=msg)
 
+        # 8. Быстрый запуск известных приложений (телеграм, дискорд, хром, стим, калькулятор, обсидиан и др.)
+        m_oa = _RE_OPEN_APP.match(low)
+        if m_oa:
+            app_target = m_oa.group(1).strip()
+            known_apps = (
+                "телеграм", "telegram", "дискорд", "discord", "хром", "chrome", "фаерфокс", "firefox",
+                "стим", "steam", "спотифай", "spotify", "обсидиан", "obsidian", "годот", "godot",
+                "блендер", "blender", "калькулятор", "calculator", "блокнот", "notepad",
+                "терминал", "terminal", "проводник", "vscode", "vs code", "вскод", "obs", "обс", "paint", "пэйнт",
+            )
+            if app_target in known_apps:
+                ok, msg = self._sys.execute(f"open_app | {app_target}")
+                return QuickRouteResult(handled=True, emotion="happy" if ok else "sad", reply=msg)
+
+        # 9. JARVIS 5.9.1 быстрые команды (ПК, Workspaces, Загрузки, Порты, Брифинг, HUD, Hands-Free, Region/OCR, Перевод)
+        if is_module_enabled("pc_control"):
+            from modules.pc_control import execute_pc_command
+            m_br = _RE_BRIGHTNESS.match(low)
+            if m_br:
+                ok_b, msg_b = execute_pc_command("pc_brightness", m_br.group(1))
+                return QuickRouteResult(handled=True, emotion="wink" if ok_b else "sad", reply=msg_b)
+            if low in ("заблокируй экран", "блокировка экрана"):
+                ok_p, msg_p = execute_pc_command("pc_power", "lock")
+                return QuickRouteResult(handled=True, emotion="wink" if ok_p else "sad", reply=msg_p)
+            if low in ("отмени выключение", "отмена выключения"):
+                ok_p, msg_p = execute_pc_command("pc_power", "cancel")
+                return QuickRouteResult(handled=True, emotion="happy" if ok_p else "sad", reply=msg_p)
+            m_ps = _RE_POWER_SHUT.match(low)
+            if m_ps:
+                num = int(m_ps.group(1))
+                if "ч" in low:
+                    num *= 60
+                ok_p, msg_p = execute_pc_command("pc_power", f"shutdown_{num}")
+                return QuickRouteResult(handled=True, emotion="wink" if ok_p else "sad", reply=msg_p)
+            m_ws = _RE_WORKSPACE.match(low)
+            if m_ws:
+                ok_w, msg_w = execute_pc_command("workspace", m_ws.group(1), sys_ctrl=self._sys)
+                return QuickRouteResult(handled=True, emotion="happy" if ok_w else "sad", reply=msg_w, use_tts_cache=False)
+            m_dl = _RE_SORT_DL.match(low)
+            if m_dl:
+                tail = (m_dl.group(1) or "").lower()
+                mode_dl = "dupes" if ("дубл" in tail or "очист" in tail) else "clean"
+                ok_d, msg_d = execute_pc_command("sort_downloads", mode_dl)
+                return QuickRouteResult(handled=True, emotion="happy" if ok_d else "sad", reply=msg_d, use_tts_cache=False)
+            if low in ("переключи звук", "переключи аудио", "переключи наушники"):
+                ok_a, msg_a = execute_pc_command("pc_audio_switch", "next")
+                return QuickRouteResult(handled=True, emotion="wink" if ok_a else "sad", reply=msg_a)
+
+        if is_module_enabled("dev_copilot"):
+            if low in ("какие порты заняты", "покажи порты", "слушающие порты"):
+                from modules.dev_copilot import list_listening_ports
+                ok_p, msg_p = list_listening_ports("")
+                return QuickRouteResult(handled=True, emotion="explain", reply=msg_p, use_tts_cache=False)
+            m_tun = _RE_TUNNEL_START.match(low)
+            if m_tun:
+                from modules.dev_copilot import start_ssh_tunnel
+                ok_t, msg_t, url_t = start_ssh_tunnel(m_tun.group(1), provider=m_tun.group(2) or "")
+                return QuickRouteResult(
+                    handled=True,
+                    emotion="happy" if ok_t else "sad",
+                    reply=msg_t,
+                    use_tts_cache=False,
+                    ui_action=f"copy_text:{url_t}" if url_t else None,
+                )
+            if low in ("останови туннель", "останови туннели", "закрой туннель"):
+                from modules.dev_copilot import stop_ssh_tunnel
+                ok_t, msg_t = stop_ssh_tunnel("all")
+                return QuickRouteResult(handled=True, emotion="wink" if ok_t else "sad", reply=msg_t)
+            if low in ("ревью кода из буфера", "сделай ревью кода из буфера", "проверь код из буфера"):
+                return QuickRouteResult(handled=True, emotion="idea", reply="Читаю код из буфера обмена для ревью…", ui_action="review_clipboard")
+
+        if is_module_enabled("proactive_brain"):
+            if low in ("сделай брифинг", "брифинг", "утренний брифинг", "вечерний брифинг"):
+                from modules.proactive_brain import build_briefing
+                k_b = "morning" if "утрен" in low else ("evening" if "вечер" in low else "auto")
+                ok_b, msg_b = build_briefing(kind=k_b)
+                return QuickRouteResult(handled=True, emotion="explain", reply=msg_b, use_tts_cache=False)
+            if low in ("что я делал сегодня", "итоги дня", "хронология дня"):
+                from modules.proactive_brain import query_timeline
+                ok_t, msg_t = query_timeline("today")
+                return QuickRouteResult(handled=True, emotion="explain", reply=msg_t, use_tts_cache=False)
+            if low in ("выгрузи итоги дня в обсидиан", "итоги дня в обсидиан"):
+                from modules.proactive_brain import query_timeline
+                ok_t, msg_t = query_timeline("obsidian")
+                return QuickRouteResult(handled=True, emotion="happy" if ok_t else "sad", reply=msg_t, use_tts_cache=False)
+            if low in ("список расписания", "моё расписание", "мое расписание", "список привычек"):
+                from modules.proactive_brain import list_cron_jobs
+                ok_c, msg_c = list_cron_jobs()
+                return QuickRouteResult(handled=True, emotion="idea", reply=msg_c, use_tts_cache=False)
+
+        if low in ("включи голосовой звонок", "режим разговора", "включи hands-free"):
+            return QuickRouteResult(handled=True, emotion="happy", reply="Включаю Hands-Free голосовой режим!", ui_action="handsfree:start")
+        if low in ("выключи голосовой звонок", "выключи hands-free", "стоп звонок"):
+            return QuickRouteResult(handled=True, emotion="wink", reply="Выключаю Hands-Free голосовой режим.", ui_action="handsfree:stop")
+
+        if is_module_enabled("screen_ocr_tools"):
+            if low in ("скрин области", "выдели область", "сделай скрин области"):
+                return QuickRouteResult(handled=True, emotion="idea", reply="Выдели нужную область экрана мышкой!", ui_action="region_capture:ask")
+            if low in ("ocr области", "прочитай текст с области", "распознай область"):
+                return QuickRouteResult(handled=True, emotion="search", reply="Выдели текст на экране — скопирую в буфер!", ui_action="region_capture:ocr")
+            if low in ("переведи область", "переведи область экрана", "переведи экран"):
+                return QuickRouteResult(handled=True, emotion="search", reply="Выдели текст на экране — сразу переведу!", ui_action="region_capture:translate")
+            if low in ("переведи из буфера", "переведи буфер"):
+                return QuickRouteResult(handled=True, emotion="wink", reply="Перевожу текст из буфера обмена…", ui_action="translate_clipboard")
+            m_tr = _RE_TRANSLATE_DIRECT.match(text)
+            if m_tr and len(m_tr.group(1).strip()) >= 3:
+                from modules.screen_ocr_tools import quick_translate_text
+                ok_tr, msg_tr = quick_translate_text(m_tr.group(1).strip())
+                if ok_tr:
+                    return QuickRouteResult(handled=True, emotion="idea", reply=msg_tr, use_tts_cache=False)
+
+        if is_module_enabled("comm_hub"):
+            if low in ("проверь календарь", "что в календаре", "ближайшие встречи"):
+                from modules.comm_hub import check_upcoming_calendar
+                ok_cal, msg_cal = check_upcoming_calendar(days=2)
+                return QuickRouteResult(handled=True, emotion="idea" if ok_cal else "sad", reply=msg_cal, use_tts_cache=False)
+            if low in ("проверь почту", "новые письма", "сводка почты"):
+                from modules.comm_hub import check_imap_mail
+                ok_m, msg_m = check_imap_mail(limit=6)
+                return QuickRouteResult(handled=True, emotion="explain" if ok_m else "sad", reply=msg_m, use_tts_cache=False)
+
+        if low in ("включи hud", "покажи hud", "включи джарвис hud"):
+            return QuickRouteResult(handled=True, emotion="happy", reply="Включаю JARVIS HUD!", ui_action="hud:show")
+        if low in ("выключи hud", "скрой hud", "выключи джарвис hud"):
+            return QuickRouteResult(handled=True, emotion="wink", reply="Скрываю JARVIS HUD.", ui_action="hud:hide")
+
         return QuickRouteResult(handled=False)
+
+    def _play_direct_source(self, src_raw: str, topic: str) -> QuickRouteResult:
+        is_sc = any(k in src_raw for k in ("ск", "sc", "саунд", "soundcloud"))
+        if is_sc:
+            if not is_module_enabled("soundcloud"):
+                return QuickRouteResult(handled=True, emotion="shy", reply="Модуль SoundCloud выключен в настройках.")
+            # Если выбран Chromium-режим SC — отдаём в DeepSeekClient, чтобы проиграть во вкладке Chromium
+            if getattr(self._sys, "sc_player", "auto") == "chromium":
+                return QuickRouteResult(
+                    handled=False,
+                    llm_prompt=(
+                        f"[СИСТЕМА: Пользователь хочет включить «{topic}» в SoundCloud (ск). "
+                        f"Сразу выполни [SYS_CMD: sc_play | {topic}] — НЕ используй look_screen.]"
+                    ),
+                )
+            ok, msg = self._sys.execute(f"sc_play | {topic}")
+            return QuickRouteResult(handled=True, emotion="happy" if ok else "sad", reply=msg, use_tts_cache=False)
+
+        ok, msg = self._sys.execute(f"yt_play | {topic}")
+        return QuickRouteResult(handled=True, emotion="happy" if ok else "sad", reply=msg, use_tts_cache=False)
 
     def _parse_music_source_reply(self, low: str, raw: str) -> QuickRouteResult | None:
         parts = raw.split(None, 1)
         first = parts[0].lower().rstrip(",.:")
         rest = parts[1].strip() if len(parts) > 1 else ""
-        if any(k in first for k in ("ск", "саунд", "soundcloud", "ютуб", "youtube", "файл", "папк", "локаль")):
+        if any(k in first for k in ("ск", "sc", "саунд", "soundcloud", "ютуб", "youtube", "файл", "папк", "локаль")):
             return self._handle_music_with_source(first, rest)
         return None
 
@@ -194,7 +509,7 @@ class QuickCommandRouter:
             ok, msg = self._sys.execute("music_play")
             return QuickRouteResult(handled=True, emotion="happy" if ok else "sad", reply=msg)
 
-        is_sc = any(k in src_raw for k in ("ск", "саунд", "soundcloud"))
+        is_sc = any(k in src_raw for k in ("ск", "sc", "саунд", "soundcloud"))
         cmd_tag = "sc_play" if is_sc else "yt_play"
         platform_name = "SoundCloud" if is_sc else "YouTube"
 
@@ -207,11 +522,4 @@ class QuickCommandRouter:
                 ),
             )
 
-        # Если указана тема (например «фонк») — передаём короткую подсказку в LLM, чтобы она подобрала название и команду
-        return QuickRouteResult(
-            handled=False,
-            llm_prompt=(
-                f"[СИСТЕМА: Пользователь хочет включить музыку/видео в {platform_name} на тему «{topic}». "
-                f"Подбери подходящий короткий запрос (1–3 слова) и сразу выполни [SYS_CMD: {cmd_tag} | запрос].]"
-            ),
-        )
+        return self._play_direct_source(src_raw, topic)

@@ -1,9 +1,10 @@
+# AURA 5.9
 import json
 import re
 import threading
 from typing import Any, Callable
 
-from config import ACCESS_MODE_DEFAULT, SETTINGS_FILE, WEDDING_DEFAULT_PET_NAME
+from config import ACCESS_MODE_DEFAULT, SETTINGS_FILE, TG_PREFIX_TEXT, WEDDING_DEFAULT_PET_NAME
 
 _lock = threading.Lock()
 _RE_INT = re.compile(r"-?\d+")
@@ -45,6 +46,23 @@ def update_settings(**kwargs: Any) -> dict[str, Any]:
         except Exception as e:
             print(f"[Settings] Не удалось сохранить settings.json: {e}")
         return data
+
+
+# --- Единый тег (над баблом и в Telegram) ---
+
+def get_aura_tag() -> str:
+    """Возвращает общий тег AURA (используется одновременно над баблом и как подпись в Telegram)."""
+    data = load_settings()
+    tag = str(data.get("aura_tag") or data.get("tg_prefix_text") or "").strip()
+    return tag or TG_PREFIX_TEXT
+
+
+def set_aura_tag(raw_tag: str) -> str:
+    clean = (raw_tag or "").strip()[:40]
+    if not clean:
+        clean = TG_PREFIX_TEXT
+    update_settings(aura_tag=clean, tg_prefix_text=clean)
+    return clean
 
 
 # --- Права доступа (только хозяин / все собеседники) ---
@@ -112,7 +130,7 @@ def _parse_name(raw: str) -> str:
 def _parse_prefix_text(raw: str) -> str:
     clean = raw.strip()
     if not (1 <= len(clean) <= 40):
-        raise ValueError("подпись должна быть от 1 до 40 символов")
+        raise ValueError("подпись/тег должны быть от 1 до 40 символов")
     return clean
 
 
@@ -120,13 +138,26 @@ def _parse_sc_player(raw: str) -> str:
     low = raw.strip().lower()
     if low in ("auto", "авто"):
         return "auto"
-    if low in ("browser", "браузер"):
+    if low in ("chromium", "хромиум", "вкладка", "встроенный"):
+        return "chromium"
+    if low in ("browser", "браузер", "браузерный"):
         return "browser"
     if low in ("mpv", "мпв"):
         return "mpv"
     if low in ("ffplay", "ffmpeg"):
         return "ffplay"
-    raise ValueError("auto / mpv / ffplay / browser")
+    raise ValueError("auto / mpv / ffplay / chromium / browser")
+
+
+def _parse_sc_likes_mode(raw: str) -> str:
+    low = raw.strip().lower()
+    if low in ("auto", "авто"):
+        return "auto"
+    if low in ("ytdlp", "yt-dlp", "ник", "публичный"):
+        return "ytdlp"
+    if low in ("chromium", "хромиум", "браузер", "браузерный", "аккаунт"):
+        return "chromium"
+    raise ValueError("auto / ytdlp / chromium")
 
 
 def _parse_yt_player(raw: str) -> str:
@@ -165,26 +196,32 @@ def _parse_side(raw: str) -> str:
     raise ValueError("допустимо: left (слева) или right (справа)")
 
 
-def _parse_access_mode(raw: str) -> str:
+def _parse_stt_mode(raw: str) -> str:
     low = raw.strip().lower()
-    if low in ("owner_only", "owner", "хозяин", "только_хозяин", "только хозяин"):
-        return "owner_only"
-    if low in ("everyone", "all", "все", "всех"):
-        return "everyone"
-    raise ValueError("допустимо: owner_only (только хозяин) или everyone (все)")
+    if low in ("auto_smart", "smart", "умный", "авто"):
+        return "auto_smart"
+    if low in ("toggle", "manual", "ручной"):
+        return "toggle"
+    if low in ("fast", "быстрый"):
+        return "fast"
+    raise ValueError("допустимо: auto_smart, toggle, fast")
 
 
 AGENT_SETTING_SPECS: dict[str, dict[str, Any]] = {
     "assistant_name": {"label": "Имя помощницы", "parser": _parse_name, "hint": "текст"},
+    "aura_tag": {"label": "Общий тег (бабл + ТГ)", "parser": _parse_prefix_text, "hint": "текст"},
     "wedding_pet_name": {"label": "Ласковое обращение (Свадьба)", "parser": _parse_name, "hint": WEDDING_DEFAULT_PET_NAME},
     "voice_volume": {"label": "Громкость голоса", "parser": _make_int_range(0, 100), "hint": "0..100"},
     "muted": {"label": "Режим без звука", "parser": _parse_bool, "hint": "вкл/выкл"},
     "rvc_pitch": {"label": "Тон RVC", "parser": _make_int_range(-12, 12), "hint": "-12..12"},
     "emotion_fx": {"label": "Аудио-эффекты эмоций", "parser": _parse_bool, "hint": "вкл/выкл"},
     "wake_word_enabled": {"label": "Отклик по имени", "parser": _parse_bool, "hint": "вкл/выкл"},
+    "stt_mode": {"label": "Режим микрофона", "parser": _parse_stt_mode, "hint": "auto_smart/toggle/fast"},
     "music_volume": {"label": "Громкость музыки", "parser": _make_int_range(0, 100), "hint": "0..100"},
     "yt_player": {"label": "Плеер YouTube", "parser": _parse_yt_player, "hint": "browser/ffplay/mpv"},
-    "sc_player": {"label": "Плеер SoundCloud", "parser": _parse_sc_player, "hint": "auto/mpv/ffplay/browser"},
+    "sc_player": {"label": "Плеер SoundCloud", "parser": _parse_sc_player, "hint": "auto/mpv/ffplay/chromium/browser"},
+    "sc_likes_mode": {"label": "Избранное SoundCloud", "parser": _parse_sc_likes_mode, "hint": "auto/ytdlp/chromium"},
+    "sc_username": {"label": "Профиль SoundCloud", "parser": _parse_prefix_text, "hint": "ник или URL"},
     "memory_slot": {"label": "Ячейка памяти", "parser": _make_int_range(1, 3), "hint": "1..3"},
     "yt_audio_only": {"label": "YouTube только звук", "parser": _parse_bool, "hint": "вкл/выкл"},
     "yt_window_size": {"label": "Размер окна YouTube", "parser": _parse_win_size, "hint": "640x360"},
@@ -192,7 +229,8 @@ AGENT_SETTING_SPECS: dict[str, dict[str, Any]] = {
     "tg_enabled": {"label": "Доступ к Telegram", "parser": _parse_bool, "hint": "вкл/выкл"},
     "tg_auto": {"label": "Автономная отправка в ТГ", "parser": _parse_bool, "hint": "вкл/выкл"},
     "tg_prefix": {"label": "Подпись в ТГ", "parser": _parse_bool, "hint": "вкл/выкл"},
-    "tg_prefix_text": {"label": "Текст подписи в ТГ", "parser": _parse_prefix_text, "hint": "текст"},
+    "tg_prefix_text": {"label": "Общий тег (бабл + ТГ)", "parser": _parse_prefix_text, "target_key": "aura_tag", "hint": "текст"},
+    "tg_mute_audio": {"label": "Тихий Telegram в Chromium", "parser": _parse_bool, "hint": "вкл/выкл"},
     "tg_history_limit": {"label": "Лимит истории ТГ", "parser": _make_int_range(5, 30), "hint": "5..30"},
     "chat_duration_min": {"label": "Длительность чата ТГ (мин)", "parser": _make_int_range(2, 30), "hint": "2..30"},
     "memory_enabled": {"label": "Долгосрочная память", "parser": _parse_bool, "hint": "вкл/выкл"},
@@ -217,6 +255,8 @@ AGENT_SETTING_SPECS: dict[str, dict[str, Any]] = {
 _KEY_ALIASES: dict[str, str] = {
     "имя": "assistant_name",
     "name": "assistant_name",
+    "тег": "aura_tag",
+    "подпись": "aura_tag",
     "обращение": "wedding_pet_name",
     "громкость_голоса": "voice_volume",
     "без_звука": "muted",
@@ -224,6 +264,10 @@ _KEY_ALIASES: dict[str, str] = {
     "громкость": "music_volume",
     "громкость_музыки": "music_volume",
     "плеер": "yt_player",
+    "вид_ск": "sc_player",
+    "режим_ск": "sc_player",
+    "плеер_ск": "sc_player",
+    "избранное_ск": "sc_likes_mode",
     "только_звук": "yt_audio_only",
     "наблюдение": "watch_mode",
     "задержка_скрина": "delayed_screen_sec",
@@ -234,6 +278,7 @@ _KEY_ALIASES: dict[str, str] = {
     "сторона_окна": "long_text_side",
     "автоскрытие": "bubble_autohide_sec",
     "отклик_по_имени": "wake_word_enabled",
+    "микрофон": "stt_mode",
 }
 
 
@@ -268,7 +313,10 @@ def apply_agent_setting(raw_key: str, raw_value: str) -> tuple[bool, str, str | 
 
     target_key = spec.get("target_key", norm)
     final_val = spec["transform"](parsed) if "transform" in spec else parsed
-    update_settings(**{target_key: final_val})
+    if target_key == "aura_tag":
+        update_settings(aura_tag=final_val, tg_prefix_text=final_val)
+    else:
+        update_settings(**{target_key: final_val})
 
     shown = f"{parsed} сек" if norm == "bubble_autohide_sec" else (
         ("вкл" if parsed else "выкл") if isinstance(parsed, bool) else str(parsed)

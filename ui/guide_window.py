@@ -2,10 +2,12 @@
 
 from html import escape
 
+from PyQt6.QtGui import QColor
 from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, Qt
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QFrame,
+    QGraphicsDropShadowEffect,
     QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
@@ -43,11 +45,16 @@ QLabel#SideBrand {{
     padding: 4px 8px;
 }}
 QLabel#SideSection {{
-    font-size: 10.5px;
-    font-weight: 600;
-    color: #8E8E93;
-    padding: 8px 10px 2px 10px;
-    letter-spacing: 0.5px;
+    font-size: 12px;
+    font-weight: 800;
+    color: #FFB3D9;
+    background-color: rgba(255, 111, 168, 24);
+    border: 1px solid rgba(255, 142, 192, 85);
+    border-radius: 7px;
+    padding: 5px 10px;
+    margin-top: 6px;
+    margin-bottom: 3px;
+    letter-spacing: 0.8px;
 }}
 QLabel#TopNotice {{
     background-color: rgba(255, 111, 168, 36);
@@ -270,8 +277,9 @@ class GuideWindow(QWidget):
         self._nav_lay.setContentsMargins(0, 2, 2, 4)
         self._nav_lay.setSpacing(3)
 
-        base_sec = QLabel("ОСНОВНОЕ")
+        base_sec = QLabel("✦ ОСНОВНОЕ")
         base_sec.setObjectName("SideSection")
+        _g_eff1 = QGraphicsDropShadowEffect(base_sec); _g_eff1.setBlurRadius(14.0); _g_eff1.setOffset(0, 0); _g_eff1.setColor(QColor(255, 111, 168, 130)); base_sec.setGraphicsEffect(_g_eff1)
         self._nav_lay.addWidget(base_sec)
 
         base_topics = [
@@ -280,12 +288,15 @@ class GuideWindow(QWidget):
             ("step4", "3. Кнопки и команды", self._build_step4_page()),
             ("requests", "4. О чём её можно попросить", self._build_requests_page()),
             ("step5", "5. Свои модули (+)", self._build_custom_dev_page()),
+            ("api_vision", "6. API, Vision и файлы", self._build_api_vision_page()),
+            ("jarvis", "7. JARVIS 5.9.1", self._build_jarvis_page()),
         ]
         for idx, (tid, title, page) in enumerate(base_topics):
             self._append_nav_topic(tid, title, page, checked=(idx == 0))
 
-        self._mod_sec_lbl = QLabel("АКТИВНЫЕ МОДУЛИ")
+        self._mod_sec_lbl = QLabel("✦ АКТИВНЫЕ МОДУЛИ")
         self._mod_sec_lbl.setObjectName("SideSection")
+        _g_eff2 = QGraphicsDropShadowEffect(self._mod_sec_lbl); _g_eff2.setBlurRadius(14.0); _g_eff2.setOffset(0, 0); _g_eff2.setColor(QColor(255, 111, 168, 130)); self._mod_sec_lbl.setGraphicsEffect(_g_eff2)
         self._nav_lay.addWidget(self._mod_sec_lbl)
 
         self._nav_lay.addStretch()
@@ -516,6 +527,15 @@ class GuideWindow(QWidget):
                 "<b>Только хозяин</b> (не реагирует на <code>//выкл</code> и <code>//статистика</code> от других) или <b>Все собеседники</b>.<br>"
                 "Любые модули подключаются в <b>Настройки → Модули</b> (а свои — через кнопку <b>+</b>) и сами появляются в левом списке этой инструкции.",
             ),
+            _make_card(
+                "Шаг 5. Подключение SoundCloud (лайки и музыка)",
+                "Есть два удобных способа, чтобы Аура видела твои треки и Избранное в SoundCloud:<br>"
+                "• <b>Быстрый (без входа):</b> в окне приветствия или в <b>Настройки → SoundCloud</b> вставь ссылку на свой профиль "
+                "(например <code>https://soundcloud.com/твой_ник</code>) — она сразу увидит все твои публичные лайки.<br>"
+                "• <b>Полный доступ (через Chromium):</b> в <b>Настройки → SoundCloud</b> нажми "
+                "<b>«Войти в аккаунт SoundCloud во встроенном Chromium»</b> и залогинься один раз — после этого Аура сможет включать "
+                "любые треки, лайки и плейлисты прямо из твоего аккаунта по обычной просьбе.",
+            ),
         ]
         return _wrap_topic_page("1. Первый запуск", cards)
 
@@ -557,6 +577,7 @@ class GuideWindow(QWidget):
             ),
             _make_card(
                 "Полезные команды в чате",
+                "• <code>//хелп</code> — вывести полный список вообще всех команд (без ИИ).<br>"
                 "• <code>//выкл</code> — попрощаться и закрыть программу.<br>"
                 "• <code>//стоп</code> — остановить музыку и выйти из режима общения в Telegram.<br>"
                 "• <code>//статистика</code> — развёрнутый итог диалога.<br>"
@@ -649,3 +670,58 @@ class GuideWindow(QWidget):
             ),
         ]
         return _wrap_topic_page("5. Свои модули (+)", cards)
+
+    def _build_api_vision_page(self) -> QWidget:
+        cards = [
+            _make_card(
+                "Разделение на текстовую LLM и отдельную Vision-модель",
+                "В <b>Настройки → Модули → Базовый движок</b> (при выборе <b>LLM по API</b> или <b>Локальная LLM</b>) можно включить "
+                "<b>Отдельную Vision-модель для скриншотов и фото</b>:<br>"
+                "• <b>Экономия бюджета:</b> обычную переписку ведёт дешёвая текстовая модель (например DeepSeek API или локальная Ollama), "
+                "а при отправке скриншота или картинки автоматически подключается Vision-модель (например <code>gemini-2.5-flash</code> или <code>gpt-4o-mini</code>).<br>"
+                "• <b>Единый характер и память:</b> обе модели получают один и тот же системный промпт и общую историю диалога.<br>"
+                "• <b>Чистая история:</b> после ответа Vision-модели в <code>history</code> сохраняется только её текстовый ответ (без тяжёлой картинки в base64) — дальше снова работает дешёвая текстовая модель.",
+            ),
+            _make_card(
+                "Перетаскивание файлов (Drag & Drop) прямо на Ауру",
+                "Просто перетащи любой файл (код, текст, JSON, фото/скриншот) мышкой прямо на персонажа или панель чата:<br>"
+                "• Слева от бабла Ауры появится <b>значок документа/картинки</b>.<br>"
+                "• Наведи курсор на значок — появится <b>красный крестик ✕</b>, чтобы открепить файл.<br>"
+                "• Напиши вопрос и нажми Enter: картинки уйдут в Vision-модель, а текстовые/кодовые файлы аккуратно прочитаются и передадутся в диалог.",
+            ),
+            _make_card(
+                "Запуск приложений, закрытие YouTube и перебивание голосом",
+                "• <b>Приложения:</b> скажи или напиши <i>«открой дискорд»</i>, <i>«открой стим»</i>, <i>«открой обсидиан»</i>, <i>«открой калькулятор»</i> — она запустит программу на Windows и Linux.<br>"
+                "• <b>Мини-окно YouTube:</b> фраза <i>«закрой ютуб»</i> или <i>«закрой видео»</i> сразу закрывает открытое АУРОЙ окно mpv/ffplay.<br>"
+                "• <b>Перебивание голосом:</b> если включён отклик по имени, просто скажи <i>«Аура»</i> (или нажми на микрофон) — она мгновенно замолчит и начнёт слушать.",
+            ),
+            _make_card(
+                "Автоподключение VOXRA Studio (Голос)",
+                "В <b>Настройки → Голос → Способ озвучки</b> выбери <b>VOXRA Studio (автозапуск в фоне + авто-API)</b> и укажи папку VOXRA.<br>"
+                "AURA сама прочитает порт и API-ключ из <code>VOXRA/data/settings.json</code>, запустит сервер в фоне без окна студии (<code>--headless-api</code>) и остановит его при выходе.",
+            ),
+        ]
+        return _wrap_topic_page("6. API, Vision и файлы", cards)
+
+    def _build_jarvis_page(self) -> QWidget:
+        cards = [
+            _make_card(
+                "Система, ОС, Workspaces и Безопасный Shell",
+                "• <b>Shell-агент:</b> выполнение команд bash/PowerShell с подтверждением «да/нет» для опасных действий и защитой ОС.<br>"
+                "• <b>Управление ПК:</b> «яркость 70%», «переключи звук», «заблокируй экран», «выключи ПК через 60 минут», «отмени выключение».<br>"
+                "• <b>Workspaces:</b> «режим кода», «режим игры», «режим фокуса» — запуск нужных программ и музыки одной фразой.<br>"
+                "• <b>Загрузки и Аномалии:</b> «разбери загрузки (и удали дубли)», фоновый контроль перегрева CPU/RAM (>90%) и заряда батареи.",
+            ),
+            _make_card(
+                "Dev Co-Pilot и Документы (PDF / DOCX / XLSX / CSV)",
+                "• <b>Git / GitHub / Логи / Код:</b> Watch-режим на логи, «посмотри git diff», «сделай коммит и пуш», поиск по всем проектам, ревью кода из буфера, «какие порты заняты», «подними туннель на порт 8000».<br>"
+                "• <b>Документы:</b> просто перетащи PDF, DOCX, XLSX или CSV на персонажа — Аура прочитает его целиком.",
+            ),
+            _make_card(
+                "Проактивный мозг, Память, Голос, Экран и Удалёнка",
+                "• <b>День и память:</b> «брифинг», «что я делал сегодня?», «выгрузи итоги дня в обсидиан», Cron-расписание, семантический поиск по памяти + Obsidian, Agent Loop и песочница своих [SYS_CMD] инструментов.<br>"
+                "• <b>Голос и зрение:</b> локальный <code>faster-whisper</code>, «включи голосовой звонок» (Hands-Free), авто-тишина при созвонах, «скрин области», «ocr области», «переведи область», суммаризатор YouTube/статей.<br>"
+                "• <b>Коммуникации и HUD:</b> «проверь календарь», «проверь почту», стили Telegram по контактам, группы/автоответ без спроса, «включи hud» (JARVIS HUD-виджет) и Telegram-бот с командами на русском <code>//хелп</code> (все команды без ИИ), <code>//скрин</code>, <code>//статус</code>, <code>//пауза</code>, <code>//файл</code>, <code>//выкл</code> (отвечает прямо в тот же чат или группу).",
+            ),
+        ]
+        return _wrap_topic_page("7. JARVIS 5.9.1", cards)

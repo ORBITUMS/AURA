@@ -37,6 +37,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QListView,
     QDialog,
+    QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
@@ -51,7 +52,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from config import APP_VERSION, CREDITS_COMPANIES, SPRITES_DIR
+from config import APP_VERSION, AURA_TAG_STYLES, CREDITS_COMPANIES, SPRITES_DIR
 from core.module_manager import (
     PC_TOOL_LABELS,
     detect_pc_capabilities,
@@ -61,9 +62,13 @@ from core.module_manager import (
     mark_setup_completed,
     set_assistant_name,
     set_base_module,
+    is_module_enabled,
+    set_module_enabled,
     set_pc_tools,
 )
-from core.settings import get_access_mode, load_settings, update_settings
+from core.settings import get_access_mode, get_aura_tag, load_settings, set_aura_tag, update_settings
+from modules.obsidian_sync import get_obsidian_config, save_obsidian_config
+from modules.voxra_bridge import detect_voxra_dir, sync_voxra_api_settings
 
 _FONT_STACK = "'SF Pro Text', 'Segoe UI', -apple-system, 'Inter', 'Ubuntu', sans-serif"
 
@@ -422,7 +427,8 @@ class PinkParticleProgressBar(QWidget):
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self._tick_timer = QTimer(self)
-        self._tick_timer.setInterval(33)
+        self._tick_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._tick_timer.setInterval(36)
         self._tick_timer.timeout.connect(self._step_particles)
         self._tick_timer.start()
 
@@ -557,6 +563,7 @@ class PinkParticleSlider(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._pt_timer = QTimer(self)
+        self._pt_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._pt_timer.setInterval(36)
         self._pt_timer.timeout.connect(self._step_particles)
         # Запускаем таймер только при наведении/перетаскивании/живых частицах — 0% нагрузки в простое
@@ -857,7 +864,8 @@ class _PixelComboListView(QListView):
         self.setViewportMargins(13, 8, 13, 8)
 
         self._hi_timer = QTimer(self)
-        self._hi_timer.setInterval(16)
+        self._hi_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._hi_timer.setInterval(20)
         self._hi_timer.timeout.connect(self._step_highlight)
 
     def set_frame_colors(
@@ -1697,10 +1705,12 @@ class SetupWizard(QDialog):
     # --- Шаг 1: Выбор ядра ИИ и голоса (idea.png на фоне) ---
 
     def _build_engine_page(self) -> QWidget:
+        from modules.api_llm import load_custom_api_config
+
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(11)
+        lay.setSpacing(10)
 
         badge = QLabel("ШАГ 2 ИЗ 6  •  ЯДРО И ГОЛОС")
         badge.setObjectName("StepBadge")
@@ -1710,6 +1720,14 @@ class SetupWizard(QDialog):
         title.setObjectName("Title")
         lay.addWidget(title)
 
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body_w = QWidget()
+        body_lay = QVBoxLayout(body_w)
+        body_lay.setContentsMargins(0, 0, 4, 0)
+        body_lay.setSpacing(10)
+
+        cfg = load_custom_api_config()
         cur_base = get_base_module()
         self._engine_group = QButtonGroup(self)
         self._engine_group.setExclusive(True)
@@ -1726,6 +1744,33 @@ class SetupWizard(QDialog):
         self.rb_eng_ds = QRadioButton("DeepSeek Web (бесплатно через Chromium)")
         self.rb_eng_local = QRadioButton("Локальная LLM (Ollama / LM Studio на своём ПК)")
         self.rb_eng_api = QRadioButton("LLM по API (OpenAI / OpenRouter / Groq / свой сервер)")
+
+        self._wiz_local_llm_box = CollapsibleSubBlock(expanded=(cur_base == "local_llm"), parent=self)
+        loc_row = QHBoxLayout()
+        loc_row.setSpacing(6)
+        self.wiz_local_url = QLineEdit(cfg.local_llm_url)
+        self.wiz_local_url.setPlaceholderText("URL: http://localhost:11434/v1")
+        self.wiz_local_model = QLineEdit(cfg.local_llm_model)
+        self.wiz_local_model.setPlaceholderText("Модель (llama3.2 / qwen2.5)")
+        loc_row.addWidget(self.wiz_local_url, stretch=2)
+        loc_row.addWidget(self.wiz_local_model, stretch=1)
+        self._wiz_local_llm_box.content_layout.addLayout(loc_row)
+
+        self._wiz_api_llm_box = CollapsibleSubBlock(expanded=(cur_base == "api_llm"), parent=self)
+        api_r1 = QHBoxLayout()
+        api_r1.setSpacing(6)
+        self.wiz_api_url = QLineEdit(cfg.llm_url)
+        self.wiz_api_url.setPlaceholderText("API URL (https://api.openai.com/v1)")
+        self.wiz_api_model = QLineEdit(cfg.llm_model)
+        self.wiz_api_model.setPlaceholderText("Модель (gpt-4o-mini)")
+        api_r1.addWidget(self.wiz_api_url, stretch=2)
+        api_r1.addWidget(self.wiz_api_model, stretch=1)
+        self._wiz_api_llm_box.content_layout.addLayout(api_r1)
+        self.wiz_api_key = QLineEdit(cfg.llm_api_key)
+        self.wiz_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.wiz_api_key.setPlaceholderText("API-ключ (sk-...)")
+        self._wiz_api_llm_box.content_layout.addWidget(self.wiz_api_key)
+
         for rb, eid in (
             (self.rb_eng_ds, "deepseek_web"),
             (self.rb_eng_local, "local_llm"),
@@ -1734,7 +1779,15 @@ class SetupWizard(QDialog):
             rb.setChecked(cur_base == eid)
             self._engine_group.addButton(rb)
             l_lay.addWidget(rb)
-        lay.addWidget(llm_card)
+            if eid == "local_llm":
+                l_lay.addWidget(self._wiz_local_llm_box)
+            elif eid == "api_llm":
+                l_lay.addWidget(self._wiz_api_llm_box)
+
+        self.rb_eng_ds.toggled.connect(lambda ch: ch and (self._wiz_local_llm_box.set_expanded(False, True), self._wiz_api_llm_box.set_expanded(False, True)))
+        self.rb_eng_local.toggled.connect(lambda ch: self._wiz_local_llm_box.set_expanded(bool(ch), True))
+        self.rb_eng_api.toggled.connect(lambda ch: self._wiz_api_llm_box.set_expanded(bool(ch), True))
+        body_lay.addWidget(llm_card)
 
         cur_voice = str(load_settings().get("voice_engine_mode", "local") or "local").lower()
         self._voice_group = QButtonGroup(self)
@@ -1750,21 +1803,61 @@ class SetupWizard(QDialog):
         v_lay.addWidget(v_hdr)
 
         self.rb_voice_local = QRadioButton("Локальный синтез (Silero TTS + RVC v2 офлайн)")
-        self.rb_voice_api = QRadioButton("Голос по API (OpenAI-совместимый TTS API)")
-        self.rb_voice_local.setChecked(cur_voice != "api")
+        self.rb_voice_voxra = QRadioButton("VOXRA Studio (автозапуск в фоне + автоподхват API)")
+        self.rb_voice_api = QRadioButton("Свой внешний TTS API (OpenAI-совместимый)")
+        self.rb_voice_local.setChecked(cur_voice not in ("api", "voxra"))
+        self.rb_voice_voxra.setChecked(cur_voice == "voxra")
         self.rb_voice_api.setChecked(cur_voice == "api")
         self._voice_group.addButton(self.rb_voice_local)
+        self._voice_group.addButton(self.rb_voice_voxra)
         self._voice_group.addButton(self.rb_voice_api)
+
+        det_vx = detect_voxra_dir()
+        self._wiz_voxra_box = CollapsibleSubBlock(expanded=(cur_voice == "voxra"), parent=self)
+        vx_row = QHBoxLayout()
+        vx_row.setSpacing(6)
+        self.wiz_voxra_dir = QLineEdit(str(det_vx) if det_vx else str(load_settings().get("voxra_dir", "") or ""))
+        self.wiz_voxra_dir.setPlaceholderText("Путь к папке VOXRA (например /home/user/Work/Me/VOXRA)")
+        pick_vx = QPushButton("Выбрать…")
+        pick_vx.setObjectName("MacSecondary")
+        pick_vx.setCursor(Qt.CursorShape.PointingHandCursor)
+        pick_vx.clicked.connect(self._pick_wizard_voxra_dir)
+        vx_row.addWidget(self.wiz_voxra_dir, stretch=1)
+        vx_row.addWidget(pick_vx)
+        self._wiz_voxra_box.content_layout.addLayout(vx_row)
+
+        self._wiz_vapi_box = CollapsibleSubBlock(expanded=(cur_voice == "api"), parent=self)
+        self.wiz_vapi_url = QLineEdit(cfg.voice_url)
+        self.wiz_vapi_url.setPlaceholderText("TTS API URL (https://api.openai.com/v1/audio/speech)")
+        self._wiz_vapi_box.content_layout.addWidget(self.wiz_vapi_url)
+        va_r2 = QHBoxLayout()
+        va_r2.setSpacing(6)
+        self.wiz_vapi_key = QLineEdit(cfg.voice_api_key)
+        self.wiz_vapi_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.wiz_vapi_key.setPlaceholderText("API-ключ голоса")
+        self.wiz_vapi_model = QLineEdit(cfg.voice_model or "tts-1")
+        self.wiz_vapi_model.setPlaceholderText("tts-1")
+        self.wiz_vapi_name = QLineEdit(cfg.voice_name or "nova")
+        self.wiz_vapi_name.setPlaceholderText("Голос")
+        va_r2.addWidget(self.wiz_vapi_key, stretch=2)
+        va_r2.addWidget(self.wiz_vapi_model, stretch=1)
+        va_r2.addWidget(self.wiz_vapi_name, stretch=1)
+        self._wiz_vapi_box.content_layout.addLayout(va_r2)
+
         v_lay.addWidget(self.rb_voice_local)
+        v_lay.addWidget(self.rb_voice_voxra)
+        v_lay.addWidget(self._wiz_voxra_box)
         v_lay.addWidget(self.rb_voice_api)
+        v_lay.addWidget(self._wiz_vapi_box)
 
-        v_hint = QLabel("Ключи и URL для API или локальной LLM можно задать позже в Настройки → Модули / Голос.")
-        v_hint.setObjectName("Hint")
-        v_hint.setWordWrap(True)
-        v_lay.addWidget(v_hint)
-        lay.addWidget(v_card)
+        self.rb_voice_local.toggled.connect(lambda ch: ch and (self._wiz_voxra_box.set_expanded(False, True), self._wiz_vapi_box.set_expanded(False, True)))
+        self.rb_voice_voxra.toggled.connect(lambda ch: self._wiz_voxra_box.set_expanded(bool(ch), True))
+        self.rb_voice_api.toggled.connect(lambda ch: self._wiz_vapi_box.set_expanded(bool(ch), True))
 
-        lay.addStretch()
+        body_lay.addWidget(v_card)
+        body_lay.addStretch()
+        scroll.setWidget(body_w)
+        lay.addWidget(scroll, stretch=1)
 
         nav = QHBoxLayout()
         back_btn = QPushButton("← Назад")
@@ -1780,6 +1873,11 @@ class SetupWizard(QDialog):
         nav.addWidget(next_btn)
         lay.addLayout(nav)
         return page
+
+    def _pick_wizard_voxra_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Выбери папку проекта VOXRA")
+        if d:
+            self.wiz_voxra_dir.setText(d)
 
     # --- Шаг 1: Имя помощницы (happy.png на фоне) ---
 
@@ -1819,11 +1917,49 @@ class SetupWizard(QDialog):
         self.name_input.setMaxLength(30)
         c_lay.addWidget(self.name_input)
 
-        hint = QLabel("Позже его всегда можно поменять в настройках или просто попросить меня в чате.")
+        hint = QLabel("Позже имя и тег всегда можно поменять в Общих настройках или попросить меня в чате.")
         hint.setObjectName("Hint")
         hint.setWordWrap(True)
         c_lay.addWidget(hint)
         lay.addWidget(card)
+
+        tag_card = QFrame()
+        tag_card.setObjectName("Card")
+        tc_lay = QVBoxLayout(tag_card)
+        tc_lay.setContentsMargins(16, 12, 16, 12)
+        tc_lay.setSpacing(7)
+
+        t_lbl = QLabel("Общий тег (над окном ответа и в Telegram)")
+        t_lbl.setObjectName("Section")
+        tc_lay.addWidget(t_lbl)
+
+        self.tag_preset_cb = PinkComboBox(self)
+        cur_tag = get_aura_tag()
+        for st in AURA_TAG_STYLES:
+            self.tag_preset_cb.addItem(st, st)
+        self.tag_preset_cb.currentIndexChanged.connect(
+            lambda _i: self.tag_input.setText(str(self.tag_preset_cb.currentData() or ""))
+        )
+        tc_lay.addWidget(self.tag_preset_cb)
+
+        self.tag_input = QLineEdit(cur_tag)
+        self.tag_input.setPlaceholderText("Например: ~-~「Aura」-~-")
+        self.tag_input.setMaxLength(40)
+        tc_lay.addWidget(self.tag_input)
+
+        t_hint = QLabel("Один и тот же тег отображается над баблом Ауры и может использоваться как подпись в Telegram.")
+        t_hint.setObjectName("Hint")
+        t_hint.setWordWrap(True)
+        tc_lay.addWidget(t_hint)
+
+        tgp_row = QHBoxLayout()
+        tgp_lbl = QLabel("Подписывать сообщения в Telegram этим тегом")
+        tgp_lbl.setStyleSheet("font-size: 12.5px; color: #F5F5F7;")
+        self.wiz_tg_prefix_switch = MacToggleSwitch(checked=bool(load_settings().get("tg_prefix", False)))
+        tgp_row.addWidget(tgp_lbl, stretch=1)
+        tgp_row.addWidget(self.wiz_tg_prefix_switch)
+        tc_lay.addLayout(tgp_row)
+        lay.addWidget(tag_card)
 
         lay.addStretch()
 
@@ -2163,6 +2299,61 @@ class SetupWizard(QDialog):
         sk_lay.addWidget(self.sakura_switch)
         lay.addWidget(sak_card)
 
+        obs_card = QFrame()
+        obs_card.setObjectName("Card")
+        ob_outer = QVBoxLayout(obs_card)
+        ob_outer.setContentsMargins(16, 12, 16, 12)
+        ob_outer.setSpacing(8)
+        ob_row = QHBoxLayout()
+        ob_lbl = QLabel("Ты пользуешься Obsidian? (подключить модуль заметок)")
+        ob_lbl.setStyleSheet("font-size: 12.5px; color: #F5F5F7;")
+        self.obsidian_switch = MacToggleSwitch(checked=is_module_enabled("obsidian_sync"))
+        ob_row.addWidget(ob_lbl, stretch=1)
+        ob_row.addWidget(self.obsidian_switch)
+        ob_outer.addLayout(ob_row)
+
+        self._wiz_obs_box = CollapsibleSubBlock(expanded=self.obsidian_switch.isChecked(), parent=self)
+        ov_row = QHBoxLayout()
+        ov_row.setSpacing(6)
+        obs_cfg = get_obsidian_config()
+        self.wiz_obs_vault = QLineEdit(obs_cfg.get("vault_path", ""))
+        self.wiz_obs_vault.setPlaceholderText("Путь к папке Obsidian Vault (можно указать позже)")
+        pick_ob = QPushButton("Выбрать…")
+        pick_ob.setObjectName("MacSecondary")
+        pick_ob.setCursor(Qt.CursorShape.PointingHandCursor)
+        pick_ob.clicked.connect(self._pick_wizard_obsidian_vault)
+        ov_row.addWidget(self.wiz_obs_vault, stretch=1)
+        ov_row.addWidget(pick_ob)
+        self._wiz_obs_box.content_layout.addLayout(ov_row)
+        self.obsidian_switch.toggled.connect(lambda ch: self._wiz_obs_box.set_expanded(bool(ch), animated=True))
+        ob_outer.addWidget(self._wiz_obs_box)
+        lay.addWidget(obs_card)
+
+        sc_card = QFrame()
+        sc_card.setObjectName("Card")
+        sc_outer = QVBoxLayout(sc_card)
+        sc_outer.setContentsMargins(16, 12, 16, 12)
+        sc_outer.setSpacing(8)
+        sc_row = QHBoxLayout()
+        sc_lbl = QLabel("Ты слушаешь музыку в SoundCloud? (подключить профиль)")
+        sc_lbl.setStyleSheet("font-size: 12.5px; color: #F5F5F7;")
+        self.wiz_sc_switch = MacToggleSwitch(checked=is_module_enabled("soundcloud"))
+        sc_row.addWidget(sc_lbl, stretch=1)
+        sc_row.addWidget(self.wiz_sc_switch)
+        sc_outer.addLayout(sc_row)
+
+        self._wiz_sc_box = CollapsibleSubBlock(expanded=self.wiz_sc_switch.isChecked(), parent=self)
+        self.wiz_sc_profile = QLineEdit(str(load_settings().get("sc_username", "") or ""))
+        self.wiz_sc_profile.setPlaceholderText("Ссылка на профиль SoundCloud (https://soundcloud.com/твой_ник) или просто ник")
+        self._wiz_sc_box.content_layout.addWidget(self.wiz_sc_profile)
+        sc_hint = QLabel("Аура сразу увидит твои лайки и плейлисты! Также позже можно войти через Chromium в Настройках → SoundCloud.")
+        sc_hint.setObjectName("Hint")
+        sc_hint.setWordWrap(True)
+        self._wiz_sc_box.content_layout.addWidget(sc_hint)
+        self.wiz_sc_switch.toggled.connect(lambda ch: self._wiz_sc_box.set_expanded(bool(ch), animated=True))
+        sc_outer.addWidget(self._wiz_sc_box)
+        lay.addWidget(sc_card)
+
         lay.addStretch()
 
         nav = QHBoxLayout()
@@ -2180,6 +2371,11 @@ class SetupWizard(QDialog):
         nav.addWidget(launch_btn)
         lay.addLayout(nav)
         return page
+
+    def _pick_wizard_obsidian_vault(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Выбери папку Obsidian Vault")
+        if d:
+            self.wiz_obs_vault.setText(d)
 
     def _refresh_summary(self) -> None:
         name = self.name_input.text().strip() or get_assistant_name()
@@ -2267,14 +2463,64 @@ class SetupWizard(QDialog):
         else:
             set_base_module("deepseek_web")
 
-        voice_mode = "api" if self.rb_voice_api.isChecked() else "local"
+        if hasattr(self, "tag_input"):
+            set_aura_tag(self.tag_input.text())
+        if hasattr(self, "rb_voice_voxra") and self.rb_voice_voxra.isChecked():
+            voice_mode = "voxra"
+        elif self.rb_voice_api.isChecked():
+            voice_mode = "api"
+        else:
+            voice_mode = "local"
         mode = "owner_only" if self.rb_owner_only.isChecked() else "everyone"
-        update_settings(
-            access_mode=mode,
-            voice_engine_mode=voice_mode,
-            owner_tg_name=self.owner_nick_input.text().strip(),
-            sakura_petals_enabled=bool(self.sakura_switch.isChecked()) if hasattr(self, "sakura_switch") else False,
-        )
+        from modules.api_llm import load_custom_api_config, save_custom_api_config
+        api_cfg = load_custom_api_config()
+        if hasattr(self, "wiz_local_url"):
+            api_cfg.local_llm_url = self.wiz_local_url.text().strip()
+            api_cfg.local_llm_model = self.wiz_local_model.text().strip()
+        if hasattr(self, "wiz_api_url"):
+            api_cfg.llm_url = self.wiz_api_url.text().strip()
+            api_cfg.llm_model = self.wiz_api_model.text().strip()
+            api_cfg.llm_api_key = self.wiz_api_key.text().strip()
+        if hasattr(self, "wiz_vapi_url") and voice_mode == "api":
+            api_cfg.voice_url = self.wiz_vapi_url.text().strip()
+            api_cfg.voice_api_key = self.wiz_vapi_key.text().strip()
+            api_cfg.voice_model = self.wiz_vapi_model.text().strip() or "tts-1"
+            api_cfg.voice_name = self.wiz_vapi_name.text().strip() or "nova"
+        save_custom_api_config(api_cfg)
+
+        extra_upd = {
+            "access_mode": mode,
+            "voice_engine_mode": voice_mode,
+            "voxra_autostart": (voice_mode == "voxra"),
+            "owner_tg_name": self.owner_nick_input.text().strip(),
+            "tg_prefix": bool(self.wiz_tg_prefix_switch.isChecked()) if hasattr(self, "wiz_tg_prefix_switch") else False,
+            "sakura_petals_enabled": bool(self.sakura_switch.isChecked()) if hasattr(self, "sakura_switch") else False,
+        }
+        if hasattr(self, "wiz_voxra_dir") and self.wiz_voxra_dir.text().strip():
+            extra_upd["voxra_dir"] = self.wiz_voxra_dir.text().strip()
+        if hasattr(self, "wiz_sc_switch"):
+            sc_on = bool(self.wiz_sc_switch.isChecked())
+            set_module_enabled("soundcloud", sc_on)
+            if sc_on and hasattr(self, "wiz_sc_profile") and self.wiz_sc_profile.text().strip():
+                extra_upd["sc_username"] = self.wiz_sc_profile.text().strip()
+        if not self._is_reconfigure:
+            # После мастера браузер показывается ОДИН раз для входа, затем сам переключится в скрытый режим
+            extra_upd["show_browser"] = True
+            extra_upd["browser_first_login_done"] = False
+        update_settings(**extra_upd)
+
+        if voice_mode == "voxra":
+            from pathlib import Path as _P
+            raw_vd = self.wiz_voxra_dir.text().strip() if hasattr(self, "wiz_voxra_dir") else ""
+            vdir = _P(raw_vd).expanduser() if raw_vd else detect_voxra_dir()
+            if vdir:
+                sync_voxra_api_settings(vdir, set_mode_voxra=True)
+
+        if hasattr(self, "obsidian_switch"):
+            obs_on = bool(self.obsidian_switch.isChecked())
+            set_module_enabled("obsidian_sync", obs_on)
+            if obs_on and hasattr(self, "wiz_obs_vault") and self.wiz_obs_vault.text().strip():
+                save_obsidian_config(vault_path=self.wiz_obs_vault.text().strip())
         tools = {tid: sw.isChecked() for tid, sw in self._tool_switches.items()}
         set_pc_tools(tools)
         mark_setup_completed()

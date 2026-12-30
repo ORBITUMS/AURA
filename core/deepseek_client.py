@@ -55,11 +55,13 @@ from core.settings import (
     apply_agent_setting,
     get_access_mode,
     is_owner_only_mode,
+    get_aura_tag,
     load_settings,
     update_settings,
 )
 from core.system_control import SystemController
 from core.telegram_web import TelegramWebClient
+from modules.soundcloud import SoundCloudWebClient, fetch_public_likes
 from modules.screen_control import ScreenController, is_mouse_available
 from modules.second_brain import SecondBrainManager
 from modules.api_llm import OpenAICompatibleLLMClient
@@ -140,8 +142,11 @@ _RE_NOTE_DONE = re.compile(r"\[NOTE_DONE:\s*#?(\d+)\s*\]", flags=re.IGNORECASE)
 _RE_NOTE_DEL = re.compile(r"\[NOTE_DEL:\s*#?(\d+)\s*\]", flags=re.IGNORECASE)
 _RE_NOTE_LIST = re.compile(r"\[NOTE_LIST(?::[^\]]*)?\]", flags=re.IGNORECASE)
 _RE_SYS_CMD = re.compile(r"\[SYS_CMD:\s*([^\]]+?)\s*\]", flags=re.IGNORECASE)
+_RE_PLAN_START = re.compile(r"\[PLAN_START:\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_PLAN_DONE = re.compile(r"\[PLAN_DONE:\s*#?(\d+)(?:\s*\|\s*([^\]]+?))?\s*\]", flags=re.DOTALL | re.IGNORECASE)
+_RE_TOOL_CREATE = re.compile(r"\[TOOL_CREATE:\s*([^|\]]+?)\s*\|\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
 _RE_CLEAN_TAGS = re.compile(
-    r"\[(?:TG_[A-Z_]+|SYS_CMD|MEM_(?:ADD|EDIT|DEL|GLOBAL_ADD|GLOBAL_DEL)|SET_OPT|TIMER_SET|NOTE_(?:ADD|DONE|DEL|LIST)|FILE_(?:FIND|READ|REPLACE|MOVE|WRITE)|DIR_CREATE|SELF_MOD_REQUEST|OBS_(?:ADD|READ|OPEN))(?::[^\]]*)?\]",
+    r"\[(?:TG_[A-Z_]+|SYS_CMD|MEM_(?:ADD|EDIT|DEL|GLOBAL_ADD|GLOBAL_DEL)|SET_OPT|TIMER_SET|NOTE_(?:ADD|DONE|DEL|LIST)|FILE_(?:FIND|READ|REPLACE|MOVE|WRITE)|DIR_CREATE|SELF_MOD_REQUEST|OBS_(?:ADD|READ|OPEN)|PLAN_(?:START|DONE)|TOOL_CREATE)(?::[^\]]*)?\]",
     flags=re.IGNORECASE,
 )
 _RE_SKIP = re.compile(r"^\s*\[?SKIP\]?\s*$", flags=re.IGNORECASE)
@@ -499,12 +504,14 @@ class DeepSeekClient:
         self.pending_stop_tg = False
         self.pending_shutdown = False
         self.pending_restart: str | None = None
+        self.pending_ui_action: str | None = None
         self.last_error_kind: str | None = None
 
         self._pw = None
         self._context = None
         self._page = None
         self._tg: TelegramWebClient | None = None
+        self._sc_web: SoundCloudWebClient | None = None
         self._sys = SystemController()
         self._screen_ctrl = ScreenController()
         self._second_brain = SecondBrainManager()
@@ -519,15 +526,16 @@ class DeepSeekClient:
         self._tg_inline_countdown = random.randint(TG_INLINE_MIN_MSGS, TG_INLINE_MAX_MSGS)
 
         settings = load_settings()
-        self.is_first_run = not CHAT_URL_FILE.exists() and "show_browser" not in settings
+        self._first_login_pending = not bool(settings.get("browser_first_login_done", False))
+        self.is_first_run = (not CHAT_URL_FILE.exists() and "show_browser" not in settings) or self._first_login_pending
         self.tg_enabled = bool(settings.get("tg_enabled", True))
         self.tg_auto = bool(settings.get("tg_auto", False))
         self.tg_prefix = bool(settings.get("tg_prefix", False))
-        self.tg_prefix_text = str(settings.get("tg_prefix_text", TG_PREFIX_TEXT))
+        self.tg_prefix_text = get_aura_tag()
         self.tg_history_limit = int(settings.get("tg_history_limit", TG_CHAT_HISTORY_LIMIT))
         self.memory_enabled = bool(settings.get("memory_enabled", True))
         self.remind_every = max(2, min(10, int(settings.get("remind_every", MEMORY_REMIND_EVERY))))
-        show_browser = True if self.is_first_run else bool(settings.get("show_browser", not HEADLESS))
+        show_browser = True if self._first_login_pending else bool(settings.get("show_browser", not HEADLESS))
         self._headless = not show_browser
 
     def set_interim_callback(self, cb: Callable[[str, str], None] | None) -> None:
@@ -585,7 +593,7 @@ class DeepSeekClient:
         clean = text.strip()
         if clean:
             self.tg_prefix_text = clean
-            update_settings(tg_prefix_text=self.tg_prefix_text)
+            update_settings(aura_tag=self.tg_prefix_text, tg_prefix_text=self.tg_prefix_text)
 
     def set_tg_history_limit(self, limit: int) -> None:
         self.tg_history_limit = max(5, min(30, int(limit)))
@@ -624,7 +632,7 @@ class DeepSeekClient:
             self.tg_auto = bool(value)
         elif key == "tg_prefix":
             self.tg_prefix = bool(value)
-        elif key == "tg_prefix_text":
+        elif key in ("tg_prefix_text", "aura_tag"):
             self.tg_prefix_text = str(value)
         elif key == "tg_history_limit":
             self.tg_history_limit = int(value)
@@ -646,6 +654,58 @@ class DeepSeekClient:
             self._sys.set_yt_cookies_browser(str(value))
 
     # --- Telegram прокси ---
+
+
+    def open_soundcloud(self) -> tuple[bool, str]:
+        if not self._ensure_browser_for_tg():
+            return False, "Браузер Chromium ещё не запущен."
+        if self._sc_web is None and self._context is not None:
+            self._sc_web = SoundCloudWebClient(self._context)
+        if not self._sc_web:
+            return False, "Клиент SoundCloud Chromium недоступен."
+        return self._sc_web.open_for_login()
+
+    def _get_sc_likes_tracks(self, limit: int = 30) -> tuple[bool, str, list[tuple[str, str]], str]:
+        """Возвращает (ok, err, [(title, url)], source: 'chromium'|'ytdlp')."""
+        s = load_settings()
+        likes_mode = str(s.get("sc_likes_mode", "auto") or "auto").strip().lower()
+        sc_user = str(s.get("sc_username", "") or "").strip()
+
+        def _try_chromium() -> tuple[bool, str, list[tuple[str, str]]]:
+            if not self._ensure_browser_for_tg():
+                return False, "Браузер Chromium не запущен.", []
+            if self._sc_web is None and self._context is not None:
+                self._sc_web = SoundCloudWebClient(self._context)
+            if not self._sc_web:
+                return False, "Клиент SoundCloud Chromium недоступен.", []
+            return self._sc_web.read_likes(limit=limit, bring_to_front=False)
+
+        if likes_mode == "chromium":
+            ok, err, tracks = _try_chromium()
+            return ok, err, tracks, "chromium"
+
+        if likes_mode == "ytdlp":
+            ok, err, tracks = fetch_public_likes(sc_user, limit=limit)
+            return ok, err, tracks, "ytdlp"
+
+        # auto: если выбран chromium-плеер или нет ника — пробуем Chromium, иначе yt-dlp с фоллбэком
+        if self._sys.sc_player == "chromium" or not sc_user:
+            ok, err, tracks = _try_chromium()
+            if ok:
+                return True, "OK", tracks, "chromium"
+            if sc_user:
+                ok2, err2, tracks2 = fetch_public_likes(sc_user, limit=limit)
+                if ok2:
+                    return True, "OK", tracks2, "ytdlp"
+            return False, err, [], "chromium"
+        else:
+            ok, err, tracks = fetch_public_likes(sc_user, limit=limit)
+            if ok:
+                return True, "OK", tracks, "ytdlp"
+            ok2, err2, tracks2 = _try_chromium()
+            if ok2:
+                return True, "OK", tracks2, "chromium"
+            return False, err, [], "ytdlp"
 
     def open_telegram(self) -> None:
         if self._tg:
@@ -676,7 +736,7 @@ class DeepSeekClient:
         clean = text.strip()
         if not self.tg_prefix or not clean:
             return clean
-        prefix = self.tg_prefix_text.strip()
+        prefix = get_aura_tag().strip()
         name_low = get_assistant_name().lower()
         if not prefix or clean.startswith(prefix) or clean.lower().startswith(("аура:", f"{name_low}:")):
             return clean
@@ -758,6 +818,24 @@ class DeepSeekClient:
     def switch_memory_slot(self, slot: int) -> tuple[str, str]:
         """Переключает ячейку памяти (1..3): сохраняет текущий чат и открывает чат целевой ячейки."""
         target_slot = max(1, min(3, int(slot)))
+        if self._using_api_engine():
+            llm = self._ensure_api_llm()
+            llm.save_slot_history()
+            update_settings(memory_slot=target_slot)
+            print(f"[Memory/API] Переключение на ячейку #{target_slot}")
+            has_hist = llm.load_slot_history(self._build_persona_prompt(), slot=target_slot)
+            self._msg_counter = 0
+            self._tg_msg_counter = 0
+            self._tg_rules_chat = None
+            self._second_brain.reset_buffer()
+            if has_hist:
+                last_u = llm.get_last_user_message()
+                tail = f" Последнее, о чём вы говорили: «{last_u}» — естественно упомяни это и спроси, доделали ли вы." if last_u else ""
+                prompt = f"Я переключился на ячейку памяти #{target_slot}. Тепло поздоровайся с возвращением!{tail}"
+            else:
+                prompt = f"Начали новый диалог в ячейке памяти #{target_slot}. Тепло поприветствуй меня в образе!"
+            return self.send_message(prompt, include_time=True, include_memory=has_hist, include_hints=False)
+
         self._save_chat_url()
         update_settings(memory_slot=target_slot)
         print(f"[Memory] Переключение на ячейку #{target_slot}")
@@ -777,6 +855,11 @@ class DeepSeekClient:
             time.sleep(0.8)
 
         self._disable_thinking_and_search(self._page)
+        if self._first_login_pending:
+            self._first_login_pending = False
+            update_settings(browser_first_login_done=True, show_browser=False)
+            print("[Browser] Первый вход выполнен — со следующего запуска Chromium будет скрыт в фоне.")
+
         self._msg_counter = 0
         self._tg_msg_counter = 0
         self._tg_rules_chat = None
@@ -807,6 +890,57 @@ class DeepSeekClient:
         if not resuming:
             self._rename_active_chat(f"Чат с {get_assistant_name()} {target_slot}")
         return emo, reply
+
+    @staticmethod
+    def _is_page_generating(page) -> bool:
+        """Проверяет, идёт ли ещё генерация ответа в DeepSeek Web (видна кнопка Stop или индикатор печати)."""
+        try:
+            return bool(
+                page.evaluate(
+                    """
+                    () => {
+                        const btns = document.querySelectorAll('div[role="button"], button');
+                        for (const b of btns) {
+                            const rect = b.getBoundingClientRect();
+                            if (rect.width < 10 || rect.height < 10) continue;
+                            const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                            const txt = (b.innerText || '').trim().toLowerCase();
+                            if (aria.includes('stop') || aria.includes('останов') || txt === 'stop' || txt === 'остановить') {
+                                return true;
+                            }
+                            // В DeepSeek кнопка Stop в правом нижнем углу поля ввода часто содержит квадратный <rect> в SVG
+                            if (rect.top > window.innerHeight * 0.55) {
+                                const svgRect = b.querySelector('svg rect');
+                                if (svgRect && !b.closest('.ds-markdown')) {
+                                    const rw = parseFloat(svgRect.getAttribute('width') || '0');
+                                    const rh = parseFloat(svgRect.getAttribute('height') || '0');
+                                    if (rw >= 6 && rh >= 6 && Math.abs(rw - rh) <= 3) return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    """
+                )
+            )
+        except Exception:
+            return False
+
+    @staticmethod
+    def _looks_incomplete_stream(text: str) -> bool:
+        """Защита от обрыва на '[H' или незакрытом теге эмоции/команды."""
+        s = (text or "").strip()
+        if len(s) < 6:
+            return True
+        if s.startswith("[") and "]" not in s:
+            return True
+        # Только тег эмоции без текста после него (например "[HAPPY]")
+        if re.fullmatch(r"\[[A-Za-z]+\]", s):
+            return True
+        # Незакрытая квадратная скобка в конце
+        if s.count("[") > s.count("]"):
+            return True
+        return False
 
     @staticmethod
     def _get_page_response_state(page) -> tuple[int, str]:
@@ -895,6 +1029,7 @@ class DeepSeekClient:
 
         self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
         self._tg = TelegramWebClient(self._context)
+        self._sc_web = SoundCloudWebClient(self._context)
 
     def _open_deepseek_page(self) -> tuple[bool, bool]:
         """Возвращает (resuming, textarea_ready). На headless ждём быстрее, чтобы не висеть 2 минуты."""
@@ -968,11 +1103,25 @@ class DeepSeekClient:
     def start(self) -> tuple[str, str]:
         if self._using_api_engine():
             llm = self._ensure_api_llm()
-            llm.reset_history(self._build_persona_prompt())
+            has_hist = llm.load_slot_history(self._build_persona_prompt())
             self._initialized = True
             if self.tg_enabled and is_module_enabled("telegram"):
                 self._ensure_browser_for_tg()
-            print(f"[LLM] Активно ядро: {llm.mode}")
+            print(f"[LLM] Активно ядро: {llm.mode} (история ячейки: {'восстановлена' if has_hist else 'новая'})")
+            if has_hist:
+                last_u = llm.get_last_user_message()
+                hint_last = (
+                    f" Пользователь в прошлый раз писал: «{last_u}» — коротко и естественно спроси, доделали ли вы это или как успехи."
+                    if last_u
+                    else ""
+                )
+                return self.send_message(
+                    f"[СИСТЕМА: Пользователь снова открыл AURA. Ты видишь прошлую историю диалога.{hint_last} "
+                    "Тепло поздоровайся с возвращением с учётом времени суток.]",
+                    include_time=True,
+                    include_memory=False,
+                    include_hints=False,
+                )
             return self.send_message(
                 "Поприветствуй меня коротко и тепло в образе с учётом времени суток.",
                 include_time=True,
@@ -1000,6 +1149,11 @@ class DeepSeekClient:
                 "Нажми «Открыть Chromium» ниже и проверь вкладку DeepSeek.",
             )
 
+        if self._first_login_pending:
+            self._first_login_pending = False
+            update_settings(browser_first_login_done=True, show_browser=False)
+            print("[Browser] Первый вход выполнен — со следующего запуска Chromium будет скрыт в фоне.")
+
         self._msg_counter = 0
         self._tg_msg_counter = 0
         self._tg_rules_chat = None
@@ -1022,7 +1176,7 @@ class DeepSeekClient:
                     except Exception:
                         pass
             llm = self._ensure_api_llm()
-            llm.reset_history(self._build_persona_prompt())
+            llm.reset_history(self._build_persona_prompt(), clear_file=True)
             self._msg_counter = 0
             return self.send_message(
                 "Начали новый диалог! Тепло поприветствуй меня в образе.",
@@ -1052,6 +1206,11 @@ class DeepSeekClient:
         time.sleep(1.0)
 
         self._disable_thinking_and_search(self._page)
+        if self._first_login_pending:
+            self._first_login_pending = False
+            update_settings(browser_first_login_done=True, show_browser=False)
+            print("[Browser] Первый вход выполнен — со следующего запуска Chromium будет скрыт в фоне.")
+
         self._msg_counter = 0
         self._tg_msg_counter = 0
         self._tg_rules_chat = None
@@ -1129,8 +1288,13 @@ class DeepSeekClient:
             has_new = (cur_count > before_count) or (bool(current) and current != before_last)
             if has_new:
                 if current and current == last_text:
-                    stable_ticks += 1
-                    if stable_ticks >= 3:
+                    still_gen = self._is_page_generating(self._page)
+                    incomplete = self._looks_incomplete_stream(current)
+                    if still_gen or incomplete:
+                        stable_ticks = 0
+                    else:
+                        stable_ticks += 1
+                    if stable_ticks >= 4:
                         return current
                 else:
                     last_text = current
@@ -1140,6 +1304,47 @@ class DeepSeekClient:
 
     def maybe_run_second_brain(self) -> tuple[bool, int]:
         if not self._second_brain.should_trigger() or self._aborted or self._cancel_current:
+            return False, 0
+        # Полноценный «Второй мозг» в режиме API / Локальной LLM (сжатие истории + сбор новых фактов в memory.json!)
+        if self._using_api_engine():
+            try:
+                from core.memory import load_memory
+                from core.prompts import build_second_brain_prompt
+
+                llm = self._ensure_api_llm()
+                transcript = "\n".join(
+                    f"{'Пользователь' if m.get('role') == 'user' else get_assistant_name()}: {str(m.get('content', ''))[:320]}"
+                    for m in llm._history[-28:]
+                )
+                if not transcript.strip():
+                    self._second_brain.reset_buffer()
+                    return False, 0
+                cur_mem = "\n".join(f"- {f}" for f in load_memory())
+                sb_prompt = build_second_brain_prompt(transcript, cur_mem)
+                raw_sb = llm.complete_stateless(sb_prompt, timeout=75.0)
+                summary = ""
+                added = 0
+                if raw_sb:
+                    m_sum = re.search(r"===SUMMARY===\s*(.*?)(?:===NEW_FACTS===|$)", raw_sb, flags=re.DOTALL | re.IGNORECASE)
+                    if m_sum:
+                        summary = m_sum.group(1).strip()
+                    m_facts = re.search(r"===NEW_FACTS===\s*(.*)", raw_sb, flags=re.DOTALL | re.IGNORECASE)
+                    if m_facts:
+                        for ln in m_facts.group(1).splitlines():
+                            clean_f = ln.strip().lstrip("-•* ").strip()
+                            if clean_f and clean_f.lower() not in ("нет", "none", "пусто"):
+                                if add_fact(clean_f):
+                                    added += 1
+                llm.apply_second_brain_summary(summary)
+                self._second_brain.reset_buffer()
+                print(f"[SecondBrain/API] Сжатие завершено: новых фактов в memory.json = {added}")
+                return True, added
+            except Exception as e:
+                print(f"[SecondBrain/API] Ошибка сжатия: {e}")
+                self._second_brain.reset_buffer()
+                return False, 0
+        if self._context is None:
+            self._second_brain.reset_buffer()
             return False, 0
 
         ok, summary, added = self._second_brain.run_optimization(self._context, self._ask_on_page)
@@ -1315,6 +1520,162 @@ class DeepSeekClient:
                     did_input_action = True
                 continue
 
+            if action == "open_settings":
+                self.pending_ui_action = "open_settings"
+                results.append((True, "Открываю окно настроек!"))
+                continue
+            if action == "open_guide":
+                self.pending_ui_action = "open_guide"
+                results.append((True, "Открываю инструкцию!"))
+                continue
+            if action == "start_game":
+                low_g = arg.strip().lower()
+                from core.module_manager import is_paid_unlocked
+                if any(k in low_g for k in ("пинг", "ping", "pong")):
+                    if is_paid_unlocked("game_pingpong"):
+                        self.pending_ui_action = "start_game:game_pingpong"
+                        results.append((True, "Запускаю Пинг-Понг 90-х!"))
+                    else:
+                        self.pending_ui_action = "open_settings"
+                        results.append((False, "Пинг-Понг ещё не разблокирован — открой Настройки → Модули → Расширенные модули."))
+                elif any(k in low_g for k in ("21", "двадцат", "блэк", "блек", "black", "jack")):
+                    if is_paid_unlocked("game_blackjack"):
+                        self.pending_ui_action = "start_game:game_blackjack"
+                        results.append((True, "Запускаю Двадцать одно (21)!"))
+                    else:
+                        self.pending_ui_action = "open_settings"
+                        results.append((False, "Игра «21» ещё не разблокирована — открой Настройки → Модули → Расширенные модули."))
+                else:
+                    results.append((False, f"Неизвестная мини-игра: {arg}. Доступны: pingpong и blackjack (21)."))
+                continue
+            if action == "sc_likes":
+                if not is_module_enabled("soundcloud"):
+                    results.append((False, "Модуль SoundCloud выключен в настройках."))
+                    continue
+                lim = int(arg) if arg.isdigit() else 25
+                ok_l, err_l, tracks_l, src_l = self._get_sc_likes_tracks(limit=lim)
+                if not ok_l:
+                    results.append((False, err_l))
+                else:
+                    listing = "\n".join(f"{i+1}. {t}" for i, (t, _u) in enumerate(tracks_l[:20]))
+                    results.append((True, f"__SC_LIKES_LIST__({src_l}, {len(tracks_l)} треков):\n{listing}"))
+                continue
+            if action == "sc_play_likes":
+                if not is_module_enabled("soundcloud"):
+                    results.append((False, "Модуль SoundCloud выключен в настройках."))
+                    continue
+                ok_l, err_l, tracks_l, _src_l = self._get_sc_likes_tracks(limit=40)
+                if not ok_l:
+                    results.append((False, err_l))
+                    continue
+                idx_match = 0
+                if arg:
+                    needle = arg.strip().lower()
+                    for idx_t, (t_name, _t_url) in enumerate(tracks_l):
+                        if needle in t_name.lower():
+                            idx_match = idx_t
+                            break
+                if self._sys.sc_player == "chromium" and self._sc_web is not None:
+                    t_name, t_url = tracks_l[idx_match]
+                    ok_p, msg_p = self._sc_web.play_url(t_url, title=t_name)
+                    results.append((ok_p, msg_p))
+                else:
+                    ok_p, msg_p = self._sys.play_sc_track_list(tracks_l, start_index=idx_match)
+                    results.append((ok_p, msg_p))
+                continue
+            if action == "sc_play" and self._sys.sc_player == "chromium":
+                if not is_module_enabled("soundcloud"):
+                    results.append((False, "Модуль SoundCloud выключен в настройках."))
+                    continue
+                if self._ensure_browser_for_tg():
+                    if self._sc_web is None and self._context is not None:
+                        self._sc_web = SoundCloudWebClient(self._context)
+                    from modules.soundcloud import search_soundcloud
+                    title_s, web_url, _stream = search_soundcloud(arg)
+                    if web_url and self._sc_web:
+                        ok_p, msg_p = self._sc_web.play_url(web_url, title=title_s or arg)
+                        results.append((ok_p, msg_p))
+                        continue
+            if action in ("music_pause", "music_play", "music_next", "music_prev", "music_stop") and self._sys.sc_player == "chromium" and self._sc_web is not None and self._sc_web._page is not None and not self._sc_web._page.is_closed():
+                act_short = action.removeprefix("music_")
+                ok_c, msg_c = self._sc_web.control_playback(act_short)
+                if ok_c:
+                    results.append((True, msg_c))
+                    continue
+
+            if action == "shell_run":
+                from modules.shell_agent import request_shell_command
+                ok_s, msg_s, executed_s = request_shell_command(arg)
+                results.append((ok_s, f"__LLM_FEEDBACK__{msg_s}" if (ok_s and executed_s and len(msg_s) > 160) else msg_s))
+                continue
+            if action in ("pc_brightness", "pc_audio_switch", "pc_radio", "pc_power", "workspace", "sort_downloads"):
+                from modules.pc_control import execute_pc_command
+                ok_p, msg_p = execute_pc_command(action, arg, sys_ctrl=self._sys)
+                results.append((ok_p, msg_p))
+                continue
+            if action in ("dev_log_watch", "dev_git_diff", "dev_git_push", "dev_github", "dev_code_search", "dev_ports", "dev_tunnel_start", "dev_tunnel_stop"):
+                from modules.dev_copilot import execute_dev_command
+                ok_d, msg_d, clip_d = execute_dev_command(action, arg)
+                if clip_d:
+                    self.pending_ui_action = f"copy_text:{clip_d}"
+                if ok_d and action in ("dev_git_diff", "dev_code_search"):
+                    results.append((True, f"__LLM_FEEDBACK__{msg_d}"))
+                else:
+                    results.append((ok_d, msg_d))
+                continue
+            if action in ("briefing", "timeline_query", "cron_add", "cron_list", "cron_del"):
+                from modules.proactive_brain import execute_proactive_command
+                ok_pr, msg_pr = execute_proactive_command(action, arg)
+                results.append((ok_pr, msg_pr))
+                continue
+            if action == "semantic_search":
+                from modules.semantic_memory import execute_semantic_search
+                ok_sm, msg_sm = execute_semantic_search(arg)
+                results.append((ok_sm, f"__LLM_FEEDBACK__{msg_sm}" if ok_sm else msg_sm))
+                continue
+            if action == "handsfree_start":
+                self.pending_ui_action = "handsfree:start"
+                results.append((True, "Включаю Hands-Free голосовой режим!"))
+                continue
+            if action == "handsfree_stop":
+                self.pending_ui_action = "handsfree:stop"
+                results.append((True, "Выключаю Hands-Free голосовой режим."))
+                continue
+            if action == "region_capture":
+                mode_rc = arg.strip().lower() if arg.strip().lower() in ("ask", "ocr", "translate") else "ask"
+                self.pending_ui_action = f"region_capture:{mode_rc}"
+                results.append((True, "Выдели нужную область экрана мышкой!"))
+                continue
+            if action == "quick_translate":
+                from modules.screen_ocr_tools import quick_translate_text
+                ok_tr, msg_tr = quick_translate_text(arg)
+                results.append((ok_tr, msg_tr))
+                continue
+            if action == "summarize_url":
+                from modules.web_summarizer import extract_url_content_for_summary
+                ok_su, msg_su = extract_url_content_for_summary(arg)
+                results.append((ok_su, msg_su))
+                continue
+            if action in ("calendar_check", "mail_check", "tg_rule_set", "tg_rule_list"):
+                from modules.comm_hub import execute_comm_command
+                ok_cm, msg_cm = execute_comm_command(action, arg)
+                results.append((ok_cm, msg_cm))
+                continue
+            if action == "hud_toggle":
+                low_h = arg.strip().lower()
+                act_h = "hud:hide" if low_h in ("off", "0", "false", "выкл", "скрой") else "hud:show"
+                self.pending_ui_action = act_h
+                results.append((True, "Скрыла JARVIS HUD." if act_h == "hud:hide" else "Включила JARVIS HUD!"))
+                continue
+            try:
+                from modules.agent_planner import tool_registry
+                if tool_registry.has_tool(action):
+                    ok_dt, msg_dt = tool_registry.execute_tool(action, arg)
+                    results.append((ok_dt, msg_dt))
+                    continue
+            except Exception:
+                pass
+
             if action == "sc_play" and not is_module_enabled("soundcloud"):
                 results.append((False, "Модуль SoundCloud выключен в настройках."))
                 continue
@@ -1353,6 +1714,67 @@ class DeepSeekClient:
         # После клика мышкой даём интерфейсу ПК 0.9 сек среагировать перед проверочным скриншотом
         if did_input_action and (wants_screen or wants_grid):
             time.sleep(0.9)
+
+        # Планировщик Agent Loop ([PLAN_START] / [PLAN_DONE]) и песочница инструментов ([TOOL_CREATE])
+        for m_ps in list(_RE_PLAN_START.finditer(clean_text)):
+            try:
+                from modules.agent_planner import agent_planner
+                _ok_p, st_p = agent_planner.start_plan(m_ps.group(1))
+                if self._interim_cb:
+                    self._interim_cb("idea", st_p)
+            except Exception:
+                pass
+        clean_text = _RE_PLAN_START.sub("", clean_text).strip()
+
+        for m_pd in list(_RE_PLAN_DONE.finditer(clean_text)):
+            try:
+                from modules.agent_planner import agent_planner
+                _ok_d, st_d, _done = agent_planner.mark_step_done(int(m_pd.group(1)), m_pd.group(2) or "")
+                if self._interim_cb and not _done:
+                    self._interim_cb("wink", st_d)
+            except Exception:
+                pass
+        clean_text = _RE_PLAN_DONE.sub("", clean_text).strip()
+
+        for m_tc in list(_RE_TOOL_CREATE.finditer(clean_text)):
+            try:
+                from modules.agent_planner import tool_registry
+                _ok_t, msg_t = tool_registry.register_generated_tool(m_tc.group(1), m_tc.group(2), m_tc.group(3))
+                clean_text = f"{clean_text}\n({msg_t})" if clean_text else msg_t
+            except Exception as e_t:
+                clean_text = f"{clean_text}\n(Ошибка создания инструмента: {e_t})" if clean_text else str(e_t)
+        clean_text = _RE_TOOL_CREATE.sub("", clean_text).strip()
+
+        # Возврат данных на осмысление в LLM (суммаризатор YouTube/статей, git diff, поиск кода, семантика)
+        for ok_r, msg_r in list(sys_results):
+            if ok_r and msg_r.startswith("__SUMMARY_READY__") and steps_left > 0:
+                body_s = msg_r.removeprefix("__SUMMARY_READY__")
+                return self.send_message(
+                    f"[СИСТЕМА — Извлечённый текст для выжимки. Поставь [EXPLAIN] и сделай чёткую структурированную выжимку главных тезисов на русском]:\n{body_s}",
+                    include_time=False,
+                    steps_left=steps_left - 1,
+                    include_memory=False,
+                )
+            if ok_r and msg_r.startswith("__LLM_FEEDBACK__") and steps_left > 0:
+                body_f = msg_r.removeprefix("__LLM_FEEDBACK__")
+                return self.send_message(
+                    f"[СИСТЕМА — Результат инструмента]:\n{body_f}\nОтветь пользователю по этим данным (используй [EXPLAIN] для подробного разбора).",
+                    include_time=False,
+                    steps_left=steps_left - 1,
+                    include_memory=False,
+                )
+
+        # Если запросили список Избранного SoundCloud — возвращаем список треков модели на осмысление
+        for ok_r, msg_r in list(sys_results):
+            if ok_r and msg_r.startswith("__SC_LIKES_LIST__") and steps_left > 0:
+                clean_listing = msg_r.removeprefix("__SC_LIKES_LIST__")
+                return self.send_message(
+                    f"[СИСТЕМА — Избранное (лайки) пользователя в SoundCloud {clean_listing}\n"
+                    "Расскажи пользователю, какие треки ты видишь в его Избранном, или включи нужный через [SYS_CMD: sc_play_likes | название].]",
+                    include_time=False,
+                    steps_left=steps_left - 1,
+                    include_memory=False,
+                )
 
         if wants_note_list and steps_left > 0:
             notes_block = format_notes_block(only_active=False)
@@ -1768,6 +2190,13 @@ class DeepSeekClient:
 
         history_block = "\n".join(history) if history else "(пусто)"
         focus = f"Новое: «{' / '.join(incoming_messages)}»." if incoming_messages else ""
+        try:
+            from modules.comm_hub import get_tg_contact_style_hint
+            c_style = get_tg_contact_style_hint(chat_name)
+            if c_style:
+                extra_context = (extra_context + "\n" if extra_context else "") + c_style
+        except Exception:
+            pass
         if from_owner and incoming_messages and any(is_secret_instruction_request(m) for m in incoming_messages):
             extra_context = (extra_context + '\n\n' if extra_context else '') + build_secret_instruction_block()
 
@@ -2125,6 +2554,13 @@ class DeepSeekClient:
                 mem_first = format_memory_first_context(text)
                 if mem_first:
                     prefix_parts.append(mem_first)
+                try:
+                    from modules.semantic_memory import build_semantic_context_block
+                    sem_blk = build_semantic_context_block(text)
+                    if sem_blk:
+                        prefix_parts.append(sem_blk)
+                except Exception:
+                    pass
             if not raw_mode and include_time and include_hints:
                 hints_note = build_context_hints(
                     text,
@@ -2142,9 +2578,14 @@ class DeepSeekClient:
             raw_reply = llm.complete(payload, system_prompt=self._build_persona_prompt() if not llm._system_prompt else "", image_path=image_path)
             if raw_mode:
                 return parse_emotion(raw_reply)
+            if include_time:
+                self._second_brain.record_turn("Пользователь", text)
             emo, final = self._handle_reply(raw_reply, steps_left=steps_left, allow_more_retry=allow_more_retry)
             if include_time:
                 print(f"[Reply/{llm.mode}] [{emo.upper()}] ({time.monotonic() - req_t0:.1f}s) {' '.join((final or '').split())[:110]}")
+                if final:
+                    self._second_brain.record_turn(get_assistant_name(), final)
+                    self.maybe_run_second_brain()
             return emo, final
 
         if self._page is None:
@@ -2185,6 +2626,13 @@ class DeepSeekClient:
             mem_first = format_memory_first_context(text)
             if mem_first:
                 prefix_parts.append(mem_first)
+            try:
+                from modules.semantic_memory import build_semantic_context_block
+                sem_blk = build_semantic_context_block(text)
+                if sem_blk:
+                    prefix_parts.append(sem_blk)
+            except Exception:
+                pass
 
         if not raw_mode and include_time and include_hints:
             hints_note = build_context_hints(
@@ -2280,6 +2728,7 @@ class DeepSeekClient:
             self._pw = None
         self._page = None
         self._tg = None
+        self._sc_web = None
 
     def close(self) -> None:
         self._sys.stop_music()

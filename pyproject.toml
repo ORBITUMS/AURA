@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=68,<81"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aura-assistant"
+version = "5.9.0"
+description = "Cross-Platform Modular Desktop AI Overlay, Vision, Automation & Voice Pipeline"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "PyQt6>=6.6",
+    "patchright>=1.49",
+    "pygame>=2.5",
+    "numpy>=1.26",
+    "soundfile>=0.12",
+    "num2words>=0.5",
+    "yt-dlp>=2025.1",
+    "psutil>=5.9",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+desktop = [
+    "pyautogui>=0.9.54",
+    "pyperclip>=1.8",
+    "pynput>=1.7; sys_platform != 'win32'",
+]
+voice = [
+    "SpeechRecognition>=3.10",
+    "PyAudio>=0.2.14",
+]
+rvc = [
+    "infer_rvc_python",
+    "transformers<5",
+    "torch",
+    "torchvision",
+    "torchaudio",
+]
+all = [
+    "aura-assistant[desktop,voice,rvc]",
+]
+
+[tool.uv]
+override-dependencies = [
+    "setuptools<=80.6.0",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+torchvision = [{ index = "pytorch-cpu" }]
+torchaudio = [{ index = "pytorch-cpu" }]

@@ -1,104 +1,118 @@
+"""Точка входа AURA 5.9.1:
+- Регистрируется как полноценное десктоп-приложение (GNOME/KDE Dock через desktopFileName='aura',
+  Windows Taskbar через AppUserModelID + единая иконка приложения для всех окон).
+- Автоматически проверяет и обновляет ярлык и иконку на Рабочем столе при каждом запуске.
+- Защищена от двойного запуска (QLocalServer), поднимает существующее окно.
+- Поднимает VOXRA в фоне при выбранном режиме голоса 'voxra'."""
+
+import ctypes
 import os
-import signal
 import sys
+import time
 
-if sys.platform.startswith("linux"):
+# На Linux Wayland композитор блокирует программное перемещение/центрирование frameless-окон:
+# включаем XWayland (xcb) до создания QApplication — перетаскивание, центр экрана и поверх всех окон работают идеально.
+if sys.platform.startswith("linux") and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
     os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
-elif sys.platform == "win32":
-    # Чтобы на панели задач Windows отображалась иконка AURA, а не стандартная иконка Python
-    try:
-        import ctypes
-        from config import APP_VERSION as _VER
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"ApexNightshot.AURA.{_VER}")
-    except Exception:
-        pass
 
-from PyQt6.QtCore import QTimer, Qt
-from PyQt6.QtGui import QIcon, QPainter, QPainterPath, QPixmap
-from PyQt6.QtWidgets import QApplication, QDialog
+from PyQt6.QtGui import QIcon
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+from PyQt6.QtWidgets import QApplication
 
-from config import APP_VERSION, SPRITES_DIR, USER_MODULES_DIR
+from config import APP_VERSION
 from core.logger import setup_logging
 from core.module_manager import is_setup_completed
+from modules.desktop_shortcut import get_app_icon_path, sync_desktop_shortcut_on_startup
+from modules.voxra_bridge import autostart_voxra_if_enabled
 from ui.overlay import WaifuOverlay
-from ui.setup_wizard import SetupWizard
+from ui.setup_wizard import SetupWizard, install_global_button_hover
+
+_SINGLE_INSTANCE_KEY = "aura_desktop_assistant_single_instance_v59"
 
 
-def _load_app_icon() -> QIcon:
-    """Создаёт аккуратную круглую иконку приложения из спрайта AURA (или assets/sprites/icon.png)."""
-    for candidate in ("neko.png", "icon.ico", "icon.png", "love.png", "happy.png", "neutral.png"):
-        path = SPRITES_DIR / candidate
-        if not path.is_file():
-            continue
-        if candidate.endswith(".ico"):
-            return QIcon(str(path))
-        src = QPixmap(str(path))
-        if src.isNull():
-            continue
-        size = 128
-        # Берём верхний квадрат (лицо персонажа)
-        side = min(src.width(), src.height())
-        cropped = src.copy((src.width() - side) // 2, 0, side, side).scaled(
-            size,
-            size,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        out = QPixmap(size, size)
-        out.fill(Qt.GlobalColor.transparent)
-        p = QPainter(out)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        clip = QPainterPath()
-        clip.addEllipse(2, 2, size - 4, size - 4)
-        p.setClipPath(clip)
-        p.drawPixmap(0, 0, cropped)
-        p.end()
-        return QIcon(out)
-    return QIcon()
+def _set_windows_app_id() -> None:
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ORBITUMS.AURA.DesktopAssistant")
+        except Exception:
+            pass
+
+
+def _try_notify_running_instance() -> bool:
+    sock = QLocalSocket()
+    sock.connectToServer(_SINGLE_INSTANCE_KEY)
+    if sock.waitForConnected(400):
+        sock.write(b"SHOW")
+        sock.flush()
+        sock.waitForBytesWritten(400)
+        sock.disconnectFromServer()
+        return True
+    return False
+
+
+def _start_single_instance_server(on_ping) -> QLocalServer | None:
+    QLocalServer.removeServer(_SINGLE_INSTANCE_KEY)
+    server = QLocalServer()
+    if not server.listen(_SINGLE_INSTANCE_KEY):
+        return None
+
+    def _on_new_conn() -> None:
+        conn = server.nextPendingConnection()
+        if conn is not None:
+            conn.readyRead.connect(lambda c=conn: (c.readAll(), c.close(), on_ping()))
+
+    server.newConnection.connect(_on_new_conn)
+    return server
 
 
 def main() -> None:
-    if "--mock" in sys.argv[1:]:
-        os.environ["AURA_MOCK_MODE"] = "1"
-        print("[AURA] Запущен тестовый режим --mock (без браузера Chromium)")
     setup_logging()
-    USER_MODULES_DIR.mkdir(parents=True, exist_ok=True)
+
+    if "--restart-wait" in sys.argv[1:]:
+        time.sleep(1.1)
+
+    _set_windows_app_id()
 
     app = QApplication(sys.argv)
-    app.setQuitOnLastWindowClosed(False)
-    from ui.setup_wizard import install_global_button_hover
-    install_global_button_hover(app)
+    # Идентификация приложения для GNOME/KDE Dock (связывает все окна с aura.desktop -> StartupWMClass=aura)
     app.setApplicationName("AURA")
-    app.setApplicationVersion(APP_VERSION)
+    app.setApplicationDisplayName(f"AURA {APP_VERSION}")
+    app.setOrganizationName("ORBITUMS")
+    app.setDesktopFileName("aura")
+    app.setQuitOnLastWindowClosed(False)
 
-    app_icon = _load_app_icon()
-    if not app_icon.isNull():
-        app.setWindowIcon(app_icon)
+    icon_path = get_app_icon_path()
+    if icon_path and icon_path.is_file():
+        app.setWindowIcon(QIcon(str(icon_path)))
 
-    open_guide_after = False
+    if _try_notify_running_instance():
+        print("[AURA] Уже запущена — подняла существующее окно.")
+        sys.exit(0)
+
+    install_global_button_hover(app)
+
+    # Автопроверка и обновление ярлыка/иконки на Рабочем столе и в меню приложений при каждом запуске
+    sync_desktop_shortcut_on_startup()
+
+    wants_guide = False
     if not is_setup_completed():
-        wizard = SetupWizard()
-        if wizard.exec() != QDialog.DialogCode.Accepted:
+        wiz = SetupWizard(None, is_reconfigure=False)
+        if not wiz.exec():
             sys.exit(0)
-        open_guide_after = wizard.wants_guide
+        wants_guide = bool(wiz.wants_guide)
 
-    window = WaifuOverlay()
-    window.show()
+    autostart_voxra_if_enabled()
 
-    if open_guide_after:
-        QTimer.singleShot(350, window.open_guide_window)
+    overlay = WaifuOverlay()
+    if icon_path and icon_path.is_file():
+        overlay.setWindowIcon(QIcon(str(icon_path)))
 
-    def handle_sigint(*_args) -> None:
-        print("\nЗакрываю...")
-        window.close()
-        app.quit()
-        os._exit(0)
+    server = _start_single_instance_server(overlay.bring_to_front_from_second_instance)
+    overlay._single_instance_server = server
 
-    signal.signal(signal.SIGINT, handle_sigint)
-
-    sig_timer = QTimer()
-    sig_timer.timeout.connect(lambda: None)
-    sig_timer.start(150)
+    overlay.show()
+    if wants_guide:
+        overlay.open_guide_window()
 
     sys.exit(app.exec())
 

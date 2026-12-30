@@ -1,23 +1,25 @@
-"""[Модуль] Поиск и воспроизведение музыки с SoundCloud."""
+"""[Модуль] Поиск, воспроизведение, избранное (лайки) и Chromium-вкладка SoundCloud."""
 
 import re
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
+
+from config import SOUNDCLOUD_URL
 
 MODULE_META = {
     "id": "soundcloud",
     "title": "SoundCloud",
-    "description": "Поиск и воспроизведение треков с SoundCloud с автопереходом по очереди подборки.",
+    "description": "Поиск, очередь треков, избранное/лайки через yt-dlp (по нику) или через вкладку Chromium с аккаунтом.",
     "category": "extra",
     "default_enabled": True,
-    "guide_title": "Музыка: SoundCloud и YouTube",
+    "guide_title": "Музыка: SoundCloud (yt-dlp и Chromium)",
     "guide_body": (
-        "Попроси «включи на саундклауд ...» — подберётся очередь до 12 треков через yt-dlp, "
-        "и после окончания трека автоматически запустится следующий. "
-        "Команды «следующий трек» / «предыдущий трек» переключают очередь SoundCloud, "
-        "а громкость меняется на лету фразой вроде «сделай звук 25»."
+        "Поддерживает два способа работы с SoundCloud (переключается в Настройках → SoundCloud или самой Аурой):\n"
+        "• Через mpv / ffplay (yt-dlp) — лёгкий фон + чтение публичного Избранного по твоему нику.\n"
+        "• Через вкладку Chromium — полноценный вход в аккаунт SoundCloud, доступ к приватному Избранному (Likes) и управление страницей."
     ),
     "settings": [
         {
@@ -127,16 +129,11 @@ def _search_soundcloud_http(query: str) -> tuple[str | None, str | None]:
 
 
 def search_soundcloud(query: str) -> tuple[str | None, str | None, str | None]:
-    """
-    Ищет первый трек на SoundCloud.
-    Возвращает (title, webpage_url, stream_url).
-    webpage_url гарантированно указывает на soundcloud.com, а не на api.soundcloud.com.
-    """
+    """Ищет первый трек на SoundCloud. Возвращает (title, webpage_url, stream_url)."""
     q = query.strip()
     if not q:
         return None, None, None
 
-    # 1. Пробуем получить прямую ссылку потока через yt-dlp
     cmd = [
         sys.executable,
         "-m",
@@ -169,9 +166,203 @@ def search_soundcloud(query: str) -> tuple[str | None, str | None, str | None]:
     except Exception as e:
         print(f"[SoundCloud] Ошибка yt-dlp: {e}")
 
-    # 2. Быстрый HTTP-поиск реальной страницы трека (без api.soundcloud.com и без Rate Limit)
     http_title, http_url = _search_soundcloud_http(q)
     if http_url:
         return http_title or q, http_url, None
 
     return None, None, None
+
+
+def fetch_public_likes(username_or_url: str, limit: int = 30) -> tuple[bool, str, list[tuple[str, str]]]:
+    """Читает публичные лайки/избранное SoundCloud по нику или ссылке через yt-dlp."""
+    raw = (username_or_url or "").strip().strip("/")
+    if not raw:
+        return False, "Не указан ник или ссылка профиля SoundCloud в Настройках → SoundCloud.", []
+
+    if raw.startswith("http://") or raw.startswith("https://"):
+        url = raw if raw.rstrip("/").endswith("/likes") else raw.rstrip("/") + "/likes"
+    else:
+        nick = raw.lstrip("@").split("/")[0]
+        url = f"https://soundcloud.com/{nick}/likes"
+
+    lim = max(1, min(100, int(limit)))
+    cmd = [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "--flat-playlist",
+        "--playlist-end",
+        str(lim),
+        "--no-warnings",
+        "--print",
+        "%(title)s\t%(webpage_url)s",
+        url,
+    ]
+    tracks: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    try:
+        res = subprocess.run(cmd, timeout=25, **_run_kwargs())
+        if res.returncode == 0:
+            for ln in res.stdout.splitlines():
+                if "\t" not in ln:
+                    continue
+                t, u = ln.split("\t", 1)
+                t, u = t.strip(), u.strip()
+                if u.startswith("http") and u not in seen:
+                    seen.add(u)
+                    tracks.append((t or u.rsplit("/", 1)[-1], u))
+        if tracks:
+            print(f"[SoundCloud Likes/yt-dlp] Найдено треков: {len(tracks)} ({url})")
+            return True, "OK", tracks
+        err = (res.stderr or "").strip()
+        return False, f"Не удалось получить публичные лайки с {url}. {err[:120]}".strip(), []
+    except Exception as e:
+        return False, f"Ошибка чтения избранного SoundCloud: {e}", []
+
+
+class SoundCloudWebClient:
+    """Управление SoundCloud во вкладке встроенного Chromium (вход в аккаунт, избранное, воспроизведение)."""
+
+    def __init__(self, context):
+        self._context = context
+        self._page = None
+
+    def _ensure_page(self):
+        if self._page is None or self._page.is_closed():
+            for p in self._context.pages:
+                if "soundcloud.com" in (p.url or ""):
+                    self._page = p
+                    break
+            if self._page is None:
+                self._page = self._context.new_page()
+                self._page.goto(SOUNDCLOUD_URL, wait_until="domcontentloaded", timeout=30_000)
+        return self._page
+
+    def open_for_login(self) -> tuple[bool, str]:
+        try:
+            page = self._ensure_page()
+            if "soundcloud.com" not in (page.url or ""):
+                page.goto(SOUNDCLOUD_URL, wait_until="domcontentloaded", timeout=30_000)
+            page.bring_to_front()
+            return True, "Открыла SoundCloud во встроенном Chromium — можно войти в аккаунт!"
+        except Exception as e:
+            return False, f"Не удалось открыть SoundCloud в Chromium: {e}"
+
+    def read_likes(self, limit: int = 30, bring_to_front: bool = False) -> tuple[bool, str, list[tuple[str, str]]]:
+        """Открывает https://soundcloud.com/you/likes в Chromium и читает список избранных треков."""
+        try:
+            page = self._ensure_page()
+            if bring_to_front:
+                page.bring_to_front()
+            if "/you/likes" not in (page.url or ""):
+                page.goto("https://soundcloud.com/you/likes", wait_until="domcontentloaded", timeout=30_000)
+            time.sleep(2.2)
+
+            if "signin" in (page.url or "").lower():
+                return False, "В Chromium ещё не выполнен вход в SoundCloud — включи показ браузера и войди в аккаунт.", []
+
+            try:
+                page.evaluate("window.scrollBy(0, 700)")
+                time.sleep(0.6)
+                page.evaluate("window.scrollTo(0, 0)")
+            except Exception:
+                pass
+
+            items = page.evaluate(
+                r"""
+                (lim) => {
+                    const out = [];
+                    const seen = new Set();
+                    const selectors = [
+                        'a.soundTitle__title',
+                        '.playableTile__mainHeading',
+                        '.soundList__item a[href*="/"][class*="title"]',
+                        '.lazyLoadingList__item a[href]'
+                    ];
+                    const anchors = document.querySelectorAll(selectors.join(', '));
+                    for (const a of anchors) {
+                        const href = a.href || '';
+                        const txt = (a.innerText || a.textContent || '').trim();
+                        if (!href.startsWith('https://soundcloud.com/') || !txt) continue;
+                        const path = href.replace('https://soundcloud.com/', '').split('?')[0].replace(/^\/+|\/+$/g, '');
+                        const parts = path.split('/').filter(Boolean);
+                        if (parts.length < 2) continue;
+                        if (['you', 'discover', 'stream', 'search', 'charts', 'upload'].includes(parts[0])) continue;
+                        if (seen.has(href)) continue;
+                        seen.add(href);
+                        out.push([txt, href]);
+                        if (out.length >= lim) break;
+                    }
+                    return out;
+                }
+                """,
+                max(1, min(100, int(limit))),
+            )
+            tracks = [(str(t), str(u)) for t, u in (items or []) if t and u]
+            if not tracks:
+                return (
+                    False,
+                    "Не вижу треков в Избранном Chromium (возможно, нужно войти в аккаунт SoundCloud в браузере).",
+                    [],
+                )
+            print(f"[SoundCloud Chromium] Прочитано из Избранного: {len(tracks)} треков")
+            return True, "OK", tracks
+        except Exception as e:
+            return False, f"Ошибка чтения Избранного SoundCloud в Chromium: {e}", []
+
+    def play_url(self, url: str, title: str = "") -> tuple[bool, str]:
+        """Открывает трек или страницу Избранного во вкладке Chromium и нажимает Play."""
+        try:
+            page = self._ensure_page()
+            page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            time.sleep(1.6)
+            clicked = False
+            for sel in (
+                "button.playButton:visible",
+                ".listenEngagement__playButton button:visible",
+                ".soundTitle__playButton button:visible",
+                ".playableTile__playButton:visible",
+                "button.playControl:visible",
+            ):
+                try:
+                    loc = page.locator(sel).first
+                    if loc.count() > 0 and loc.is_visible():
+                        loc.click()
+                        clicked = True
+                        break
+                except Exception:
+                    pass
+            if not clicked:
+                try:
+                    page.keyboard.press("Space")
+                except Exception:
+                    pass
+            return True, f"Включила в Chromium SoundCloud: {title or url}"
+        except Exception as e:
+            return False, f"Не удалось запустить трек в Chromium SoundCloud: {e}"
+
+    def control_playback(self, action: str) -> tuple[bool, str]:
+        """Управляет воспроизведением во вкладке Chromium SoundCloud (pause/play/next/prev/stop)."""
+        if self._page is None or self._page.is_closed():
+            return False, "Вкладка SoundCloud в Chromium не открыта."
+        try:
+            sel_map = {
+                "pause": "button.playControl.playing, button.playControl",
+                "play": "button.playControl",
+                "next": "button.skipControl__next",
+                "prev": "button.skipControl__previous",
+            }
+            if action == "stop":
+                btn = self._page.locator("button.playControl.playing").first
+                if btn.count() > 0:
+                    btn.click()
+                return True, "Остановила SoundCloud в Chromium."
+            sel = sel_map.get(action)
+            if sel:
+                btn = self._page.locator(sel).first
+                if btn.count() > 0:
+                    btn.click()
+                    return True, f"SoundCloud Chromium: {action}."
+            return False, "Кнопка управления плеером SoundCloud не найдена."
+        except Exception as e:
+            return False, f"Ошибка управления SoundCloud в Chromium: {e}"

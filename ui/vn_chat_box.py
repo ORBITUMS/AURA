@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core.module_manager import get_assistant_name
+from core.settings import get_aura_tag
 
 _SANS_FONT = "'Segoe UI', -apple-system, 'SF Pro Text', 'Inter', 'Ubuntu', sans-serif"
 _MONO_FONT = "'JetBrains Mono', 'Cascadia Mono', 'Consolas', 'DejaVu Sans Mono', monospace"
@@ -186,6 +187,9 @@ class NameBadgeWidget(QWidget):
         self.update()
 
     def _badge_text(self) -> str:
+        tag = get_aura_tag().strip()
+        if tag:
+            return tag
         pal = _THEME_PALETTES[self._theme]
         return f"{pal.get('badge_prefix', '')}{get_assistant_name()}{pal.get('badge_suffix', '')}"
 
@@ -280,7 +284,8 @@ class PixelDialogueBox(QWidget):
         self._audio_blend = 0.0
         self._audio_phase = 0.0
         self._audio_timer = QTimer(self)
-        self._audio_timer.setInterval(16)  # плавные 60 FPS без рывков
+        self._audio_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._audio_timer.setInterval(24)
         self._audio_timer.timeout.connect(self._on_audio_anim_tick)
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -289,10 +294,12 @@ class PixelDialogueBox(QWidget):
         self.setMaximumHeight(178)
 
         self._type_timer = QTimer(self)
+        self._type_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._type_timer.setInterval(38)
         self._type_timer.timeout.connect(self._on_type_tick)
 
         self._blink_timer = QTimer(self)
+        self._blink_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._blink_timer.setInterval(520)
         self._blink_timer.timeout.connect(self._on_blink_tick)
         self._blink_timer.start()

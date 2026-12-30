@@ -1,3 +1,4 @@
+# AURA 5.9
 import json
 import os
 import re
@@ -229,7 +230,7 @@ class SystemController:
 
     def set_sc_player(self, player: str) -> None:
         clean = player.strip().lower()
-        if clean in ("auto", "mpv", "ffplay", "browser"):
+        if clean in ("auto", "mpv", "ffplay", "chromium", "browser"):
             self.sc_player = clean
             update_settings(sc_player=self.sc_player)
             print(f"[SoundCloud] Плеер: {self.sc_player}")
@@ -1060,6 +1061,154 @@ class SystemController:
                 return True, f"{msg} (в очереди ещё {len(queue_tracks) - 1} треков)"
             return ok, msg
 
+
+    def play_sc_track_list(self, tracks: list[tuple[str, str]], start_index: int = 0) -> tuple[bool, str]:
+        """Запускает готовую очередь треков SoundCloud (например, из Избранного)."""
+        if not tracks:
+            return False, "Список треков SoundCloud пуст."
+        with self._lock:
+            self._sc_queue = list(tracks)
+            self._sc_index = max(0, min(len(tracks) - 1, int(start_index)))
+            self._sc_fast_fails = 0
+            ok, msg = self._start_sc_index_locked()
+            if ok and len(tracks) > 1:
+                return True, f"{msg} (из Избранного, в очереди ещё {len(tracks) - 1})"
+            return ok, msg
+
+
+    def _stop_youtube_window(self) -> tuple[bool, str]:
+        """Закрывает открытое АУРОЙ мини-окно YouTube (mpv / ffplay) и процесс yt-dlp."""
+        with self._lock:
+            had_yt = (self._yt_proc is not None and self._yt_proc.poll() is None) or (
+                self._proc is not None and self._proc.poll() is None and not self._sc_active
+            )
+            self._manual_stop = True
+            self._sc_active = False
+            self._kill_proc_locked()
+        if had_yt:
+            return True, "Закрыла окно YouTube!"
+        return True, "Окно YouTube уже закрыто."
+
+    def _open_app(self, raw_name: str) -> tuple[bool, str]:
+        """Запускает приложение по русскому или английскому названию (Linux и Windows)."""
+        clean = (raw_name or "").strip().strip("\"'«».,!?")
+        if not clean:
+            return False, "Не указано, какое приложение открыть."
+        low = clean.lower()
+
+        if any(k in low for k in ("vscode", "vs code", "вскод", "вс код")):
+            return self.execute("open_vscode")
+
+        app_aliases: dict[str, tuple[list[str], list[str]]] = {
+            # key -> (linux_bins, windows_targets)
+            "telegram": (["telegram-desktop", "Telegram", "kotatogram-desktop"], ["Telegram.exe", r"%APPDATA%\Telegram Desktop\Telegram.exe"]),
+            "телеграм": (["telegram-desktop", "Telegram"], ["Telegram.exe", r"%APPDATA%\Telegram Desktop\Telegram.exe"]),
+            "тг": (["telegram-desktop", "Telegram"], ["Telegram.exe", r"%APPDATA%\Telegram Desktop\Telegram.exe"]),
+            "discord": (["discord", "vesktop", "webcord"], ["Discord.exe", r"%LOCALAPPDATA%\Discord\Update.exe"]),
+            "дискорд": (["discord", "vesktop", "webcord"], ["Discord.exe", r"%LOCALAPPDATA%\Discord\Update.exe"]),
+            "chrome": (["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"], ["chrome.exe"]),
+            "хром": (["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"], ["chrome.exe"]),
+            "firefox": (["firefox"], ["firefox.exe"]),
+            "фаерфокс": (["firefox"], ["firefox.exe"]),
+            "лиса": (["firefox"], ["firefox.exe"]),
+            "браузер": (["firefox", "google-chrome", "chromium", "brave-browser"], ["msedge.exe", "chrome.exe", "firefox.exe"]),
+            "steam": (["steam"], ["steam.exe", r"C:\Program Files (x86)\Steam\steam.exe"]),
+            "стим": (["steam"], ["steam.exe", r"C:\Program Files (x86)\Steam\steam.exe"]),
+            "spotify": (["spotify"], ["Spotify.exe", r"%APPDATA%\Spotify\Spotify.exe"]),
+            "спотифай": (["spotify"], ["Spotify.exe", r"%APPDATA%\Spotify\Spotify.exe"]),
+            "obsidian": (["obsidian"], ["Obsidian.exe", r"%LOCALAPPDATA%\Obsidian\Obsidian.exe"]),
+            "обсидиан": (["obsidian"], ["Obsidian.exe", r"%LOCALAPPDATA%\Obsidian\Obsidian.exe"]),
+            "godot": (["godot", "godot4"], ["godot.exe"]),
+            "годот": (["godot", "godot4"], ["godot.exe"]),
+            "blender": (["blender"], ["blender.exe"]),
+            "блендер": (["blender"], ["blender.exe"]),
+            "калькулятор": (["gnome-calculator", "kcalc", "galculator"], ["calc.exe"]),
+            "calculator": (["gnome-calculator", "kcalc"], ["calc.exe"]),
+            "блокнот": (["gnome-text-editor", "gedit", "kate", "mousepad", "xed"], ["notepad.exe"]),
+            "notepad": (["gnome-text-editor", "gedit", "kate"], ["notepad.exe"]),
+            "терминал": (["gnome-terminal", "konsole", "kitty", "alacritty", "x-terminal-emulator"], ["wt.exe", "powershell.exe", "cmd.exe"]),
+            "terminal": (["gnome-terminal", "konsole", "kitty", "x-terminal-emulator"], ["wt.exe", "powershell.exe"]),
+            "проводник": (["nautilus", "dolphin", "thunar", "nemo"], ["explorer.exe"]),
+            "файлы": (["nautilus", "dolphin", "thunar", "nemo"], ["explorer.exe"]),
+            "paint": (["gimp", "krita", "pinta"], ["mspaint.exe"]),
+            "пэйнт": (["gimp", "krita", "pinta"], ["mspaint.exe"]),
+            "obs": (["obs"], ["obs64.exe", r"C:\Program Files\obs-studio\bin\64bit\obs64.exe"]),
+            "обс": (["obs"], ["obs64.exe", r"C:\Program Files\obs-studio\bin\64bit\obs64.exe"]),
+        }
+
+        matched_bins: list[str] = []
+        for k, (lin_list, win_list) in app_aliases.items():
+            if k == low or k in low:
+                matched_bins = win_list if IS_WINDOWS else lin_list
+                break
+        if not matched_bins:
+            matched_bins = [clean]
+
+        if IS_WINDOWS:
+            for cand in matched_bins:
+                exp = os.path.expandvars(cand)
+                p = Path(exp)
+                if p.is_file():
+                    os.startfile(str(p))
+                    return True, f"Открыла {clean}!"
+                found = shutil.which(exp)
+                if found:
+                    subprocess.Popen([found], **_popen_kwargs(hide_window=False))
+                    return True, f"Открыла {clean}!"
+            # Поиск в меню Пуск (.lnk)
+            start_dirs = [
+                Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / r"Microsoft\Windows\Start Menu\Programs",
+                Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
+            ]
+            for sdir in start_dirs:
+                if not sdir.is_dir():
+                    continue
+                for lnk in sdir.rglob("*.lnk"):
+                    if low in lnk.stem.lower():
+                        os.startfile(str(lnk))
+                        return True, f"Открыла {lnk.stem}!"
+            # Последняя попытка через cmd start
+            try:
+                subprocess.Popen(["cmd", "/c", "start", "", clean], **_popen_kwargs(hide_window=True))
+                return True, f"Попробовала открыть {clean}!"
+            except Exception as e:
+                return False, f"Не удалось открыть «{clean}»: {e}"
+
+        # Linux
+        for cand in matched_bins:
+            found = shutil.which(cand)
+            if found:
+                subprocess.Popen(
+                    [found],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **_popen_kwargs(hide_window=True, detached=True),
+                )
+                return True, f"Открыла {clean}!"
+
+        # Поиск по .desktop файлам (gtk-launch)
+        desktop_dirs = [
+            Path("/usr/share/applications"),
+            Path.home() / ".local" / "share" / "applications",
+            Path("/var/lib/flatpak/exports/share/applications"),
+        ]
+        gtk_launch = shutil.which("gtk-launch")
+        if gtk_launch:
+            for ddir in desktop_dirs:
+                if not ddir.is_dir():
+                    continue
+                for df in ddir.glob("*.desktop"):
+                    if low in df.stem.lower():
+                        subprocess.Popen(
+                            [gtk_launch, df.stem],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            **_popen_kwargs(hide_window=True, detached=True),
+                        )
+                        return True, f"Открыла {clean}!"
+
+        return False, f"Не нашла приложение «{clean}» на ПК."
+
     def execute(self, cmd: str) -> tuple[bool, str]:
         parts = [p.strip() for p in cmd.split("|", 1)]
         action = parts[0].lower()
@@ -1077,10 +1226,24 @@ class SystemController:
         if action == "yt_play":
             return self._play_youtube(arg)
 
+        if action == "yt_stop":
+            return self._stop_youtube_window()
+
+        if action == "open_app":
+            return self._open_app(arg)
+
         if action == "sc_play":
             return self._play_soundcloud(arg)
 
         if action == "close_window":
+            low_a = arg.strip().lower()
+            if any(k in low_a for k in ("ютуб", "youtube", "видео", "ролик", "mpv", "ffplay")):
+                with self._lock:
+                    has_mini = (self._yt_proc is not None and self._yt_proc.poll() is None) or (
+                        self._proc is not None and self._proc.poll() is None and not self._sc_active
+                    )
+                if has_mini:
+                    return self._stop_youtube_window()
             from modules.window_control import close_window_or_app
             return close_window_or_app(arg)
 

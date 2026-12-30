@@ -2,6 +2,7 @@
 
 import threading
 
+from PyQt6.QtGui import QColor
 from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
@@ -10,6 +11,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -41,7 +43,8 @@ from core.module_manager import (
     set_assistant_name,
     unlock_paid_module,
 )
-from core.settings import get_access_mode, load_settings, update_settings
+from core.settings import get_access_mode, get_aura_tag, load_settings, update_settings
+from modules.voxra_bridge import check_voxra_health, detect_voxra_dir, get_voxra_endpoint_info, start_voxra_background, sync_voxra_api_settings
 from modules.wedding import get_wedding_pet_name, is_married, reset_marriage, set_wedding_pet_name
 from modules.auto_updater import check_for_updates, download_and_apply_zip_update, get_installed_commit
 from modules.eye_care import EyeCareTracker
@@ -88,11 +91,16 @@ QLabel#SideBrand {{
     padding: 4px 8px;
 }}
 QLabel#SideSection {{
-    font-size: 10.5px;
-    font-weight: 600;
-    color: #8E8E93;
-    padding: 8px 10px 2px 10px;
-    letter-spacing: 0.5px;
+    font-size: 13px;
+    font-weight: 800;
+    color: #FFB3D9;
+    background-color: rgba(255, 111, 168, 28);
+    border: 1px solid rgba(255, 142, 192, 95);
+    border-radius: 8px;
+    padding: 6px 12px;
+    margin-top: 8px;
+    margin-bottom: 4px;
+    letter-spacing: 0.9px;
 }}
 QLabel#PageTitle {{
     font-size: 36px;
@@ -100,9 +108,10 @@ QLabel#PageTitle {{
     color: #FFFFFF;
 }}
 QLabel#Section {{
-    font-size: 13px;
-    font-weight: 600;
-    color: #F5F5F7;
+    font-size: 15px;
+    font-weight: 700;
+    color: #FFD6EB;
+    padding-bottom: 2px;
 }}
 QLabel#Hint {{
     font-size: 11px;
@@ -287,6 +296,90 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
 """
 
 
+
+
+def _apply_pink_glow(widget: QWidget, radius: float = 16.0, alpha: int = 165) -> None:
+    eff = QGraphicsDropShadowEffect(widget)
+    eff.setBlurRadius(radius)
+    eff.setOffset(0.0, 0.0)
+    eff.setColor(QColor(255, 111, 168, alpha))
+    widget.setGraphicsEffect(eff)
+
+
+_MODULE_THEMES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (
+        "comms",
+        "Telegram и коммуникации",
+        ("telegram", "tg_remote_bot", "comm_hub"),
+    ),
+    (
+        "media_voice",
+        "Голос, зрение и медиа",
+        ("soundcloud", "voice_input", "wake_word", "whisper_handsfree", "screen_ocr_tools", "web_summarizer", "screen_control"),
+    ),
+    (
+        "system_pc",
+        "Система, ПК и автоматизация",
+        ("pc_control", "shell_agent", "clipboard_sense", "anomaly_monitor", "file_manager", "window_control", "window_watcher", "global_hotkey", "resource_monitor", "auto_updater"),
+    ),
+    (
+        "dev_docs",
+        "Разработка и документы (Dev Co-Pilot)",
+        ("dev_copilot", "doc_reader"),
+    ),
+    (
+        "brain_day",
+        "Интеллект, память и расписание",
+        ("proactive_brain", "semantic_memory", "agent_planner", "second_brain", "obsidian_sync", "timers_notes", "google_search", "scenarios"),
+    ),
+    (
+        "vibe_care",
+        "Атмосфера, HUD и забота",
+        ("jarvis_hud", "wedding", "idle_chat", "eye_care", "stream_mode", "memology", "letter_swap"),
+    ),
+)
+
+_MODULE_HASHTAGS: dict[str, str] = {
+    "telegram": "#тг #телеграм #телеграмм #tg #чат #группы #сообщения #наблюдатель",
+    "tg_remote_bot": "#тг #телеграм #tg #бот #удалёнка #телефон #команды //",
+    "comm_hub": "#календарь #почта #imap #ics #встречи #тг #правила #контакты",
+    "soundcloud": "#ск #sc #саундклауд #soundcloud #музыка #треки #лайки #плейлист",
+    "voice_input": "#микрофон #голос #stt #речь #диктовка",
+    "wake_word": "#отклик #имя #микрофон #голос #перебивание #wakeword",
+    "whisper_handsfree": "#whisper #виспер #офлайн #handsfree #звонок #созвон #мьют #голос",
+    "screen_ocr_tools": "#скрин #область #ocr #текст #перевод #переводчик #экран",
+    "web_summarizer": "#youtube #ютуб #видео #субтитры #статья #выжимка #пересказ",
+    "screen_control": "#мышь #клик #экран #сетка #клавиатура #pyautogui",
+    "pc_control": "#пк #яркость #звук #наушники #wifi #bluetooth #сон #выключение #workspace #загрузки #дубли",
+    "shell_agent": "#терминал #shell #bash #powershell #консоль #команды #джарвис",
+    "clipboard_sense": "#буфер #clipboard #ошибка #traceback #ссылка #перевод",
+    "anomaly_monitor": "#cpu #ram #батарея #перегрев #процесс #монитор #джарвис",
+    "file_manager": "#файлы #папки #поиск #замена #перенос #самомодуль",
+    "window_control": "#окна #закрыть #приложения #программы",
+    "window_watcher": "#окно #контекст #тихий #игры #ide #vscode",
+    "global_hotkey": "#хоткей #клавиши #горячие #alt #ctrl #hotkey",
+    "resource_monitor": "#ресурсы #cpu #ram #память #мониторинг",
+    "auto_updater": "#обновление #github #git #zip #апдейт",
+    "dev_copilot": "#dev #git #github #гит #гитхаб #логи #код #rag #порты #туннель #pinggy #ревью",
+    "doc_reader": "#pdf #docx #xlsx #csv #word #excel #таблицы #учебник #документы",
+    "proactive_brain": "#брифинг #погода #хронология #день #cron #привычки #расписание #obsidian",
+    "semantic_memory": "#память #поиск #семантика #memory #obsidian #обсидиан",
+    "agent_planner": "#план #агент #agent #инструменты #песочница #sys_cmd",
+    "second_brain": "#второймозг #память #сжатие #чат #архив",
+    "obsidian_sync": "#obsidian #обсидиан #заметки #vault #волт",
+    "timers_notes": "#таймер #заметки #дела #напоминалка #будильник",
+    "google_search": "#google #гугл #поиск #интернет #ссылки",
+    "scenarios": "#сценарии #триггеры #быстрые #команды #макросы",
+    "jarvis_hud": "#hud #джарвис #jarvis #телеметрия #виджет #cpu #ram #gpu",
+    "wedding": "#свадьба #любовь #романтика #нежность #ласково",
+    "idle_chat": "#бездействие #скучно #болтовня #реплики",
+    "eye_care": "#глаза #20-20-20 #здоровье #перерыв #отдых",
+    "stream_mode": "#стрим #stream #комментарии #экран #соведущий",
+    "memology": "#мемы #tiktok #тикток #сленг #шутки",
+    "letter_swap": "#опечатки #печать #текст #живой",
+}
+
+
 def _make_card(title: str = "") -> tuple[QFrame, QVBoxLayout]:
     card = QFrame()
     card.setObjectName("Card")
@@ -296,6 +389,7 @@ def _make_card(title: str = "") -> tuple[QFrame, QVBoxLayout]:
     if title:
         lbl = QLabel(title)
         lbl.setObjectName("Section")
+        _apply_pink_glow(lbl, radius=12.0, alpha=110)
         lay.addWidget(lbl)
     return card, lay
 
@@ -408,11 +502,20 @@ class SettingsWindow(QWidget):
         self._ov = overlay
         self.setObjectName("SettingsRoot")
         self.setWindowTitle(f"AURA {APP_VERSION} — Настройки")
-        self.setMinimumSize(800, 600)
-        self.resize(840, 660)
+        self.setMinimumSize(940, 720)
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            tw = min(1320, max(960, int(geo.width() * 0.70)))
+            th = min(1200, max(740, int(geo.height() * 0.88)))
+            self.resize(tw, th)
+            self.move(geo.x() + (geo.width() - tw) // 2, geo.y() + (geo.height() - th) // 2)
+        else:
+            self.resize(1220, 980)
         self.setStyleSheet(_SETTINGS_STYLE)
 
         self._res_timer = QTimer(self)
+        self._res_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._res_timer.setInterval(2500)
         self._res_timer.timeout.connect(self._update_resources_label)
 
@@ -458,7 +561,7 @@ class SettingsWindow(QWidget):
 
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(225)
+        sidebar.setFixedWidth(340)
         s_lay = QVBoxLayout(sidebar)
         s_lay.setContentsMargins(12, 16, 12, 14)
         s_lay.setSpacing(3)
@@ -473,10 +576,16 @@ class SettingsWindow(QWidget):
 
         nav_scroll = QScrollArea()
         nav_scroll.setWidgetResizable(True)
+        nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         nav_container = QWidget()
         nav_lay = QVBoxLayout(nav_container)
         nav_lay.setContentsMargins(0, 4, 2, 4)
         nav_lay.setSpacing(3)
+
+        base_sec_lbl = QLabel("✦ ОСНОВНОЕ")
+        base_sec_lbl.setObjectName("SideSection")
+        _apply_pink_glow(base_sec_lbl, radius=18.0, alpha=150)
+        nav_lay.addWidget(base_sec_lbl)
 
         base_pages = [
             ("Общие", self._build_general_page()),
@@ -490,8 +599,9 @@ class SettingsWindow(QWidget):
         for idx, (label, widget) in enumerate(base_pages):
             self._add_nav_item(nav_lay, label, widget, checked=(idx == 0))
 
-        self._mod_sec_lbl = QLabel("МОДУЛИ")
+        self._mod_sec_lbl = QLabel("✦ МОДУЛИ")
         self._mod_sec_lbl.setObjectName("SideSection")
+        _apply_pink_glow(self._mod_sec_lbl, radius=18.0, alpha=150)
         nav_lay.addWidget(self._mod_sec_lbl)
 
         dynamic_defs = [
@@ -522,8 +632,9 @@ class SettingsWindow(QWidget):
             self._dynamic_nav[tab_key] = (btn, page_idx, anim)
 
         self._nav_lay = nav_lay
-        for spec in get_modules_by_category("custom"):
-            if spec.settings_schema:
+        _covered_ids = set(self._dynamic_nav.keys()) | {"voice_input", "wake_word", "soundcloud"}
+        for spec in get_modules_by_category("extra") + get_modules_by_category("custom"):
+            if spec.settings_schema and spec.id not in _covered_ids:
                 self._register_custom_dynamic_tab(spec)
 
         nav_lay.addStretch()
@@ -687,6 +798,37 @@ class SettingsWindow(QWidget):
         row.addWidget(self._name_edit, stretch=1)
         row.addWidget(save_name_btn)
         n_lay.addLayout(row)
+
+        _add_divider(n_lay)
+        tag_lbl = QLabel("Единый тег (над баблом Ауры и подпись в Telegram)")
+        tag_lbl.setObjectName("Hint")
+        n_lay.addWidget(tag_lbl)
+
+        cur_tag = get_aura_tag()
+        tag_pre_cb = PinkComboBox()
+        cur_t_idx = 0
+        for idx_t, st_t in enumerate(TG_PREFIX_STYLES):
+            tag_pre_cb.addItem(st_t, st_t)
+            if st_t == cur_tag:
+                cur_t_idx = idx_t
+        tag_pre_cb.setCurrentIndex(cur_t_idx)
+        tag_pre_cb.currentIndexChanged.connect(
+            lambda _i: (self._aura_tag_edit.setText(str(tag_pre_cb.currentData() or "")), self._apply_aura_tag())
+        )
+        n_lay.addWidget(tag_pre_cb)
+
+        tag_row = QHBoxLayout()
+        tag_row.setSpacing(8)
+        self._aura_tag_edit = QLineEdit(cur_tag)
+        self._aura_tag_edit.setMaxLength(40)
+        self._aura_tag_edit.setPlaceholderText("~-~「Aura」-~-")
+        save_tag_btn = QPushButton("Применить")
+        save_tag_btn.setObjectName("MacPrimary")
+        save_tag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_tag_btn.clicked.connect(self._apply_aura_tag)
+        tag_row.addWidget(self._aura_tag_edit, stretch=1)
+        tag_row.addWidget(save_tag_btn)
+        n_lay.addLayout(tag_row)
 
         _add_divider(n_lay)
         ph_lbl = QLabel("Надпись в поле ввода (оставь пустым для авто)")
@@ -868,6 +1010,13 @@ class SettingsWindow(QWidget):
         if res == QMessageBox.StandardButton.Yes:
             self._ov._factory_reset()
 
+    def _apply_aura_tag(self) -> None:
+        raw = self._aura_tag_edit.text().strip()
+        if not raw:
+            return
+        self._ov._select_aura_tag(raw)
+        self._ov._set_bot_text(f"Общий тег обновлён: {raw}")
+
     def _apply_name(self) -> None:
         raw = self._name_edit.text().strip()
         if not raw:
@@ -906,7 +1055,7 @@ class SettingsWindow(QWidget):
         for spec in get_modules_by_category("base"):
             rb = QRadioButton(spec.title)
             rb.setChecked(spec.id == cur_base)
-            rb.toggled.connect(lambda checked, mid=spec.id: checked and (self._ov._select_base_module(mid), self._local_llm_box.set_expanded(mid == "local_llm", animated=True), self._api_llm_box.set_expanded(mid == "api_llm", animated=True)))
+            rb.toggled.connect(lambda checked, mid=spec.id: checked and (self._ov._select_base_module(mid), self._local_llm_box.set_expanded(mid == "local_llm", animated=True), self._api_llm_box.set_expanded(mid == "api_llm", animated=True), self._vision_outer_box.set_expanded(mid in ("local_llm", "api_llm"), animated=True)))
             base_group.addButton(rb)
             b_lay.addWidget(rb)
             desc = QLabel(f"    {spec.description}")
@@ -965,35 +1114,141 @@ class SettingsWindow(QWidget):
         api_box_lay.addLayout(key_row)
         b_lay.addWidget(self._api_llm_box)
 
+        # Отдельная Vision-модель для скриншотов и фото (экономия бюджета + общая история без base64)
+        self._vision_outer_box, vis_out_lay = _make_sub_block()
+        _add_divider(vis_out_lay)
+        self._vision_fields_box, vis_f_lay = _make_sub_block()
+
+        def _on_vis_toggle(ch: bool) -> None:
+            update_settings(vision_model_enabled=bool(ch))
+            self._vision_fields_box.set_expanded(bool(ch), animated=True)
+
+        _add_toggle_row(
+            vis_out_lay,
+            "Отдельная Vision-модель для скриншотов и фото",
+            "Текст обрабатывает дешёвая/локальная модель, а картинки и скрины — указанная Vision-модель (в общую историю сохраняется только текст без base64).",
+            bool(cfg.vision_enabled),
+            _on_vis_toggle,
+        )
+        v_row1 = QHBoxLayout()
+        v_row1.setSpacing(6)
+        self._vis_url_edit = QLineEdit(cfg.vision_url)
+        self._vis_url_edit.setPlaceholderText("Vision URL (пусто = как у основной, напр. https://openrouter.ai/api/v1)")
+        self._vis_model_edit = QLineEdit(cfg.vision_model)
+        self._vis_model_edit.setPlaceholderText("Vision модель (напр. gemini-2.5-flash / gpt-4o-mini)")
+        v_row1.addWidget(self._vis_url_edit, stretch=2)
+        v_row1.addWidget(self._vis_model_edit, stretch=1)
+        vis_f_lay.addLayout(v_row1)
+
+        v_row2 = QHBoxLayout()
+        v_row2.setSpacing(6)
+        self._vis_key_edit = QLineEdit(cfg.vision_api_key)
+        self._vis_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._vis_key_edit.setPlaceholderText("Vision API-ключ (оставь пустым, если ключ тот же)")
+        save_vis_btn = QPushButton("Сохранить")
+        save_vis_btn.setObjectName("MacPrimary")
+        save_vis_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_vis_btn.clicked.connect(self._save_llm_api_settings)
+        v_row2.addWidget(self._vis_key_edit, stretch=1)
+        v_row2.addWidget(save_vis_btn)
+        vis_f_lay.addLayout(v_row2)
+
+        self._vision_fields_box.set_expanded(bool(cfg.vision_enabled), animated=False)
+        vis_out_lay.addWidget(self._vision_fields_box)
+        b_lay.addWidget(self._vision_outer_box)
+
         self._local_llm_box.set_expanded(cur_base == "local_llm", animated=False)
         self._api_llm_box.set_expanded(cur_base == "api_llm", animated=False)
+        self._vision_outer_box.set_expanded(cur_base in ("local_llm", "api_llm"), animated=False)
+
+        # Плавный поиск по модулям и #хештегам
+        search_card, sr_lay = _make_card("Поиск модулей по названию и #хештегам")
+        sr_row = QHBoxLayout()
+        sr_row.setSpacing(8)
+        self._mod_search_edit = QLineEdit()
+        self._mod_search_edit.setPlaceholderText("Начни вводить: тг, ск, голос, гит, hud, pdf, календарь, #бот…")
+        self._mod_search_edit.textChanged.connect(self._on_module_search_changed)
+        clr_sr = QPushButton("Сброс")
+        clr_sr.setObjectName("MacSecondary")
+        clr_sr.setCursor(Qt.CursorShape.PointingHandCursor)
+        clr_sr.clicked.connect(self._mod_search_edit.clear)
+        sr_row.addWidget(self._mod_search_edit, stretch=1)
+        sr_row.addWidget(clr_sr)
+        sr_lay.addLayout(sr_row)
 
         all_extras = get_modules_by_category("extra")
-        tg_specs = [m for m in all_extras if m.id in TELEGRAM_MODULE_IDS]
-        other_extras = [m for m in all_extras if m.id not in TELEGRAM_MODULE_IDS]
+        spec_by_id = {m.id: m for m in all_extras}
+        # Подмодули Telegram живут внутри вкладки «Telegram», поэтому в общем списке их не дублируем
+        sub_tg_skip = set(TELEGRAM_MODULE_IDS) - {"telegram"}
 
-        tg_card, tg_lay = _make_card("Telegram (единый модуль)")
-        _add_toggle_row(
-            tg_lay,
-            "Telegram (все функции: чат, голосовые, файлы, анализ, наблюдатель)",
-            "Один общий подключаемый модуль. Все подмодули и настройки Telegram находятся внутри вкладки «Telegram» слева.",
-            is_module_enabled("telegram"),
-            lambda checked: self._on_module_toggled("telegram", checked),
-        )
+        self._mod_search_groups: list[tuple[CollapsibleSubBlock, list[tuple[CollapsibleSubBlock, str]]]] = []
+        placed_ids: set[str] = set()
+        theme_wrappers: list[QWidget] = []
 
-        extra_card, e_lay = _make_card("Дополнительные модули (автоматически подключаются в Инструкцию)")
-        for idx, spec in enumerate(other_extras):
+        def _make_module_row_block(mid: str, title: str, desc: str) -> tuple[CollapsibleSubBlock, str]:
+            tags = _MODULE_HASHTAGS.get(mid, f"#{mid}")
+            blk = CollapsibleSubBlock(expanded=True, parent=self)
+            row_lay = blk.content_layout
+            row_lay.setContentsMargins(0, 4, 0, 4)
+            row_lay.setSpacing(3)
             _add_toggle_row(
-                e_lay,
-                spec.title,
-                spec.description,
-                is_module_enabled(spec.id),
-                lambda checked, mid=spec.id: self._on_module_toggled(mid, checked),
+                row_lay,
+                title,
+                f"{desc}\n{tags}",
+                is_module_enabled(mid),
+                lambda checked, m_id=mid: self._on_module_toggled(m_id, checked),
             )
-            if idx < len(other_extras) - 1:
-                _add_divider(e_lay)
+            _add_divider(row_lay)
+            hay = f"{mid} {title} {desc} {tags}".lower()
+            return blk, hay
 
-        # Карточка пользовательских модулей
+        for _theme_key, theme_title, mod_ids in _MODULE_THEMES:
+            group_entries: list[tuple[CollapsibleSubBlock, str]] = []
+            card_w, card_lay = _make_card(f"✦ {theme_title}")
+            for mid in mod_ids:
+                if mid in sub_tg_skip or mid in placed_ids:
+                    continue
+                if mid == "telegram":
+                    blk, hay = _make_module_row_block(
+                        "telegram",
+                        "Telegram (все функции: чат, группы, голосовые, файлы, наблюдатель)",
+                        "Один общий модуль Telegram Web. Все подмодули и автоответ настраиваются во вкладке «Telegram» слева.",
+                    )
+                    group_entries.append((blk, hay))
+                    card_lay.addWidget(blk)
+                    placed_ids.add(mid)
+                elif mid in spec_by_id:
+                    sp = spec_by_id[mid]
+                    blk, hay = _make_module_row_block(sp.id, sp.title, sp.description)
+                    group_entries.append((blk, hay))
+                    card_lay.addWidget(blk)
+                    placed_ids.add(mid)
+
+            if group_entries:
+                grp_wrap = CollapsibleSubBlock(expanded=True, parent=self)
+                grp_wrap.content_layout.setContentsMargins(0, 0, 0, 0)
+                grp_wrap.content_layout.addWidget(card_w)
+                self._mod_search_groups.append((grp_wrap, group_entries))
+                theme_wrappers.append(grp_wrap)
+
+        # Любые оставшиеся extra-модули, не попавшие в тематики
+        leftover_entries: list[tuple[CollapsibleSubBlock, str]] = []
+        leftover_card, lo_lay = _make_card("✦ Прочие модули")
+        for sp in all_extras:
+            if sp.id in placed_ids or sp.id in sub_tg_skip:
+                continue
+            blk, hay = _make_module_row_block(sp.id, sp.title, sp.description)
+            leftover_entries.append((blk, hay))
+            lo_lay.addWidget(blk)
+            placed_ids.add(sp.id)
+        if leftover_entries:
+            lo_wrap = CollapsibleSubBlock(expanded=True, parent=self)
+            lo_wrap.content_layout.setContentsMargins(0, 0, 0, 0)
+            lo_wrap.content_layout.addWidget(leftover_card)
+            self._mod_search_groups.append((lo_wrap, leftover_entries))
+            theme_wrappers.append(lo_wrap)
+
+        # Карточка пользовательских модулей (оставляем нетронутой и без тематик!)
         custom_card, c_lay = _make_card("Пользовательские модули (modules/custom)")
         self._custom_list_layout = QVBoxLayout()
         self._custom_list_layout.setSpacing(8)
@@ -1017,7 +1272,22 @@ class SettingsWindow(QWidget):
         self._pp_blur_box.set_expanded(is_module_enabled("game_pingpong"), animated=False)
         p_lay.addWidget(self._pp_blur_box)
 
-        return _wrap_page("Модули", [base_card, tg_card, extra_card, custom_card, paid_card], header_extra=plus_wrap)
+        return _wrap_page(
+            "Модули",
+            [search_card, base_card, *theme_wrappers, custom_card, paid_card],
+            header_extra=plus_wrap,
+        )
+
+    def _on_module_search_changed(self, raw_query: str) -> None:
+        tokens = [t.lstrip("#") for t in (raw_query or "").strip().lower().split() if t.lstrip("#")]
+        for grp_wrap, entries in getattr(self, "_mod_search_groups", []):
+            any_hit = False
+            for row_blk, hay in entries:
+                matched = (not tokens) or all(tok in hay for tok in tokens)
+                if matched:
+                    any_hit = True
+                row_blk.set_expanded(matched, animated=True)
+            grp_wrap.set_expanded(any_hit, animated=True)
 
     def _rebuild_custom_modules_list(self) -> None:
         if self._custom_list_layout is None:
@@ -1201,6 +1471,10 @@ class SettingsWindow(QWidget):
         cfg.llm_url = self._api_url_edit.text().strip()
         cfg.llm_model = self._api_model_edit.text().strip()
         cfg.llm_api_key = self._api_key_edit.text().strip()
+        if hasattr(self, "_vis_url_edit"):
+            cfg.vision_url = self._vis_url_edit.text().strip()
+            cfg.vision_model = self._vis_model_edit.text().strip()
+            cfg.vision_api_key = self._vis_key_edit.text().strip()
         save_custom_api_config(cfg)
         self._ov._set_bot_text("Настройки ядра ИИ сохранены!")
 
@@ -1214,11 +1488,13 @@ class SettingsWindow(QWidget):
 
     def _build_voice_page(self) -> QWidget:
         cfg_v = load_custom_api_config()
-        cur_vmode = cfg_v.voice_mode if cfg_v.voice_mode in ("local", "api") else "local"
+        raw_vm = str(load_settings().get("voice_engine_mode", cfg_v.voice_mode) or "local").strip().lower()
+        cur_vmode = raw_vm if raw_vm in ("local", "voxra", "api") else "local"
         tts_card, t_lay = _make_card("Синтез речи и выбор способа озвучки")
 
         self._voice_body_box, vb_lay = _make_sub_block()
         self._voice_local_box, vl_lay = _make_sub_block()
+        self._voice_voxra_box, vx_lay = _make_sub_block()
         self._voice_api_box, va_lay = _make_sub_block()
 
         def _on_voice_on_toggle(checked: bool) -> None:
@@ -1237,16 +1513,20 @@ class SettingsWindow(QWidget):
 
         def _on_vmode_change(val) -> None:
             m = str(val)
-            update_settings(voice_engine_mode=m)
+            update_settings(voice_engine_mode=m, voxra_autostart=(m == "voxra"))
             self._voice_local_box.set_expanded(m == "local", animated=True)
+            self._voice_voxra_box.set_expanded(m == "voxra", animated=True)
             self._voice_api_box.set_expanded(m == "api", animated=True)
+            if m == "voxra":
+                self._sync_and_start_voxra_async()
 
         _add_combo_row(
             vb_lay,
             "Способ озвучки",
             [
                 ("local", "Локальный синтез (Silero TTS / RVC v2)"),
-                ("api", "Голос по API (OpenAI-совместимый TTS)"),
+                ("voxra", "VOXRA Studio (автозапуск в фоне + авто-API)"),
+                ("api", "Свой TTS API (OpenAI-совместимый)"),
             ],
             cur_vmode,
             _on_vmode_change,
@@ -1333,15 +1613,86 @@ class SettingsWindow(QWidget):
         vrow2.addWidget(save_vapi)
         va_lay.addLayout(vrow2)
 
+        # Настройки VOXRA Studio (автозапуск в фоне и автоподхват API)
+        _add_divider(vx_lay)
+        vx_info = QLabel(
+            "При старте AURA автоматически подхватывает ключ и порт из VOXRA/data/settings.json "
+            "и запускает API-сервер VOXRA в фоне (без открытия окна студии). При выходе из AURA сервер сам останавливается."
+        )
+        vx_info.setObjectName("Hint")
+        vx_info.setWordWrap(True)
+        vx_lay.addWidget(vx_info)
+
+        det_dir = detect_voxra_dir()
+        vx_dir_row = QHBoxLayout()
+        vx_dir_row.setSpacing(6)
+        self._voxra_dir_edit = QLineEdit(str(det_dir) if det_dir else str(load_settings().get("voxra_dir", "")))
+        self._voxra_dir_edit.setPlaceholderText("Путь к папке VOXRA (например /home/user/Work/Me/VOXRA)")
+        pick_vx = QPushButton("Выбрать…")
+        pick_vx.setObjectName("MacSecondary")
+        pick_vx.setCursor(Qt.CursorShape.PointingHandCursor)
+        pick_vx.clicked.connect(self._pick_voxra_dir)
+        vx_dir_row.addWidget(self._voxra_dir_edit, stretch=1)
+        vx_dir_row.addWidget(pick_vx)
+        vx_lay.addLayout(vx_dir_row)
+
+        host_vx, port_vx, _k_vx = get_voxra_endpoint_info(det_dir)
+        is_up = check_voxra_health(host_vx, port_vx, timeout=0.6)
+        self._voxra_status_lbl = QLabel(
+            f"VOXRA API: ● Активен (http://{host_vx}:{port_vx})"
+            if is_up
+            else f"VOXRA API: ○ Не запущен (http://{host_vx}:{port_vx})"
+        )
+        self._voxra_status_lbl.setObjectName("ResBadge")
+        vx_lay.addWidget(self._voxra_status_lbl)
+
+        vx_btn_row = QHBoxLayout()
+        vx_btn_row.setSpacing(8)
+        vx_conn_btn = QPushButton("Подключить и запустить VOXRA в фоне")
+        vx_conn_btn.setObjectName("MacPrimary")
+        vx_conn_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        vx_conn_btn.clicked.connect(self._sync_and_start_voxra_async)
+        vx_btn_row.addWidget(vx_conn_btn, stretch=1)
+        vx_lay.addLayout(vx_btn_row)
+
         self._voice_local_box.set_expanded(cur_vmode == "local", animated=False)
+        self._voice_voxra_box.set_expanded(cur_vmode == "voxra", animated=False)
         self._voice_api_box.set_expanded(cur_vmode == "api", animated=False)
         vb_lay.addWidget(self._voice_local_box)
+        vb_lay.addWidget(self._voice_voxra_box)
         vb_lay.addWidget(self._voice_api_box)
 
         self._voice_body_box.set_expanded(not self._ov._voice_muted, animated=False)
         t_lay.addWidget(self._voice_body_box)
 
         return _wrap_page("Голос (TTS / RVC)", [tts_card])
+
+    def _pick_voxra_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Выбери папку проекта VOXRA")
+        if d:
+            self._voxra_dir_edit.setText(d)
+            update_settings(voxra_dir=d)
+            self._sync_and_start_voxra_async()
+
+    def _sync_and_start_voxra_async(self) -> None:
+        from pathlib import Path as _P
+        raw_d = self._voxra_dir_edit.text().strip() if hasattr(self, "_voxra_dir_edit") else ""
+        root = _P(raw_d).expanduser() if raw_d else detect_voxra_dir()
+        if hasattr(self, "_voxra_status_lbl"):
+            self._voxra_status_lbl.setText("VOXRA API: Подключаюсь и поднимаю сервер в фоне…")
+
+        def _bg() -> None:
+            ok_s, msg_s = sync_voxra_api_settings(root, set_mode_voxra=True)
+            if not ok_s:
+                QTimer.singleShot(0, lambda m=msg_s: hasattr(self, "_voxra_status_lbl") and self._voxra_status_lbl.setText(f"VOXRA API: {m}"))
+                return
+            ok_r, msg_r = start_voxra_background(root, wait_sec=14.0)
+            QTimer.singleShot(0, lambda ok=ok_r, m=msg_r: (
+                hasattr(self, "_voxra_status_lbl") and self._voxra_status_lbl.setText(f"VOXRA API: {'● ' if ok else '○ '}{m}"),
+                self._ov._set_bot_text(m),
+            ))
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     def _save_voice_api_settings(self) -> None:
         cfg = load_custom_api_config()
@@ -1523,6 +1874,14 @@ class SettingsWindow(QWidget):
             self._ov._toggle_autohide_chat_input,
         )
         _add_divider(lay)
+        _add_toggle_row(
+            lay,
+            "Показывать кнопки скриншота («глазик» и «фотоаппарат»)",
+            "Выключи, если используешь текстовую LLM по API без Vision-модели и не хочешь случайно отправлять скриншоты.",
+            bool(load_settings().get("show_screen_buttons", True)),
+            self._ov._toggle_screen_buttons,
+        )
+        _add_divider(lay)
         _add_combo_row(
             lay,
             "Задержка фотоаппарата (скрин с задержкой)",
@@ -1649,29 +2008,21 @@ class SettingsWindow(QWidget):
             self._ov._toggle_tg_auto,
         )
         _add_divider(lay)
-        self._tg_pref_box, tgp_lay = _make_sub_block()
-        _add_divider(tgp_lay)
-        _add_combo_row(
-            tgp_lay,
-            "Стиль подписи",
-            [(s, s) for s in TG_PREFIX_STYLES],
-            self._ov._tg_prefix_text if self._ov._tg_prefix_text in TG_PREFIX_STYLES else TG_PREFIX_STYLES[0],
-            self._ov._select_tg_prefix_text,
-        )
-        custom_pref = QPushButton("Задать свой текст подписи…")
-        custom_pref.setObjectName("MacSecondary")
-        custom_pref.setCursor(Qt.CursorShape.PointingHandCursor)
-        custom_pref.clicked.connect(self._ov._edit_custom_tg_prefix)
-        tgp_lay.addWidget(custom_pref)
         _add_toggle_row(
             lay,
-            "Подписывать сообщения в Telegram",
-            "Добавлять верхнюю шапку, чтобы отличать её реплики от твоих.",
+            "Подписывать сообщения в Telegram общим тегом",
+            f"Добавляет сверху общий тег («{get_aura_tag()}»). Сам тег настраивается в разделе «Общие» (единый с баблом).",
             self._ov._tg_prefix,
-            lambda ch: (self._ov._toggle_tg_prefix(ch), self._tg_pref_box.set_expanded(bool(ch), animated=True)),
+            self._ov._toggle_tg_prefix,
         )
-        self._tg_pref_box.set_expanded(bool(self._ov._tg_prefix), animated=False)
-        lay.addWidget(self._tg_pref_box)
+        _add_divider(lay)
+        _add_toggle_row(
+            lay,
+            "Отключить звуки Telegram в Chromium (тихий ТГ)",
+            "Глушит уведомления и аудио только на вкладке Telegram Web, не затрагивая музыку из SoundCloud.",
+            bool(load_settings().get("tg_mute_audio", True)),
+            lambda ch: update_settings(tg_mute_audio=bool(ch)),
+        )
         _add_divider(lay)
         _add_combo_row(
             lay,
@@ -1730,6 +2081,14 @@ class SettingsWindow(QWidget):
             [("ты", "На «ты» (Тебе написали…)"), ("вы", "На «вы» (Вам написали…)"), ("wedding", "Как в модуле Свадьба")],
             get_watcher_address_mode(),
             lambda val: set_watcher_address_mode(str(val)),
+        )
+        _add_divider(tgw_lay)
+        _add_toggle_row(
+            tgw_lay,
+            "Автоматически отвечать тем, кто напишет (без спроса)",
+            "Если включено — при новом сообщении в Telegram (личка или группа) Аура сама прочитает и ответит без вопроса «Посмотреть? Ответить?».",
+            bool(load_settings().get("tg_watcher_auto_reply", False)),
+            lambda ch: update_settings(tg_watcher_auto_reply=bool(ch)),
         )
         _add_toggle_row(
             s_lay,
@@ -1822,22 +2181,73 @@ class SettingsWindow(QWidget):
         return _wrap_page("Второй мозг", [card])
 
     def _build_mic_page(self) -> QWidget:
-        card, lay = _make_card("Микрофон и отклик по имени")
+        card, lay = _make_card("Микрофон, режимы записи и отклик по имени")
+        s = load_settings()
+        cur_mode = str(s.get("stt_mode", "auto_smart") or "auto_smart")
+        if cur_mode not in ("auto_smart", "toggle", "fast"):
+            cur_mode = "auto_smart"
+
+        self._stt_auto_box, stt_auto_lay = _make_sub_block()
+
+        def _on_stt_mode_change(val) -> None:
+            m = str(val)
+            update_settings(stt_mode=m)
+            self._stt_auto_box.set_expanded(m != "toggle", animated=True)
+
+        _add_combo_row(
+            lay,
+            "Режим голосового ввода",
+            [
+                ("auto_smart", "Умная пауза (стабильный, не обрывает речь)"),
+                ("toggle", "Ручной (нажал → говоришь → нажал снова)"),
+                ("fast", "Быстрые команды (короткая пауза 0.9 сек)"),
+            ],
+            cur_mode,
+            _on_stt_mode_change,
+        )
+
+        _add_divider(stt_auto_lay)
+        cur_sens = str(s.get("stt_sensitivity", "auto") or "auto")
+        _add_combo_row(
+            stt_auto_lay,
+            "Чувствительность к голосу (шумоподавление)",
+            [
+                ("auto", "Авто (адаптивная медиана шума)"),
+                ("high", "Высокая (тихий микрофон / шёпот)"),
+                ("medium", "Средняя (обычная комната)"),
+                ("low", "Низкая (шумный ПК / вентиляторы)"),
+            ],
+            cur_sens if cur_sens in ("auto", "high", "medium", "low") else "auto",
+            lambda val: update_settings(stt_sensitivity=str(val)),
+        )
+        _add_divider(stt_auto_lay)
+        cur_pause = float(s.get("stt_pause_sec", 2.2))
+        _add_combo_row(
+            stt_auto_lay,
+            "Пауза тишины до отправки",
+            [(1.2, "1.2 сек (быстро)"), (1.8, "1.8 сек"), (2.2, "2.2 сек (рекомендуется)"), (3.0, "3.0 сек (спокойно)"), (4.0, "4.0 сек (длинные паузы)")],
+            cur_pause if cur_pause in (1.2, 1.8, 2.2, 3.0, 4.0) else 2.2,
+            lambda val: update_settings(stt_pause_sec=float(val)),
+        )
+        self._stt_auto_box.set_expanded(cur_mode != "toggle", animated=False)
+        lay.addWidget(self._stt_auto_box)
+
+        _add_divider(lay)
+        cur_max = int(float(s.get("stt_max_sec", 25)))
+        _add_combo_row(
+            lay,
+            "Макс. длина одной фразы",
+            [(15, "15 сек"), (25, "25 сек (стандарт)"), (45, "45 сек"), (60, "60 сек")],
+            cur_max if cur_max in (15, 25, 45, 60) else 25,
+            lambda val: update_settings(stt_max_sec=int(val)),
+        )
+        _add_divider(lay)
         _add_toggle_row(
             lay,
             f"Откликаться на имя («{get_assistant_name()}»)",
-            "Фоновое прослушивание: при отклике загорается кнопка микрофона.",
+            "Фоновое прослушивание и перебивание: скажи её имя, чтобы мгновенно перебить озвучку. Повторный клик по микрофону останавливает запись.",
             is_module_enabled("wake_word"),
             self._ov._toggle_wake_word,
-        )
-        _add_divider(lay)
-        cur_pause = float(load_settings().get("stt_pause_sec", 1.8))
-        _add_combo_row(
-            lay,
-            "Пауза до отправки речи",
-            [(1.2, "1.2 сек (быстро)"), (1.8, "1.8 сек (стандарт)"), (2.5, "2.5 сек (длинные паузы)"), (3.5, "3.5 сек (очень долго)")],
-            cur_pause if cur_pause in (1.2, 1.8, 2.5, 3.5) else 1.8,
-            lambda val: update_settings(stt_pause_sec=float(val)),
         )
         return _wrap_page("Микрофон и Отклик", [card])
 
@@ -1885,11 +2295,37 @@ class SettingsWindow(QWidget):
                 ("auto", "Авто (mpv / прямой поток ffplay / браузер)"),
                 ("mpv", "mpv (лучше всего на Linux и Windows)"),
                 ("ffplay", "ffplay (прямой поток, без окна)"),
-                ("browser", "Браузер (100% надёжно на Windows)"),
+                ("chromium", "Встроенный Chromium (вход в аккаунт + Избранное)"),
+                ("browser", "Внешний браузер ОС"),
             ],
             self._ov._sc_player,
             self._ov._select_sc_player,
         )
+        _add_divider(lay)
+        sc_s = load_settings()
+        cur_lm = str(sc_s.get("sc_likes_mode", "auto") or "auto")
+        _add_combo_row(
+            lay,
+            "Как видеть Избранное (лайки) SoundCloud",
+            [
+                ("auto", "Авто (Chromium → фоллбэк на ник yt-dlp)"),
+                ("chromium", "Через аккаунт во встроенном Chromium"),
+                ("ytdlp", "Публичные лайки по нику (через yt-dlp)"),
+            ],
+            cur_lm if cur_lm in ("auto", "chromium", "ytdlp") else "auto",
+            lambda val: update_settings(sc_likes_mode=str(val)),
+        )
+        sc_u_row = QHBoxLayout()
+        sc_u_row.setSpacing(6)
+        self._sc_user_edit = QLineEdit(str(sc_s.get("sc_username", "") or ""))
+        self._sc_user_edit.setPlaceholderText("Ник или ссылка профиля SoundCloud (для публичных лайков)")
+        save_sc_u = QPushButton("Сохранить")
+        save_sc_u.setObjectName("MacSecondary")
+        save_sc_u.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_sc_u.clicked.connect(lambda: (update_settings(sc_username=self._sc_user_edit.text().strip()), self._ov._set_bot_text("Профиль SoundCloud сохранён!")))
+        sc_u_row.addWidget(self._sc_user_edit, stretch=1)
+        sc_u_row.addWidget(save_sc_u)
+        lay.addLayout(sc_u_row)
         _add_divider(lay)
         vol_row = QHBoxLayout()
         vol_row.setSpacing(10)
@@ -1935,10 +2371,10 @@ class SettingsWindow(QWidget):
             bool(load_settings().get("sc_show_gui", True)),
             self._ov._toggle_sc_gui,
         )
-        sc_acc_btn = QPushButton("Войти в аккаунт SoundCloud (открыть в браузере)")
-        sc_acc_btn.setObjectName("MacSecondary")
+        sc_acc_btn = QPushButton("Войти в аккаунт SoundCloud во встроенном Chromium")
+        sc_acc_btn.setObjectName("MacPrimary")
         sc_acc_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        sc_acc_btn.clicked.connect(lambda: self._ov._run_quick_sys_cmd("open_url | https://soundcloud.com/signin"))
+        sc_acc_btn.clicked.connect(self._ov._open_soundcloud_chromium)
         lay.addWidget(sc_acc_btn)
         return _wrap_page("SoundCloud", [card])
 

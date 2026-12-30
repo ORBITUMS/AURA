@@ -68,10 +68,11 @@ class _BlackjackTableCanvas(QWidget):
         self.reveal_aura = False
         self.result_banner = ""
 
+        # CoarseTimer + запуск только во время полёта карт: 0 спама precise timer на Windows
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(16)
+        self._anim_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._anim_timer.setInterval(20)
         self._anim_timer.timeout.connect(self._step_anim)
-        self._anim_timer.start()
 
     def _deck_pos(self) -> tuple[float, float]:
         return float(self.width()) - 108.0, float(self.height()) / 2.0 - 48.0
@@ -86,6 +87,7 @@ class _BlackjackTableCanvas(QWidget):
         return tx, ty
 
     def clear_table(self) -> None:
+        self._anim_timer.stop()
         self.player_cards.clear()
         self.aura_cards.clear()
         self.reveal_aura = False
@@ -103,6 +105,8 @@ class _BlackjackTableCanvas(QWidget):
             "ty": dy,
         })
         self._recompute_targets()
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
 
     def _recompute_targets(self) -> None:
         for is_pl, lst in ((True, self.player_cards), (False, self.aura_cards)):
@@ -115,9 +119,17 @@ class _BlackjackTableCanvas(QWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._recompute_targets()
+        if self.player_cards or self.aura_cards:
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+
+    def hideEvent(self, event) -> None:
+        self._anim_timer.stop()
+        super().hideEvent(event)
 
     def _step_anim(self) -> None:
         if not self.isVisible():
+            self._anim_timer.stop()
             return
         moved = False
         for lst in (self.player_cards, self.aura_cards):
@@ -125,14 +137,16 @@ class _BlackjackTableCanvas(QWidget):
                 dx = item["tx"] - item["x"]
                 dy = item["ty"] - item["y"]
                 if abs(dx) > 0.5 or abs(dy) > 0.5:
-                    # Более спокойный, кинематографичный полёт карты
-                    item["x"] += dx * 0.115
-                    item["y"] += dy * 0.115
+                    item["x"] += dx * 0.13
+                    item["y"] += dy * 0.13
                     moved = True
                 else:
                     item["x"] = item["tx"]
                     item["y"] = item["ty"]
         if moved:
+            self.update()
+        else:
+            self._anim_timer.stop()
             self.update()
 
     def _draw_card(self, p: QPainter, x: float, y: float, card: tuple[str, str, int], face_down: bool = False) -> None:
@@ -202,7 +216,10 @@ class _BlackjackTableCanvas(QWidget):
         p.drawArc(QRectF(w * 0.14, -h * 0.35, w * 0.62, h * 0.9), 200 * 16, 140 * 16)
 
         p.setPen(QColor(255, 224, 240, 215))
-        p.setFont(QFont("Segoe UI", 10.5, QFont.Weight.Bold))
+        # Фикс Windows/PyQt6: QFont принимает int, дробный размер задаётся через setPointSizeF
+        lbl_font = QFont("Segoe UI", 10, QFont.Weight.Bold)
+        lbl_font.setPointSizeF(10.5)
+        p.setFont(lbl_font)
         a_pts = _format_hand_pts([c["card"] for c in self.aura_cards], self.rules) if self.reveal_aura else "?"
         p_pts = _format_hand_pts([c["card"] for c in self.player_cards], self.rules)
         p.drawText(QRectF(24, 16, 360, 22), Qt.AlignmentFlag.AlignLeft, f"Оппонент ({get_assistant_name()}): {a_pts}")
@@ -370,7 +387,6 @@ class BlackjackWindow(QWidget):
         self._table.clear_table()
         self._score_lbl.setText(f"Побед: {self._wins}  •  Поражений: {self._losses}")
 
-        # Спокойная пошаговая раздача 4 стартовых карт
         self._deal_one(True)
         QTimer.singleShot(340, lambda: rid == self._round_id and self._deal_one(False))
         QTimer.singleShot(680, lambda: rid == self._round_id and self._deal_one(True))
@@ -407,7 +423,6 @@ class BlackjackWindow(QWidget):
         self._hit_btn.setEnabled(False)
         self._stand_btn.setEnabled(False)
         self._deal_one(True)
-        # Ждём, пока карта долетит до руки, прежде чем проверять перебор / 21
         QTimer.singleShot(560, lambda: self._after_player_hit(rid))
 
     def _after_player_hit(self, rid: int) -> None:
@@ -434,7 +449,6 @@ class BlackjackWindow(QWidget):
         self._busy_turn = True
         self._hit_btn.setEnabled(False)
         self._stand_btn.setEnabled(False)
-        # 1) Сначала раскрываем скрытую карту Ауры и даём её разглядеть
         self._table.reveal_aura = True
         self._table.update()
         QTimer.singleShot(680, lambda: self._dealer_step(rid))
@@ -444,11 +458,9 @@ class BlackjackWindow(QWidget):
             return
         a_val, _ = _hand_value_info(self._aura, self._rules)
         if a_val < 17 and self._deck:
-            # 2) Аура добирает по одной карте с паузой 650ms
             self._deal_one(False)
             QTimer.singleShot(650, lambda: self._dealer_step(rid))
         else:
-            # 3) Короткая интригующая пауза и объявление результата
             QTimer.singleShot(550, lambda: self._resolve_winner(rid))
 
     def _resolve_winner(self, rid: int) -> None:

@@ -1,3 +1,4 @@
+# AURA 5.9
 import base64
 import mimetypes
 from pathlib import Path
@@ -11,7 +12,7 @@ except ImportError:
 
 from config import TELEGRAM_WEB_URL, TG_CHAT_HISTORY_LIMIT, TG_PREFIX_STYLES, TG_PREFIX_TEXT
 from core.module_manager import get_assistant_name
-from core.settings import get_owner_aliases, load_settings
+from core.settings import get_aura_tag, get_owner_aliases, load_settings
 
 _MSG_BOX_SELECTORS = (
     ".chat.active .input-message-container .input-message-input[contenteditable='true']:not(.input-field-input-fake)",
@@ -30,6 +31,44 @@ _INLINE_RESULT_SELECTORS = (
     ".autocomplete-helper .autocomplete-peer-helper-list-element",
     ".autocomplete-helper .super-sticker",
 )
+
+# Точечный мьют ТОЛЬКО для web.telegram.org — звук SoundCloud в соседней вкладке Chromium остаётся нетронутым!
+JS_MUTE_TELEGRAM_ONLY = """
+(() => {
+    try {
+        if (!location.hostname || !location.hostname.includes('telegram.org')) return;
+        if (window.__auraTgMuted) return;
+        window.__auraTgMuted = true;
+
+        const origPlay = HTMLMediaElement.prototype.play;
+        HTMLMediaElement.prototype.play = function(...args) {
+            try { this.muted = true; this.volume = 0; } catch (e) {}
+            return Promise.resolve();
+        };
+
+        const OrigAudio = window.Audio;
+        if (OrigAudio) {
+            window.Audio = function(...args) {
+                const a = new OrigAudio(...args);
+                try { a.muted = true; a.volume = 0; } catch (e) {}
+                return a;
+            };
+            window.Audio.prototype = OrigAudio.prototype;
+        }
+
+        const silenceAll = () => {
+            document.querySelectorAll('audio, video').forEach(el => {
+                try { el.muted = true; el.volume = 0; } catch (e) {}
+            });
+        };
+        silenceAll();
+        const obs = new MutationObserver(silenceAll);
+        if (document.documentElement) {
+            obs.observe(document.documentElement, { childList: true, subtree: true });
+        }
+    } catch (e) {}
+})();
+"""
 
 _JS_READ_HISTORY = """
 (limit) => {
@@ -55,7 +94,7 @@ _JS_READ_HISTORY = """
 
         let sender = isOut ? 'Пользователь' : lastSender;
         if (isIn) {
-            const nameEl = b.querySelector('.name .peer-title, .bubble-name .peer-title');
+            const nameEl = b.querySelector('.name .peer-title, .bubble-name .peer-title, .colored-name, .peer-title');
             if (nameEl && nameEl.innerText.trim()) {
                 sender = nameEl.innerText.trim();
                 lastSender = sender;
@@ -83,6 +122,22 @@ class TelegramWebClient:
         self._active_chat: str | None = None
         self.last_poll_from_owner: bool = True
 
+        # Регистрируем перехватчик звука на уровне контекста (срабатывает ТОЛЬКО на telegram.org)
+        if bool(load_settings().get("tg_mute_audio", True)):
+            try:
+                self._context.add_init_script(JS_MUTE_TELEGRAM_ONLY)
+            except Exception:
+                pass
+
+    def _apply_mute_if_needed(self, page: Page) -> None:
+        if not bool(load_settings().get("tg_mute_audio", True)):
+            return
+        try:
+            if "telegram.org" in (page.url or ""):
+                page.evaluate(JS_MUTE_TELEGRAM_ONLY)
+        except Exception:
+            pass
+
     def _default_limit(self) -> int:
         saved = load_settings().get("tg_history_limit", TG_CHAT_HISTORY_LIMIT)
         try:
@@ -91,14 +146,14 @@ class TelegramWebClient:
             return TG_CHAT_HISTORY_LIMIT
 
     def _is_aura_message(self, raw_text: str) -> bool:
-        """Определяет по верхней подписи, что сообщение отправила сама помощница."""
+        """Определяет по верхней подписи (общему тегу), что сообщение отправила сама помощница."""
         first_line = raw_text.splitlines()[0].strip() if raw_text else ""
         if not first_line:
             return False
 
         name_low = get_assistant_name().lower()
-        saved_prefix = str(load_settings().get("tg_prefix_text", TG_PREFIX_TEXT)).strip()
-        prefixes = {saved_prefix, TG_PREFIX_TEXT, *TG_PREFIX_STYLES}
+        cur_tag = get_aura_tag().strip()
+        prefixes = {cur_tag, TG_PREFIX_TEXT, *TG_PREFIX_STYLES}
 
         if first_line.lower().startswith(("аура:", f"{name_low}:")):
             return True
@@ -126,12 +181,14 @@ class TelegramWebClient:
             if self._page is None:
                 self._page = self._context.new_page()
                 self._page.goto(TELEGRAM_WEB_URL, wait_until="domcontentloaded")
+        self._apply_mute_if_needed(self._page)
         return self._page
 
     def open_for_login(self) -> None:
         page = self._ensure_page()
         if "web.telegram.org" not in page.url:
             page.goto(TELEGRAM_WEB_URL, wait_until="domcontentloaded")
+        self._apply_mute_if_needed(page)
         page.bring_to_front()
 
     def _get_open_chat_title(self, page: Page) -> str:
@@ -149,8 +206,19 @@ class TelegramWebClient:
                 pass
         return ""
 
+    def _open_forum_topic_if_needed(self, page: Page) -> None:
+        """Если открыта группа-форум (список тем), заходит в основную/первую тему, чтобы появилось поле ввода."""
+        try:
+            if self._find_visible_msg_box(page) is not None:
+                return
+            topics = page.locator(".forum-topic, .chatlist-chat[data-thread-id], .topic-item")
+            if topics.count() > 0 and topics.first.is_visible():
+                topics.first.click()
+                time.sleep(0.6)
+        except Exception:
+            pass
+
     def _wait_chat_loaded(self, page: Page, expected_name: str, timeout: float = 4.0) -> None:
-        """Ждёт смены активного чата и появления сообщений в нём."""
         deadline = time.time() + timeout
         needle = expected_name.lower()
         while time.time() < deadline:
@@ -162,8 +230,10 @@ class TelegramWebClient:
                 pass
             if title and needle in title.lower() and has_bubbles:
                 time.sleep(0.25)
+                self._open_forum_topic_if_needed(page)
                 return
             time.sleep(0.2)
+        self._open_forum_topic_if_needed(page)
 
     def _find_visible_msg_box(self, page: Page):
         for sel in _MSG_BOX_SELECTORS:
@@ -178,13 +248,13 @@ class TelegramWebClient:
         return None
 
     def _select_chat(self, page: Page, chat_name: str) -> tuple[bool, str]:
-        """Открывает чат строго по заголовку .peer-title (без ложных срабатываний на текст сообщений)."""
         clean_name = chat_name.strip().strip("«»\"'")
         if not clean_name:
             return False, "Не указано название чата."
 
         if "web.telegram.org" not in page.url:
             page.goto(TELEGRAM_WEB_URL, wait_until="domcontentloaded")
+        self._apply_mute_if_needed(page)
 
         current_title = self._get_open_chat_title(page)
         if current_title and clean_name.lower() in current_title.lower():
@@ -246,7 +316,6 @@ class TelegramWebClient:
         return True, "OK"
 
     def _read_history_dom(self, page: Page, limit: int | None = None) -> list[tuple[int, str, str]]:
-        """Возвращает [(mid, role, formatted_text)], где role: 'in' | 'user' | 'aura'."""
         lim = limit if limit is not None else self._default_limit()
         try:
             items = page.evaluate(_JS_READ_HISTORY, lim)
@@ -323,7 +392,6 @@ class TelegramWebClient:
         return True, "OK", lines
 
     def stop_chat_mode(self) -> None:
-        """Сразу сбрасывает активный чат, чтобы фоновые опросы мгновенно прекратились."""
         self._active_chat = None
         self._last_seen_mid = 0
         self.last_poll_from_owner = True
@@ -350,7 +418,6 @@ class TelegramWebClient:
         return True, f"Открыла «{chat_name}», читаю переписку.", lines, last_needs_reply
 
     def poll_new_messages(self) -> list[str]:
-        """Возвращает новые сообщения от собеседников и пользователя (игнорируя сообщения самой помощницы)."""
         if not self._page or self._page.is_closed() or not self._active_chat:
             return []
         history = self._read_history_dom(self._page, limit=self._default_limit())
@@ -391,7 +458,6 @@ class TelegramWebClient:
         for idx, line in enumerate(parts):
             if line:
                 if human_typing:
-                    # Имитация живой печати (показывает «печатает...» в Telegram и защищает от антиспам-бана)
                     page.keyboard.type(line, delay=random.randint(45, 95))
                 else:
                     page.keyboard.insert_text(line)
@@ -406,10 +472,6 @@ class TelegramWebClient:
         return True, "OK"
 
     def send_inline_query(self, inline_cmd: str) -> tuple[bool, str]:
-        """
-        Отправляет результат inline-бота в текущий открытый чат Telegram:
-        @gif, @pic, @vid, @sticker, @wiki.
-        """
         clean = " ".join(inline_cmd.strip().split())
         parts = clean.split(" ", 1)
         bot_tag = parts[0].lower() if parts else ""
@@ -491,7 +553,6 @@ class TelegramWebClient:
         return max((mid for mid, _, _ in history), default=0)
 
     def _drop_file_into_chat(self, page: Page, path: Path, mime_type: str = "application/octet-stream") -> bool:
-        """Эмулирует перетаскивание (Drag & Drop) файла прямо в активный чат Telegram Web K."""
         b64 = base64.b64encode(path.read_bytes()).decode("ascii")
         return bool(
             page.evaluate(
@@ -526,7 +587,6 @@ class TelegramWebClient:
         )
 
     def _wait_and_confirm_media_popup(self, page: Page, timeout: float = 5.0) -> bool:
-        """Ждёт появления окна отправки файла в Telegram Web K и нажимает «Отправить»."""
         popup_btn_selectors = (
             ".popup-new-media .btn-primary",
             ".popup-new-media button.btn-color-primary",
@@ -559,7 +619,6 @@ class TelegramWebClient:
         chat_name: str | None = None,
         return_to: str | None = None,
     ) -> tuple[bool, str]:
-        """Отправляет MP3-файл (голосовое сообщение) в указанный или текущий чат Telegram Web K."""
         path = Path(file_path).resolve()
         if not path.is_file():
             return False, "Аудиофайл не найден."
@@ -613,7 +672,6 @@ class TelegramWebClient:
 
             target_lbl = f"в «{chat_name}»" if chat_name else "в текущий чат"
             if not sent_ok:
-                print(f"[Telegram Voice] Кнопка нажата, но файл не появился в чате ({path.name}).")
                 return False, f"Файл не появился в чате {target_lbl} — проверь окно Telegram Web."
 
             print(f"[Telegram Voice] Отправлен MP3 {target_lbl}: {path.name}")
@@ -628,7 +686,6 @@ class TelegramWebClient:
         chat_name: str | None = None,
         return_to: str | None = None,
     ) -> tuple[bool, str]:
-        """Отправляет любой файл с ПК в указанный или текущий чат Telegram Web K."""
         path = Path(file_path).resolve()
         if not path.is_file():
             return False, f"Файл не найден: {file_path}"
@@ -650,7 +707,6 @@ class TelegramWebClient:
 
         try:
             confirmed = False
-            # Для файлов до 20 МБ используем быстрый Drag & Drop, для крупных — напрямую скрепку
             if size_bytes <= 20 * 1024 * 1024:
                 self._drop_file_into_chat(page, path, mime_type=mime_type)
                 confirmed = self._wait_and_confirm_media_popup(page, timeout=5.0)
@@ -691,7 +747,6 @@ class TelegramWebClient:
 
             target_lbl = f"в «{chat_name}»" if chat_name else "в текущий чат"
             if not sent_ok:
-                print(f"[Telegram File] Кнопка нажата, но файл не появился в чате ({path.name}).")
                 return False, f"Файл «{path.name}» не появился {target_lbl} — проверь окно Telegram Web."
 
             print(f"[Telegram File] Отправлен файл {target_lbl}: {path.name}")
@@ -708,12 +763,6 @@ class TelegramWebClient:
         return_to: str | None = None,
         scroll_back_to_bottom: bool = True,
     ) -> tuple[bool, str, list[str]]:
-        """
-        Выгружает большое число сообщений (или всю переписку при limit=0) из чата Telegram Web K.
-        Надёжно находит реальный скролл-контейнер через родителя .bubble[data-mid] и прокручивает
-        вверх через scrollTop + событие scroll + колесо мыши, чтобы Telegram Web K подгружал старые сообщения.
-        Берутся ТОЛЬКО текстовые сообщения (без файлов, фото, стикеров и голосовых).
-        """
         page = self._ensure_page()
         page.bring_to_front()
 
@@ -743,7 +792,6 @@ class TelegramWebClient:
                 stagnant = 0
                 prev_count = len(collected)
 
-            # Находим реальный скроллящийся контейнер от .bubble[data-mid] вверх по DOM
             try:
                 box = page.evaluate(
                     """
@@ -791,7 +839,6 @@ class TelegramWebClient:
                     """,
                     stagnant >= 1,
                 )
-                # Дополнительно крутим колесо мыши вверх — гарантированно будит lazy-load Telegram Web K
                 if box and box.get("x") and box.get("y"):
                     page.mouse.move(float(box["x"]), float(box["y"]))
                     page.mouse.wheel(0, -2400)
@@ -801,7 +848,6 @@ class TelegramWebClient:
 
             time.sleep(0.75 if stagnant == 0 else 1.1)
 
-        # Возвращаем скролл вниз, чтобы режим общения видел новые входящие сообщения
         if scroll_back_to_bottom:
             try:
                 page.evaluate(
@@ -839,11 +885,10 @@ class TelegramWebClient:
         if limit > 0 and len(ordered) > limit:
             ordered = ordered[-limit:]
 
-        print(f"[Telegram FullHistory] «{chat_name}»: выгружено {len(ordered)} текстовых сообщ. (лимит={limit or 'все'})")
+        print(f"[Telegram FullHistory] «{chat_name}»: выгружено {len(ordered)} текстовых сообщ.")
         return True, "OK", ordered
 
     def poll_unread_chats(self) -> list[tuple[str, int]]:
-        """Локально (без ИИ) читает список чатов с непрочитанными сообщениями в Telegram Web K."""
         if self._page is None or self._page.is_closed():
             for p in self._context.pages:
                 if "web.telegram.org" in p.url:
@@ -851,6 +896,7 @@ class TelegramWebClient:
                     break
         if self._page is None or self._page.is_closed() or "web.telegram.org" not in self._page.url:
             return []
+        self._apply_mute_if_needed(self._page)
         try:
             items = self._page.evaluate(
                 """
@@ -858,10 +904,12 @@ class TelegramWebClient:
                     const out = [];
                     const chats = document.querySelectorAll('#folders-container .chatlist-chat, .chatlist-top .chatlist-chat');
                     for (const ch of chats) {
-                        const badge = ch.querySelector('.dialog-subtitle-badge.unread, .badge.unread, .dialog-badge');
-                        if (!badge) continue;
-                        if (badge.classList.contains('is-muted') || ch.classList.contains('is-muted')) continue;
-                        const raw = (badge.innerText || '').trim();
+                        const badge = ch.querySelector('.dialog-subtitle-badge.unread, .badge.unread, .dialog-badge, .dialog-subtitle-badge-mention');
+                        const mention = ch.querySelector('.dialog-subtitle-badge-mention, .mention-badge');
+                        if (!badge && !mention) continue;
+                        const isMuted = (badge && badge.classList.contains('is-muted')) || ch.classList.contains('is-muted');
+                        if (isMuted && !mention) continue;
+                        const raw = badge ? (badge.innerText || '').trim() : '1';
                         const cnt = parseInt(raw, 10) || 1;
                         const titleEl = ch.querySelector('.peer-title');
                         const title = titleEl ? (titleEl.innerText || '').trim() : '';
