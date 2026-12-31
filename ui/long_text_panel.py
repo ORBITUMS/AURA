@@ -1,20 +1,13 @@
-"""Боковое окно (слева/справа) для больших ответов: плавный переезд у стенок, инерция и уход вниз при закрытии."""
+"""Боковая панель для больших подробных ответов AURA (стилизуется под все 4 скина интерфейса)."""
 
-from PyQt6.QtCore import (
-    QEasingCurve,
-    QParallelAnimationGroup,
-    QPoint,
-    QPropertyAnimation,
-    Qt,
-    QTimer,
-)
+from PyQt6.QtCore import QPoint, QRectF, Qt, QTimer
+from PyQt6.QtGui import QPainter
 from PyQt6.QtWidgets import (
     QApplication,
-    QFrame,
     QHBoxLayout,
     QLabel,
+    QPlainTextEdit,
     QPushButton,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -22,27 +15,76 @@ from PyQt6.QtWidgets import (
 from config import LONG_TEXT_SIDE
 from core.module_manager import get_assistant_name
 from core.settings import load_settings, update_settings
+from ui.vn_chat_box import draw_themed_box_frame
 
-_FONT_STACK = "'SF Pro Text', 'Segoe UI', -apple-system, 'Inter', 'Ubuntu', sans-serif"
-_WALL_HYSTERESIS = 28  # защита от резкого дёрганья на самой границе экрана
+_FONT_STACK = "'Segoe UI', -apple-system, 'SF Pro Text', 'Inter', 'Ubuntu', sans-serif"
+_MONO_STACK = "'JetBrains Mono', 'Cascadia Mono', 'Consolas', monospace"
+
+_THEME_PALETTES: dict[str, dict[str, str]] = {
+    "vn_pixel": {
+        "title": "#FFD8E8",
+        "text": "#FFF5FA",
+        "text_bg": "rgba(24, 15, 29, 215)",
+        "border": "#F9B5D0",
+        "btn_bg": "#3A1F3E",
+        "btn_hov": "#FF5C9E",
+        "btn_fg": "#FFD8E8",
+        "rad": "0px",
+        "bw": "2px",
+        "font": _MONO_STACK,
+        "scroll": "#FF8EC0",
+    },
+    "neko_pixel": {
+        "title": "#FFD8A8",
+        "text": "#FFF6EE",
+        "text_bg": "rgba(28, 19, 24, 218)",
+        "border": "#FFB7C5",
+        "btn_bg": "#402631",
+        "btn_hov": "#FF759F",
+        "btn_fg": "#FFD8A8",
+        "rad": "0px",
+        "bw": "2px",
+        "font": _MONO_STACK,
+        "scroll": "#FFB7C5",
+    },
+    "cyber_mono": {
+        "title": "#FFFFFF",
+        "text": "#F5F5F7",
+        "text_bg": "rgba(8, 8, 10, 232)",
+        "border": "#F5F5F7",
+        "btn_bg": "#141418",
+        "btn_hov": "#3A3A44",
+        "btn_fg": "#FFFFFF",
+        "rad": "0px",
+        "bw": "2px",
+        "font": _MONO_STACK,
+        "scroll": "#D1D1D6",
+    },
+    "classic": {
+        "title": "#FFFFFF",
+        "text": "#F2F2F7",
+        "text_bg": "rgba(20, 20, 24, 220)",
+        "border": "#5A5A62",
+        "btn_bg": "#3A2236",
+        "btn_hov": "#FF5C9E",
+        "btn_fg": "#FFE4F0",
+        "rad": "10px",
+        "bw": "1.5px",
+        "font": _FONT_STACK,
+        "scroll": "#FF85B6",
+    },
+}
 
 
 class LongTextPanel(QWidget):
-    """
-    Стеклянная панель для длинных ответов:
-    - плавно выезжает из-за спины персонажа;
-    - при касании краёв экрана и при тряске плавно переезжает за спиной (с демпфированной инерцией);
-    - при закрытии плавно опускается вниз и растворяется;
-    - широкий удобный ползунок прокрутки.
-    """
+    """Плавающая боковая панель для длинных ответов (тег [EXPLAIN] и длинный текст) в стиле активного скина."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._side: str = str(load_settings().get("long_text_side", LONG_TEXT_SIDE) or LONG_TEXT_SIDE)
-        if self._side not in ("left", "right"):
-            self._side = "left"
-        self._effective_side: str = self._side
-        self._anchor_widget: QWidget | None = None
+        self._side = str(load_settings().get("long_text_side", LONG_TEXT_SIDE) or LONG_TEXT_SIDE)
+        self._theme = str(load_settings().get("chat_style", "vn_pixel") or "vn_pixel")
+        self._anchor = None
+        self._drag_pos: QPoint | None = None
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -50,349 +92,143 @@ class LongTextPanel(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFixedWidth(440)
-        self.setMinimumHeight(220)
-        self.setMaximumHeight(560)
+        self.setFixedSize(460, 320)
 
-        # Плавная анимация появления / ручного переключения стороны
-        self._slide_anim = QPropertyAnimation(self, b"pos", self)
-        self._slide_anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
-        self._slide_anim.finished.connect(self._keep_behind_anchor)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
 
-        # Плавное закрытие: опускается вниз + растворяется
-        self._close_group = QParallelAnimationGroup(self)
-        self._close_pos_anim = QPropertyAnimation(self, b"pos", self)
-        self._close_pos_anim.setEasingCurve(QEasingCurve.Type.InCubic)
-        self._close_op_anim = QPropertyAnimation(self, b"windowOpacity", self)
-        self._close_op_anim.setEasingCurve(QEasingCurve.Type.InCubic)
-        self._close_group.addAnimation(self._close_pos_anim)
-        self._close_group.addAnimation(self._close_op_anim)
-        self._close_group.finished.connect(self._on_close_anim_finished)
-        self._closing = False
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
 
-        # Плавное физическое следование (60 fps с ускорением/замедлением) при перетаскивании и у стенок
-        self._chase_target = QPoint(0, 0)
-        self._pos_x = 0.0
-        self._pos_y = 0.0
-        self._vel_x = 0.0
-        self._vel_y = 0.0
-        self._chase_timer = QTimer(self)
-        self._chase_timer.setInterval(16)
-        self._chase_timer.timeout.connect(self._on_chase_tick)
+        self._title_lbl = QLabel(f"{get_assistant_name()} — Подробный ответ")
+        hdr.addWidget(self._title_lbl, stretch=1)
 
-        self._build_ui()
+        self._copy_btn = QPushButton("Копировать")
+        self._copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._copy_btn.setFixedHeight(28)
+        self._copy_btn.clicked.connect(self._on_copy)
+        hdr.addWidget(self._copy_btn)
 
-    def _build_ui(self) -> None:
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(6, 6, 6, 6)
+        self._flip_btn = QPushButton("⇄")
+        self._flip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._flip_btn.setFixedSize(30, 28)
+        self._flip_btn.setToolTip("Переместить окно на другую сторону от персонажа")
+        self._flip_btn.clicked.connect(self._on_flip_side)
+        hdr.addWidget(self._flip_btn)
 
-        card = QFrame()
-        card.setStyleSheet(
-            """
-            QFrame {
-                background-color: rgba(24, 24, 28, 244);
-                border: 1px solid rgba(255, 255, 255, 45);
-                border-radius: 16px;
-            }
-            """
+        self._close_btn = QPushButton("✕")
+        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._close_btn.setFixedSize(30, 28)
+        self._close_btn.clicked.connect(self.hide)
+        hdr.addWidget(self._close_btn)
+
+        root.addLayout(hdr)
+
+        self._text_view = QPlainTextEdit()
+        self._text_view.setReadOnly(True)
+        self._text_view.setFrameShape(QPlainTextEdit.Shape.NoFrame)
+        root.addWidget(self._text_view, stretch=1)
+
+        self.set_theme(self._theme)
+
+    def set_theme(self, theme: str) -> None:
+        clean = theme if theme in _THEME_PALETTES else "vn_pixel"
+        self._theme = clean
+        p = _THEME_PALETTES[clean]
+
+        self._title_lbl.setStyleSheet(
+            f"background: transparent; border: none; color: {p['title']}; "
+            f"font-size: 13.5px; font-weight: 700; font-family: {p['font']};"
         )
-        lay = QVBoxLayout(card)
-        lay.setContentsMargins(14, 10, 14, 12)
-        lay.setSpacing(8)
-
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(6)
-
-        self.title_lbl = QLabel(f"{get_assistant_name()} — Подробный ответ")
-        self.title_lbl.setStyleSheet(
-            f"""
-            QLabel {{
-                color: #F5F5F7;
-                font-size: 12px;
-                font-weight: 600;
-                border: none;
-                background: transparent;
-                font-family: {_FONT_STACK};
-            }}
-            """
+        btn_css = (
+            f"QPushButton {{ background-color: {p['btn_bg']}; color: {p['btn_fg']}; "
+            f"border: {p['bw']} solid {p['border']}; border-radius: {p['rad']}; "
+            f"padding: 2px 10px; font-size: 11.5px; font-weight: 700; font-family: {p['font']}; }}"
+            f"QPushButton:hover {{ background-color: {p['btn_hov']}; color: #FFFFFF; border-color: #FFFFFF; }}"
         )
-        header.addWidget(self.title_lbl, stretch=1)
+        self._copy_btn.setStyleSheet(btn_css)
+        icon_css = btn_css.replace("padding: 2px 10px;", "padding: 0px;")
+        self._flip_btn.setStyleSheet(icon_css)
+        self._close_btn.setStyleSheet(icon_css)
 
-        btn_style = """
-            QPushButton {
-                background-color: rgba(255, 255, 255, 18);
-                color: #D4D4D8;
-                border: 1px solid rgba(255, 255, 255, 28);
-                border-radius: 8px;
-                padding: 3px 9px;
-                font-size: 11px;
-            }
-            QPushButton:hover {
-                background-color: rgba(255, 255, 255, 38);
-                color: #FFFFFF;
-            }
-        """
-
-        self.copy_btn = QPushButton("Копировать")
-        self.copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.copy_btn.setStyleSheet(btn_style)
-        self.copy_btn.clicked.connect(self._copy_text)
-        header.addWidget(self.copy_btn)
-
-        self.flip_btn = QPushButton("⇄")
-        self.flip_btn.setFixedWidth(30)
-        self.flip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.flip_btn.setToolTip("Плавно перенести панель за спиной на другую сторону")
-        self.flip_btn.setStyleSheet(btn_style)
-        self.flip_btn.clicked.connect(self.toggle_side)
-        header.addWidget(self.flip_btn)
-
-        self.close_btn = QPushButton("✕")
-        self.close_btn.setFixedWidth(30)
-        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.close_btn.setStyleSheet(btn_style)
-        self.close_btn.clicked.connect(self.hide_animated)
-        header.addWidget(self.close_btn)
-
-        lay.addLayout(header)
-
-        self.text_view = QTextEdit()
-        self.text_view.setReadOnly(True)
-        self.text_view.setStyleSheet(
-            f"""
-            QTextEdit {{
-                background-color: rgba(16, 16, 20, 182);
-                color: #F4F4F5;
-                border: 1px solid rgba(255, 255, 255, 22);
-                border-radius: 10px;
-                padding: 10px 12px;
-                font-size: 13px;
-                font-family: {_FONT_STACK};
-                selection-background-color: rgba(10, 132, 255, 120);
-            }}
-            QScrollBar:vertical {{
-                background: rgba(255, 255, 255, 10);
-                width: 12px;
-                margin: 4px 2px 4px 4px;
-                border-radius: 6px;
-            }}
-            QScrollBar::handle:vertical {{
-                background: rgba(255, 255, 255, 90);
-                border-radius: 5px;
-                min-height: 36px;
-            }}
-            QScrollBar::handle:vertical:hover {{
-                background: rgba(255, 255, 255, 140);
-            }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
-                height: 0px;
-            }}
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
-                background: transparent;
-            }}
-            """
+        self._text_view.setStyleSheet(
+            f"QPlainTextEdit {{ background-color: {p['text_bg']}; color: {p['text']}; "
+            f"border: {p['bw']} solid {p['border']}; border-radius: {p['rad']}; "
+            f"padding: 10px 12px; font-size: 12.5px; font-family: {p['font']}; "
+            f"selection-background-color: {p['btn_hov']}; selection-color: #FFFFFF; }}"
+            f"QScrollBar:vertical {{ background: transparent; width: 7px; margin: 3px 1px; }}"
+            f"QScrollBar::handle:vertical {{ background: {p['scroll']}; border-radius: 3px; min-height: 24px; }}"
+            f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}"
         )
-        lay.addWidget(self.text_view, stretch=1)
-        outer.addWidget(card)
+        self.update()
 
-    def _keep_behind_anchor(self) -> None:
-        if self._anchor_widget and self._anchor_widget.isVisible():
-            self._anchor_widget.raise_()
-
-    def _resolve_effective_side(self, anchor: QWidget) -> str:
-        """Определяет сторону с гистерезисом, чтобы окно не металось на границе экрана."""
-        ag = anchor.frameGeometry()
-        screen = (
-            QApplication.screenAt(ag.center())
-            or anchor.screen()
-            or QApplication.primaryScreen()
-        )
-        if not screen:
-            return self._side
-
-        avail = screen.availableGeometry()
-        gap = 8
-        fits_left = (ag.left() - self.width() - gap) >= avail.left()
-        fits_right = (ag.right() + self.width() + gap) <= avail.right()
-
-        # Если предпочтительная сторона помещается с запасом — выбираем её
-        if self._side == "left":
-            if (ag.left() - self.width() - gap) >= avail.left() + _WALL_HYSTERESIS:
-                return "left"
-            if not fits_left and fits_right:
-                return "right"
-            if fits_left and self._effective_side == "left":
-                return "left"
-            return "right" if fits_right else "left"
-        else:
-            if (ag.right() + self.width() + gap) <= avail.right() - _WALL_HYSTERESIS:
-                return "right"
-            if not fits_right and fits_left:
-                return "left"
-            if fits_right and self._effective_side == "right":
-                return "right"
-            return "left" if fits_left else "right"
-
-    def _compute_target_point(self, anchor: QWidget, side: str) -> QPoint:
-        ag = anchor.frameGeometry()
-        screen = (
-            QApplication.screenAt(ag.center())
-            or anchor.screen()
-            or QApplication.primaryScreen()
-        )
-        avail = screen.availableGeometry() if screen else None
-        gap = 8
-
-        x = (ag.left() - self.width() - gap) if side == "left" else (ag.right() + gap)
-        y = ag.top() + 85
-        if avail:
-            x = max(avail.left(), min(avail.right() - self.width(), x))
-            y = max(avail.top(), min(avail.bottom() - self.height(), y))
-        return QPoint(int(x), int(y))
-
-    def _compute_behind_point(self, anchor: QWidget, target_y: int) -> QPoint:
-        ag = anchor.frameGeometry()
-        center_x = ag.center().x() - self.width() // 2
-        return QPoint(int(center_x), int(target_y))
-
-    def _sync_spring_state(self) -> None:
-        self._pos_x = float(self.x())
-        self._pos_y = float(self.y())
-        self._vel_x = 0.0
-        self._vel_y = 0.0
-
-    def _on_chase_tick(self) -> None:
-        """Пружинно-демпфированное следование: плавно ускоряется и замедляется, естественно качается при тряске."""
-        if not self.isVisible() or self._closing:
-            self._chase_timer.stop()
-            return
-
-        tx = float(self._chase_target.x())
-        ty = float(self._chase_target.y())
-        dx = tx - self._pos_x
-        dy = ty - self._pos_y
-
-        # Критически демпфированная пружина (stiffness=0.14, damping=0.68) -> плавно и без телепортов
-        self._vel_x = self._vel_x * 0.68 + dx * 0.14
-        self._vel_y = self._vel_y * 0.68 + dy * 0.18
-        self._pos_x += self._vel_x
-        self._pos_y += self._vel_y
-
-        self.move(int(round(self._pos_x)), int(round(self._pos_y)))
-        self._keep_behind_anchor()
-
-        if abs(dx) < 0.8 and abs(dy) < 0.8 and abs(self._vel_x) < 0.4 and abs(self._vel_y) < 0.4:
-            self.move(self._chase_target)
-            self._sync_spring_state()
-            self._chase_timer.stop()
-
-    def _animate_slide(self, start: QPoint, end: QPoint, duration_ms: int = 440) -> None:
-        self._chase_timer.stop()
-        self._close_group.stop()
-        self._closing = False
-        self.setWindowOpacity(1.0)
-        self._slide_anim.stop()
-        self._slide_anim.setDuration(duration_ms)
-        self._slide_anim.setStartValue(start)
-        self._slide_anim.setEndValue(end)
-        self._slide_anim.start()
-        self._keep_behind_anchor()
-
-    def _on_close_anim_finished(self) -> None:
-        self._closing = False
-        self.hide()
-        self.setWindowOpacity(1.0)
-
-    def set_side(self, side: str, animated: bool = True) -> None:
-        clean = side.strip().lower()
-        if clean not in ("left", "right"):
-            return
-        self._side = clean
-        self._effective_side = clean
+    def set_side(self, side: str) -> None:
+        self._side = "right" if str(side).lower() == "right" else "left"
         update_settings(long_text_side=self._side)
-        if self.isVisible() and self._anchor_widget:
-            target = self._compute_target_point(self._anchor_widget, self._effective_side)
-            if animated:
-                self._animate_slide(self.pos(), target, duration_ms=480)
-            else:
-                self._chase_timer.stop()
-                self._slide_anim.stop()
-                self.move(target)
-                self._sync_spring_state()
-                self._keep_behind_anchor()
+        if self._anchor is not None and self.isVisible():
+            self.follow_anchor(self._anchor)
 
-    def toggle_side(self) -> None:
-        next_side = "right" if self._effective_side == "left" else "left"
-        self.set_side(next_side, animated=True)
+    def _on_flip_side(self) -> None:
+        self.set_side("right" if self._side == "left" else "left")
 
-    def _copy_text(self) -> None:
+    def _on_copy(self) -> None:
         cb = QApplication.clipboard()
-        if cb:
-            cb.setText(self.text_view.toPlainText())
-            self.copy_btn.setText("Скопировано")
+        if cb is not None:
+            cb.setText(self._text_view.toPlainText())
+        self._copy_btn.setText("Скопировано!")
+        QTimer.singleShot(1400, lambda: self._copy_btn.setText("Копировать"))
 
     def show_text(self, text: str, anchor: QWidget) -> None:
-        self._anchor_widget = anchor
-        self._close_group.stop()
-        self._closing = False
+        self._anchor = anchor
+        self._title_lbl.setText(f"{get_assistant_name()} — Подробный ответ")
+        self._text_view.setPlainText((text or "").strip())
+        # Подбираем удобную высоту окна под объём текста (от 240 до 520 px)
+        line_cnt = max(4, len((text or "").splitlines()) + len(text or "") // 52)
+        target_h = max(240, min(520, 96 + line_cnt * 20))
+        self.setFixedSize(460, target_h)
+        self.follow_anchor(anchor)
         self.setWindowOpacity(1.0)
-
-        self.title_lbl.setText(f"{get_assistant_name()} — Подробный ответ")
-        self.copy_btn.setText("Копировать")
-        self.text_view.setPlainText(text)
-
-        doc_h = int(self.text_view.document().size().height()) + 100
-        target_h = max(240, min(540, doc_h))
-        self.resize(self.width(), target_h)
-
-        self._effective_side = self._resolve_effective_side(anchor)
-        target = self._compute_target_point(anchor, self._effective_side)
-        was_visible = self.isVisible()
-        if not was_visible:
-            start = self._compute_behind_point(anchor, target.y())
-            self.move(start)
-            self.show()
-            self._animate_slide(start, target, duration_ms=460)
-        else:
-            self._animate_slide(self.pos(), target, duration_ms=340)
-
-    def hide_animated(self) -> None:
-        """При выключении окно плавно опускается вниз и исчезает."""
-        if not self.isVisible() or self._closing:
-            return
-        self._chase_timer.stop()
-        self._slide_anim.stop()
-        self._closing = True
-
-        start = self.pos()
-        end = QPoint(start.x(), start.y() + 72)
-
-        self._close_pos_anim.setDuration(280)
-        self._close_pos_anim.setStartValue(start)
-        self._close_pos_anim.setEndValue(end)
-
-        self._close_op_anim.setDuration(260)
-        self._close_op_anim.setStartValue(self.windowOpacity())
-        self._close_op_anim.setEndValue(0.0)
-
-        self._close_group.start()
+        self.show()
+        self.raise_()
 
     def follow_anchor(self, anchor: QWidget) -> None:
-        """Плавное следование за персонажем при перетаскивании (с мягким перепрыгиванием у стенок)."""
-        if not self.isVisible() or self._closing:
+        if anchor is None:
             return
-        self._anchor_widget = anchor
-        if self._slide_anim.state() == QPropertyAnimation.State.Running:
-            self._slide_anim.stop()
-            self._sync_spring_state()
-        elif not self._chase_timer.isActive():
-            self._sync_spring_state()
+        self._anchor = anchor
+        screen = QApplication.screenAt(anchor.frameGeometry().center()) or QApplication.primaryScreen()
+        geo = screen.availableGeometry() if screen else QRectF(0, 0, 1920, 1080).toRect()
 
-        self._effective_side = self._resolve_effective_side(anchor)
-        self._chase_target = self._compute_target_point(anchor, self._effective_side)
-        if not self._chase_timer.isActive():
-            self._chase_timer.start()
+        a_geo = anchor.frameGeometry()
+        gap = 10
+        if self._side == "right":
+            x = a_geo.right() + gap
+            if x + self.width() > geo.right() - 6:
+                x = a_geo.left() - self.width() - gap
+        else:
+            x = a_geo.left() - self.width() - gap
+            if x < geo.left() + 6:
+                x = a_geo.right() + gap
 
-    def reposition(self, anchor: QWidget) -> None:
-        self.follow_anchor(anchor)
+        x = max(geo.left() + 6, min(geo.right() - self.width() - 6, x))
+        y = a_geo.bottom() - self.height()
+        y = max(geo.top() + 6, min(geo.bottom() - self.height() - 6, y))
+        self.move(x, y)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_pos is not None and event.buttons() == Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_pos = None
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        draw_themed_box_frame(p, QRectF(2.0, 2.0, self.width() - 4.0, self.height() - 4.0), self._theme)
+        p.end()

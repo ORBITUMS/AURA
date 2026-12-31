@@ -1,7 +1,10 @@
-"""[Модуль] Координатная сетка и управление мышью/клавиатурой (Windows, X11, Wayland/ydotool)."""
+"""[Модуль] Высокоточное управление мышью и клавиатурой по экрану (AURA 5.9.1):
+- Сетка 16x10 (A1..P10) с поддержкой 9 подзон внутри каждой ячейки (например E4.1..E4.9 или E4:tr, E4:bl).
+- Поддержка точных нормализованных координат 0..1000 (например «512, 340») и процентов («51.2%, 34.0%»).
+- Режим приближения (screen_zoom | E4): вырезает область 3x3 вокруг ячейки и рисует микросетку A1..H6 (~15px точность).
+- Поиск и клик по тексту кнопки через OCR (click_text | Скачать) — попадание в точный центр слова.
+- Красный маркер последнего клика на следующем скриншоте, чтобы ИИ видел, куда попал, и мог мгновенно поправиться."""
 
-import importlib.util
-import os
 from pathlib import Path
 import re
 import shutil
@@ -10,320 +13,441 @@ import sys
 import tempfile
 import time
 
-from PyQt6.QtCore import Qt, QRectF
-from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPen
+try:
+    import pyautogui
+    pyautogui.FAILSAFE = True
+    pyautogui.PAUSE = 0.08
+except Exception:
+    pyautogui = None
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except Exception:
+    Image = None
+    ImageDraw = None
+    ImageFont = None
 
 MODULE_META = {
     "id": "screen_control",
-    "title": "Управление мышью по экрану",
-    "description": "Координатная сетка поверх экрана, клики мышкой, ввод текста и самопроверка результата.",
+    "title": "Управление мышью по экрану (высокая точность)",
+    "description": "Сетка 16×10 с подзонами, микро-зум (screen_zoom), клик по тексту кнопки (click_text) и ввод с клавиатуры.",
     "category": "extra",
-    "default_enabled": False,
+    "default_enabled": True,
     "guide_title": "Управление мышью по экрану",
     "guide_body": (
-        "Помощница может наложить координатную сетку A1..L8 на экран, кликнуть по нужной кнопке, "
-        "ввести текст или нажать горячую клавишу, а затем сама проверить результат скриншотом. "
-        "На Wayland используется ydotool, на X11 и Windows — pyautogui."
+        "Аура умеет точно нажимать на кнопки и печатать текст:\n"
+        "• Сетка 16×10 (A1..P10) + 9 подзон внутри ячейки (E4.1..E4.9) или точные координаты 0..1000 (512, 340).\n"
+        "• Приближение области (screen_zoom | E4) — увеличивает нужный угол экрана с микросеткой A1..H6 (~15px).\n"
+        "• Клик по тексту кнопки (click_text | Скачать) — находит слово через OCR и кликает строго в его центр.\n"
+        "• Экстренная остановка: резко уведи курсор в самый угол экрана (PyAutoGUI FailSafe)."
     ),
 }
 
-GRID_COLS = "ABCDEFGHIJKL"  # 12 колонок (A..L)
-GRID_ROWS = 8               # 8 строк (1..8)
+_COLS = "ABCDEFGHIJKLMNOP"  # 16 колонок (A..P)
+_ROWS = 10                  # 10 строк (1..10)
+_ZOOM_COLS = "ABCDEFGH"     # 8 колонок микро-зума (A..H)
+_ZOOM_ROWS = 6              # 6 строк микро-зума (1..6)
 
-_RE_CELL = re.compile(r"^\s*([A-La-l])\s*([1-8])\s*$")
-_RE_XY = re.compile(r"^\s*(\d{1,4})\s*[,;:\s]\s*(\d{1,4})\s*$")
+# 9 подзон внутри ячейки (как телефонная клавиатура: 1=верх-лево .. 5=центр .. 9=низ-право)
+_SUBZONE_OFFSETS: dict[str, tuple[float, float]] = {
+    "1": (0.18, 0.18), "tl": (0.18, 0.18), "nw": (0.18, 0.18),
+    "2": (0.50, 0.18), "t":  (0.50, 0.18), "n":  (0.50, 0.18),
+    "3": (0.82, 0.18), "tr": (0.82, 0.18), "ne": (0.82, 0.18),
+    "4": (0.18, 0.50), "l":  (0.18, 0.50), "w":  (0.18, 0.50),
+    "5": (0.50, 0.50), "c":  (0.50, 0.50), "":   (0.50, 0.50),
+    "6": (0.82, 0.50), "r":  (0.82, 0.50), "e":  (0.82, 0.50),
+    "7": (0.18, 0.82), "bl": (0.18, 0.82), "sw": (0.18, 0.82),
+    "8": (0.50, 0.82), "b":  (0.50, 0.82), "s":  (0.50, 0.82),
+    "9": (0.82, 0.82), "br": (0.82, 0.82), "se": (0.82, 0.82),
+}
 
-_IS_LINUX = sys.platform.startswith("linux")
-_IS_WAYLAND = _IS_LINUX and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
-
-_pyautogui = None
-_pyautogui_error: str | None = None
-
-
-def _get_ydotool() -> str | None:
-    return shutil.which("ydotool") if _IS_LINUX else None
-
-
-def _ydotool_click(x: int, y: int, button: str = "left", clicks: int = 1) -> tuple[bool, str]:
-    """Кликает через ydotool (работает на Wayland на уровне ядра /dev/uinput)."""
-    ydo = _get_ydotool()
-    if not ydo:
-        return False, "ydotool не установлен."
-
-    mv = subprocess.run(
-        [ydo, "mousemove", "--absolute", "-x", str(x), "-y", str(y)],
-        capture_output=True,
-        text=True,
-        timeout=3,
-        check=False,
-    )
-    if mv.returncode != 0:
-        mv = subprocess.run(
-            [ydo, "mousemove", "-a", str(x), str(y)],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-    if mv.returncode != 0:
-        err = (mv.stderr or mv.stdout or "").strip()
-        return False, f"ydotool не смог сдвинуть курсор ({err or 'проверь службу ydotoold / права на /dev/uinput'})."
-
-    time.sleep(0.08)
-
-    code_new = "0xC1" if button == "right" else "0xC0"
-    code_old = "2" if button == "right" else "1"
-    for _ in range(max(1, clicks)):
-        clk = subprocess.run(
-            [ydo, "click", code_new],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-        if clk.returncode != 0:
-            clk = subprocess.run(
-                [ydo, "click", code_old],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=False,
-            )
-        if clk.returncode != 0:
-            err = (clk.stderr or clk.stdout or "").strip()
-            return False, f"ydotool ошибка клика: {err}"
-        if clicks > 1:
-            time.sleep(0.08)
-
-    return True, "OK"
-
-
-def _get_pyautogui():
-    """Ленивый импорт pyautogui: не роняет приложение при запуске из-за Xlib/Wayland."""
-    global _pyautogui, _pyautogui_error
-    if _pyautogui is not None:
-        return _pyautogui, None
-    if _IS_LINUX:
-        xhost = shutil.which("xhost")
-        if xhost:
-            try:
-                subprocess.run(
-                    [xhost, "+local:"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                    check=False,
-                )
-            except Exception:
-                pass
-    try:
-        import pyautogui as pg
-        pg.FAILSAFE = True
-        pg.PAUSE = 0.08
-        _pyautogui = pg
-        _pyautogui_error = None
-        return _pyautogui, None
-    except ImportError:
-        _pyautogui_error = "Библиотека pyautogui не установлена (pip install pyautogui)."
-        return None, _pyautogui_error
-    except Exception as e:
-        err_text = str(e)
-        if "DisplayConnectionError" in type(e).__name__ or "Authorization required" in err_text:
-            _pyautogui_error = (
-                "Нет доступа к X11-дисплею для pyautogui. Выполни в терминале: xhost +local:"
-            )
-        else:
-            _pyautogui_error = f"Не удалось инициализировать pyautogui: {e}"
-        print(f"[ScreenControl] {_pyautogui_error}")
-        return None, _pyautogui_error
+_RE_CELL = re.compile(r"^([A-Pa-p])\s*(10|[1-9])(?:[.:/_\- ]?(tl|tr|bl|br|nw|ne|sw|se|[1-9tlrbc]))?$", re.IGNORECASE)
+_RE_ZOOM_CELL = re.compile(r"^(?:z|zoom)[.:_\- ]*([A-Ha-h])\s*([1-6])$", re.IGNORECASE)
+_RE_PCT = re.compile(r"^(\d+(?:[.,]\d+)?)\s*%\s*[,;\s]+\s*(\d+(?:[.,]\d+)?)\s*%$")
+_RE_NUM_PAIR = re.compile(r"^(\d+(?:[.,]\d+)?)\s*[,;\s/xX]+\s*(\d+(?:[.,]\d+)?)$")
 
 
 def is_mouse_available() -> bool:
-    if _get_ydotool():
-        return True
+    return pyautogui is not None
+
+
+def _load_font(size: int):
+    if ImageFont is None:
+        return None
+    for cand in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+    ):
+        try:
+            if Path(cand).is_file():
+                return ImageFont.truetype(cand, size)
+        except Exception:
+            pass
     try:
-        return importlib.util.find_spec("pyautogui") is not None
+        return ImageFont.load_default()
     except Exception:
-        return False
+        return None
 
 
 class ScreenController:
-    def __init__(self):
-        self._last_geo: tuple[int, int, int, int] | None = None
+    def __init__(self) -> None:
+        self._mon_x = 0
+        self._mon_y = 0
+        self._mon_w = 1920
+        self._mon_h = 1080
+        # Активная область микро-зума в нормализованных координатах (nx0, ny0, nx1, ny1)
+        self._zoom_norm_box: tuple[float, float, float, float] | None = None
+        # Последний клик в нормализованных координатах (nx, ny) для визуальной проверки на следующем скрине
+        self._last_click_norm: tuple[float, float] | None = None
 
     def set_monitor_geometry(self, x: int, y: int, width: int, height: int) -> None:
-        self._last_geo = (int(x), int(y), max(1, int(width)), max(1, int(height)))
+        self._mon_x = int(x)
+        self._mon_y = int(y)
+        self._mon_w = max(320, int(width))
+        self._mon_h = max(240, int(height))
 
-    def draw_grid_on_image(self, src_path: Path) -> Path | None:
-        """Рисует координатную сетку A1..L8 поверх скриншота и сохраняет во временный JPG."""
-        img = QImage(str(src_path))
-        if img.isNull():
-            print("[ScreenControl] Не удалось загрузить скриншот для сетки.")
+    def _effective_screen_rect(self) -> tuple[int, int, int, int]:
+        """Возвращает (ox, oy, w, h) в логических координатах PyAutoGUI (защита от DPI-рассинхрона)."""
+        ox, oy, w, h = self._mon_x, self._mon_y, self._mon_w, self._mon_h
+        if pyautogui is not None:
+            try:
+                pw, ph = pyautogui.size()
+                if pw > 0 and ph > 0 and ox == 0 and oy == 0:
+                    return 0, 0, int(pw), int(ph)
+            except Exception:
+                pass
+        return ox, oy, w, h
+
+    def _norm_to_screen(self, nx: float, ny: float) -> tuple[int, int]:
+        ox, oy, w, h = self._effective_screen_rect()
+        nx_c = max(0.002, min(0.998, float(nx)))
+        ny_c = max(0.002, min(0.998, float(ny)))
+        return int(round(ox + nx_c * w)), int(round(oy + ny_c * h))
+
+    def _draw_last_click_crosshair(self, draw, w: int, h: int) -> None:
+        if not self._last_click_norm:
+            return
+        cx = int(round(self._last_click_norm[0] * w))
+        cy = int(round(self._last_click_norm[1] * h))
+        r = 16
+        draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(255, 60, 100, 230), width=3)
+        draw.line((cx - r - 6, cy, cx + r + 6, cy), fill=(255, 60, 100, 230), width=2)
+        draw.line((cx, cy - r - 6, cx, cy + r + 6), fill=(255, 60, 100, 230), width=2)
+
+    def draw_grid_on_image(self, img_path: Path | str) -> Path | None:
+        """Рисует контрастную сетку 16×10 (A1..P10) + линейку 0..1000 по краям и маркер прошлого клика."""
+        if Image is None or not img_path:
+            return Path(img_path) if img_path else None
+        src = Path(img_path)
+        if not src.is_file():
+            return None
+        try:
+            self._zoom_norm_box = None
+            base = Image.open(src).convert("RGBA")
+            w, h = base.size
+            overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(overlay)
+
+            cw = w / len(_COLS)
+            ch = h / _ROWS
+            font = _load_font(max(13, int(min(cw, ch) * 0.22)))
+            small_font = _load_font(max(10, int(min(cw, ch) * 0.14)))
+
+            # Вертикальные и горизонтальные линии сетки + тонкие пунктирные суб-линии
+            for c in range(1, len(_COLS)):
+                x = int(round(c * cw))
+                draw.line((x, 0, x, h), fill=(255, 110, 175, 145), width=2)
+            for r in range(1, _ROWS):
+                y = int(round(r * ch))
+                draw.line((0, y, w, y), fill=(255, 110, 175, 145), width=2)
+
+            # Подписи ячеек A1..P10 в верхнем левом углу каждой ячейки (чтобы не закрывать центр кнопки!)
+            for r in range(_ROWS):
+                for c, col_ch in enumerate(_COLS):
+                    label = f"{col_ch}{r + 1}"
+                    lx = int(round(c * cw)) + 4
+                    ly = int(round(r * ch)) + 3
+                    bw = len(label) * 9 + 8
+                    bh = 19
+                    draw.rectangle((lx - 2, ly - 1, lx + bw, ly + bh), fill=(20, 12, 26, 165))
+                    draw.text((lx + 2, ly), label, fill=(255, 224, 240, 240), font=font)
+
+            # Шкала 0..1000 по нижнему и правому краям для точных координат (x, y)
+            for val in range(100, 1000, 100):
+                px = int(round(w * val / 1000.0))
+                draw.rectangle((px - 16, h - 18, px + 16, h - 2), fill=(15, 10, 20, 185))
+                draw.text((px - 12, h - 17), str(val), fill=(160, 245, 255, 240), font=small_font)
+                py = int(round(h * val / 1000.0))
+                draw.rectangle((w - 34, py - 8, w - 2, py + 8), fill=(15, 10, 20, 185))
+                draw.text((w - 31, py - 7), str(val), fill=(160, 245, 255, 240), font=small_font)
+
+            self._draw_last_click_crosshair(draw, w, h)
+
+            out = Image.alpha_composite(base, overlay).convert("RGB")
+            out_path = Path(tempfile.gettempdir()) / "aura_screen_grid.jpg"
+            out.save(str(out_path), "JPEG", quality=88)
+            return out_path
+        except Exception as e:
+            print(f"[ScreenCtrl] Ошибка рисования сетки: {e}")
+            return src
+
+    def draw_zoom_on_image(self, img_path: Path | str, target_cell: str) -> tuple[Path | None, str]:
+        """Увеличивает область 3×3 вокруг указанной ячейки (или точки) и рисует микросетку Z:A1..Z:H6 (~15px точность)."""
+        if Image is None or not img_path:
+            return None, "Pillow недоступен для приближения."
+        src = Path(img_path)
+        if not src.is_file():
+            return None, "Скриншот не найден."
+
+        norm = self._parse_to_norm(target_cell, allow_zoom=False)
+        if norm is None:
+            return None, f"Не поняла ячейку для приближения: «{target_cell}» (пример: E4)."
+
+        nx, ny = norm
+        half_w = 1.6 / len(_COLS)   # ~3.2 ячейки в ширину (~380px)
+        half_h = 1.6 / _ROWS        # ~3.2 ячейки в высоту (~345px)
+        nx0 = max(0.0, min(1.0 - half_w * 2, nx - half_w))
+        ny0 = max(0.0, min(1.0 - half_h * 2, ny - half_h))
+        nx1 = min(1.0, nx0 + half_w * 2)
+        ny1 = min(1.0, ny0 + half_h * 2)
+        self._zoom_norm_box = (nx0, ny0, nx1, ny1)
+
+        try:
+            base = Image.open(src).convert("RGBA")
+            w, h = base.size
+            crop_box = (
+                int(round(nx0 * w)),
+                int(round(ny0 * h)),
+                int(round(nx1 * w)),
+                int(round(ny1 * h)),
+            )
+            cropped = base.crop(crop_box).resize((1120, 780), Image.Resampling.LANCZOS)
+            zw, zh = cropped.size
+            overlay = Image.new("RGBA", (zw, zh), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(overlay)
+
+            cw = zw / len(_ZOOM_COLS)
+            ch = zh / _ZOOM_ROWS
+            font = _load_font(16)
+
+            for c in range(1, len(_ZOOM_COLS)):
+                x = int(round(c * cw))
+                draw.line((x, 0, x, zh), fill=(90, 235, 255, 165), width=2)
+            for r in range(1, _ZOOM_ROWS):
+                y = int(round(r * ch))
+                draw.line((0, y, zw, y), fill=(90, 235, 255, 165), width=2)
+
+            for r in range(_ZOOM_ROWS):
+                for c, col_ch in enumerate(_ZOOM_COLS):
+                    label = f"Z:{col_ch}{r + 1}"
+                    lx = int(round(c * cw)) + 5
+                    ly = int(round(r * ch)) + 4
+                    draw.rectangle((lx - 2, ly - 1, lx + 46, ly + 22), fill=(12, 22, 32, 185))
+                    draw.text((lx + 2, ly), label, fill=(180, 250, 255, 250), font=font)
+
+            out = Image.alpha_composite(cropped, overlay).convert("RGB")
+            out_path = Path(tempfile.gettempdir()) / "aura_screen_zoom.jpg"
+            out.save(str(out_path), "JPEG", quality=92)
+            return out_path, f"Приблизила область вокруг {target_cell.upper()} (микросетка Z:A1..Z:H6)."
+        except Exception as e:
+            return None, f"Ошибка приближения области: {e}"
+
+    def _parse_to_norm(self, raw_target: str, allow_zoom: bool = True) -> tuple[float, float] | None:
+        s = (raw_target or "").strip()
+        if not s:
             return None
 
-        w, h = img.width(), img.height()
-        cols = len(GRID_COLS)
-        rows = GRID_ROWS
-        cell_w = w / cols
-        cell_h = h / rows
+        # 1. Микро-зум ячейка (Z:D3 / z_d3 / zoom:D3)
+        if allow_zoom and self._zoom_norm_box is not None:
+            mz = _RE_ZOOM_CELL.match(s)
+            if mz:
+                c_idx = _ZOOM_COLS.index(mz.group(1).upper())
+                r_idx = int(mz.group(2)) - 1
+                nx0, ny0, nx1, ny1 = self._zoom_norm_box
+                nx = nx0 + ((c_idx + 0.5) / len(_ZOOM_COLS)) * (nx1 - nx0)
+                ny = ny0 + ((r_idx + 0.5) / _ZOOM_ROWS) * (ny1 - ny0)
+                return nx, ny
 
-        painter = QPainter(img)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # 2. Ячейка сетки 16x10 с опциональной подзоной (E4, E4.3, E4:tr)
+        mc = _RE_CELL.match(s)
+        if mc:
+            col_ch = mc.group(1).upper()
+            row_num = int(mc.group(2))
+            sub = (mc.group(3) or "").lower()
+            c_idx = _COLS.index(col_ch)
+            r_idx = row_num - 1
+            ox_f, oy_f = _SUBZONE_OFFSETS.get(sub, (0.5, 0.5))
+            return (c_idx + ox_f) / len(_COLS), (r_idx + oy_f) / _ROWS
 
-        line_pen = QPen(QColor(255, 60, 60, 150), max(1, w // 900))
-        painter.setPen(line_pen)
+        # 3. Проценты (51.2%, 34.0%)
+        mp = _RE_PCT.match(s)
+        if mp:
+            px = float(mp.group(1).replace(",", ".")) / 100.0
+            py = float(mp.group(2).replace(",", ".")) / 100.0
+            return max(0.0, min(1.0, px)), max(0.0, min(1.0, py))
 
-        for c in range(1, cols):
-            x = int(round(c * cell_w))
-            painter.drawLine(x, 0, x, h)
-        for r in range(1, rows):
-            y = int(round(r * cell_h))
-            painter.drawLine(0, y, w, y)
-
-        font_size = max(11, int(min(cell_w, cell_h) * 0.22))
-        font = QFont("Sans Serif", font_size, QFont.Weight.Bold)
-        painter.setFont(font)
-
-        for r in range(rows):
-            for c in range(cols):
-                label = f"{GRID_COLS[c]}{r + 1}"
-                cx = c * cell_w + cell_w / 2.0
-                cy = r * cell_h + cell_h / 2.0
-
-                badge_w = max(30.0, font_size * 2.4)
-                badge_h = max(20.0, font_size * 1.55)
-                rect = QRectF(cx - badge_w / 2.0, cy - badge_h / 2.0, badge_w, badge_h)
-
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(20, 20, 24, 165))
-                painter.drawRoundedRect(rect, 5, 5)
-
-                painter.setPen(QColor(255, 240, 120, 240))
-                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
-
-        painter.end()
-
-        out_path = Path(tempfile.gettempdir()) / "aura_screen_grid.jpg"
-        if img.save(str(out_path), "JPG", 88):
-            return out_path
-        return None
-
-    def _resolve_target(self, target: str, pg=None) -> tuple[int, int] | None:
-        if self._last_geo:
-            gx, gy, gw, gh = self._last_geo
-        elif pg is not None:
-            sw, sh = pg.size()
-            gx, gy, gw, gh = 0, 0, int(sw), int(sh)
-        else:
-            gx, gy, gw, gh = 0, 0, 1920, 1080
-
-        m_cell = _RE_CELL.match(target)
-        if m_cell:
-            col = GRID_COLS.index(m_cell.group(1).upper())
-            row = int(m_cell.group(2)) - 1
-            x = int(gx + (col + 0.5) * (gw / len(GRID_COLS)))
-            y = int(gy + (row + 0.5) * (gh / GRID_ROWS))
-            return x, y
-
-        m_xy = _RE_XY.match(target)
-        if m_xy:
-            rx, ry = int(m_xy.group(1)), int(m_xy.group(2))
-            if rx <= 1000 and ry <= 1000 and (gw > 1000 or gh > 1000):
-                x = int(gx + (rx / 1000.0) * gw)
-                y = int(gy + (ry / 1000.0) * gh)
-            else:
-                x, y = gx + rx, gy + ry
-            return x, y
+        # 4. Пара чисел: 0..1000 (нормализованная шкала) ИЛИ реальные пиксели (если > 1000)
+        mn = _RE_NUM_PAIR.match(s)
+        if mn:
+            vx = float(mn.group(1).replace(",", "."))
+            vy = float(mn.group(2).replace(",", "."))
+            _, _, sw, sh = self._effective_screen_rect()
+            if vx <= 1000.0 and vy <= 1000.0:
+                return vx / 1000.0, vy / 1000.0
+            return max(0.0, min(1.0, vx / max(1, sw))), max(0.0, min(1.0, vy / max(1, sh)))
 
         return None
 
     def click(self, target: str, button: str = "left", clicks: int = 1) -> tuple[bool, str]:
-        kind = "Двойной клик" if clicks == 2 else ("Правый клик" if button == "right" else "Клик")
-
-        if _IS_WAYLAND:
-            coords = self._resolve_target(target)
-            if not coords:
-                return False, f"Неверные координаты «{target}». Укажи ячейку сетки A1..L8."
-            x, y = coords
-            if _get_ydotool():
-                ok, err = _ydotool_click(x, y, button=button, clicks=clicks)
-                if ok:
-                    print(f"[ScreenControl/ydotool] {kind} -> {target.upper()} ({x}, {y})")
-                    return True, f"{kind} по {target.upper()} ({x}, {y})."
-                print(f"[ScreenControl/ydotool] {err}")
-                return False, (
-                    f"Сессия Wayland: {err} "
-                    "Чтобы клики работали на Wayland, запусти ydotoold с правами на /dev/uinput "
-                    "или войди в Ubuntu в сессию X11 (Ubuntu on Xorg)."
-                )
-            return False, (
-                "На Ubuntu Wayland система блокирует виртуальные клики pyautogui в браузере и окнах. "
-                "Установи ydotool (`sudo apt install ydotool`) либо переключись на X11 (Ubuntu on Xorg) при входе в систему."
+        if pyautogui is None:
+            return False, "pyautogui не установлен (pip install pyautogui)."
+        norm = self._parse_to_norm(target, allow_zoom=True)
+        if norm is None:
+            return (
+                False,
+                f"Не поняла координаты «{target}». Используй ячейку A1..P10 (или с подзоной E4.1..E4.9), "
+                "микросетку Z:A1..Z:H6 или числа 0..1000 (например 520, 340).",
             )
-
-        pg, err = _get_pyautogui()
-        if not pg:
-            return False, err or "pyautogui недоступен."
-        coords = self._resolve_target(target, pg)
-        if not coords:
-            return False, f"Неверные координаты «{target}». Укажи ячейку сетки A1..L8."
-        x, y = coords
+        nx, ny = norm
+        sx, sy = self._norm_to_screen(nx, ny)
+        self._last_click_norm = (nx, ny)
         try:
-            pg.moveTo(x, y, duration=0.18)
-            pg.click(x=x, y=y, clicks=clicks, button=button)
-            print(f"[ScreenControl] {kind} -> {target.upper()} ({x}, {y})")
-            return True, f"{kind} по {target.upper()} ({x}, {y})."
+            pyautogui.moveTo(sx, sy, duration=0.18)
+            time.sleep(0.06)
+            pyautogui.click(x=sx, y=sy, clicks=max(1, int(clicks)), interval=0.08, button=button)
+            print(f"[ScreenCtrl] Клик ({button} x{clicks}) target={target} -> ({sx}, {sy}) [norm={nx:.3f},{ny:.3f}]")
+            return True, f"Кликнула в {target} ({sx}, {sy})."
         except Exception as e:
             return False, f"Ошибка клика: {e}"
 
-    def type_text(self, text: str) -> tuple[bool, str]:
-        clean = text.strip()
-        if not clean:
-            return False, "Не указан текст для ввода."
+    def click_text_on_image(self, img_path: Path | str, needle_text: str, button: str = "left", clicks: int = 1) -> tuple[bool, str]:
+        """Ищет слово/кнопку на скриншоте через Tesseract OCR (tsv) и кликает строго в центр найденного текста!"""
+        if pyautogui is None:
+            return False, "pyautogui не установлен."
+        needle = " ".join((needle_text or "").strip().lower().split())
+        if not needle:
+            return False, "Не указан текст кнопки для поиска."
+        tess = shutil.which("tesseract")
+        if not tess or Image is None:
+            return False, "Для click_text нужен tesseract-ocr. Используй screen_zoom для точного клика."
+        src = Path(img_path)
+        if not src.is_file():
+            return False, "Скриншот для OCR не найден."
 
-        if _IS_WAYLAND and _get_ydotool():
+        try:
+            img = Image.open(src)
+            iw, ih = img.size
             res = subprocess.run(
-                [_get_ydotool(), "type", clean],
+                [tess, str(src), "stdout", "-l", "rus+eng", "--psm", "11", "tsv"],
                 capture_output=True,
                 text=True,
-                timeout=4,
+                timeout=12.0,
                 check=False,
             )
-            if res.returncode == 0:
-                return True, f"Напечатала текст: «{clean[:40]}»."
+            if res.returncode != 0 or not res.stdout:
+                return False, "OCR не смог прочитать текст на экране."
 
-        pg, err = _get_pyautogui()
-        if not pg:
-            return False, err or "pyautogui недоступен."
-        try:
-            if all(ord(ch) < 128 for ch in clean):
-                pg.write(clean, interval=0.02)
-            else:
+            words: list[dict] = []
+            lines = res.stdout.splitlines()
+            for ln in lines[1:]:
+                cols = ln.split("\t")
+                if len(cols) < 12:
+                    continue
+                txt = cols[11].strip()
+                if not txt:
+                    continue
                 try:
-                    import pyperclip
-                    pyperclip.copy(clean)
-                    time.sleep(0.05)
-                    pg.hotkey("ctrl", "v")
+                    conf = float(cols[10])
+                    if conf < 20:
+                        continue
+                    left, top, width, height = int(cols[6]), int(cols[7]), int(cols[8]), int(cols[9])
                 except Exception:
-                    pg.write(clean, interval=0.02)
-            print(f"[ScreenControl] Введён текст ({len(clean)} симв.)")
-            return True, f"Напечатала текст: «{clean[:40]}»."
+                    continue
+                words.append({"text": txt.lower(), "x": left, "y": top, "w": width, "h": height, "conf": conf})
+
+            needle_tokens = needle.split()
+            best_box: tuple[int, int, int, int] | None = None
+            best_score = -1.0
+
+            if len(needle_tokens) == 1:
+                tok = needle_tokens[0]
+                for wd in words:
+                    wt = wd["text"].strip(".,:;!?()[]\"'«»")
+                    if wt == tok:
+                        score = 100.0 + wd["conf"]
+                    elif tok in wt and len(tok) >= 3:
+                        score = 60.0 + wd["conf"] - abs(len(wt) - len(tok)) * 2
+                    else:
+                        continue
+                    if score > best_score:
+                        best_score = score
+                        best_box = (wd["x"], wd["y"], wd["w"], wd["h"])
+            else:
+                for i in range(len(words) - len(needle_tokens) + 1):
+                    chunk = words[i:i + len(needle_tokens)]
+                    joined = " ".join(c["text"].strip(".,:;!?()[]\"'«»") for c in chunk)
+                    if needle in joined:
+                        x0 = min(c["x"] for c in chunk)
+                        y0 = min(c["y"] for c in chunk)
+                        x1 = max(c["x"] + c["w"] for c in chunk)
+                        y1 = max(c["y"] + c["h"] for c in chunk)
+                        best_box = (x0, y0, x1 - x0, y1 - y0)
+                        break
+
+            if best_box is None:
+                return False, f"Не нашла на экране текст «{needle_text}». Попробуй [SYS_CMD: screen_zoom | ячейка]."
+
+            bx, by, bw, bh = best_box
+            nx = (bx + bw * 0.5) / max(1, iw)
+            ny = (by + bh * 0.5) / max(1, ih)
+            sx, sy = self._norm_to_screen(nx, ny)
+            self._last_click_norm = (nx, ny)
+            pyautogui.moveTo(sx, sy, duration=0.18)
+            time.sleep(0.06)
+            pyautogui.click(x=sx, y=sy, clicks=max(1, int(clicks)), interval=0.08, button=button)
+            print(f"[ScreenCtrl/OCR] Клик по тексту «{needle_text}» -> ({sx}, {sy})")
+            return True, f"Нашла «{needle_text}» и точно кликнула ({sx}, {sy})!"
+        except Exception as e:
+            return False, f"Ошибка OCR-клика: {e}"
+
+    def type_text(self, text: str) -> tuple[bool, str]:
+        if pyautogui is None:
+            return False, "pyautogui не установлен."
+        clean = str(text or "")
+        if not clean:
+            return False, "Пустой текст для ввода."
+        try:
+            # Для кириллицы надёжнее вставлять через буфер обмена + Ctrl+V
+            if any(ord(ch) > 127 for ch in clean):
+                try:
+                    from PyQt6.QtWidgets import QApplication
+                    cb = QApplication.clipboard()
+                    if cb is not None:
+                        cb.setText(clean)
+                        time.sleep(0.06)
+                        pyautogui.hotkey("ctrl", "v")
+                        return True, f"Ввела текст: «{clean[:40]}»."
+                except Exception:
+                    pass
+            pyautogui.write(clean, interval=0.02)
+            return True, f"Напечатала: «{clean[:40]}»."
         except Exception as e:
             return False, f"Ошибка ввода текста: {e}"
 
     def press_key(self, combo: str) -> tuple[bool, str]:
-        pg, err = _get_pyautogui()
-        if not pg:
-            return False, err or "pyautogui недоступен."
-        keys = [k.strip().lower() for k in combo.split("+") if k.strip()]
-        if not keys:
+        if pyautogui is None:
+            return False, "pyautogui не установлен."
+        raw = (combo or "").strip().lower()
+        if not raw:
             return False, "Не указана клавиша."
         try:
-            if len(keys) == 1:
-                pg.press(keys[0])
+            parts = [p.strip() for p in re.split(r"[+\s]+", raw) if p.strip()]
+            if len(parts) > 1:
+                pyautogui.hotkey(*parts)
             else:
-                pg.hotkey(*keys)
-            print(f"[ScreenControl] Клавиша: {'+'.join(keys)}")
-            return True, f"Нажала {'+'.join(keys)}."
+                pyautogui.press(parts[0])
+            return True, f"Нажала {combo}."
         except Exception as e:
-            return False, f"Ошибка нажатия клавиши: {e}"
+            return False, f"Ошибка нажатия {combo}: {e}"

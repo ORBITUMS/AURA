@@ -661,6 +661,101 @@ class _PixelChatShell(QWidget):
         p.end()
 
 
+
+
+class ThemedContextMenu(QWidget):
+    """Кастомное всплывающее меню по ПКМ в едином стиле активного скина (vn_pixel, neko_pixel, cyber_mono, classic)."""
+
+    _PALETTES: dict[str, dict[str, str]] = {
+        "vn_pixel": {
+            "hdr": "#F9B5D0", "fg": "#FFF5FA", "hov_bg": "#FF5C9E", "hov_fg": "#FFFFFF",
+            "act_bg": "rgba(255, 92, 158, 75)", "act_bord": "#FF8EC0", "div": "rgba(249, 181, 208, 75)",
+            "danger": "#FF8A8E", "rad": "0px", "font": "'JetBrains Mono', 'Consolas', monospace",
+        },
+        "neko_pixel": {
+            "hdr": "#FFD8A8", "fg": "#FFF6EE", "hov_bg": "#FF759F", "hov_fg": "#FFFFFF",
+            "act_bg": "rgba(255, 117, 159, 75)", "act_bord": "#FFD8A8", "div": "rgba(255, 183, 197, 80)",
+            "danger": "#FF9AA2", "rad": "0px", "font": "'JetBrains Mono', 'Consolas', monospace",
+        },
+        "cyber_mono": {
+            "hdr": "#A1A1AA", "fg": "#F5F5F7", "hov_bg": "#F5F5F7", "hov_fg": "#0D0D0F",
+            "act_bg": "rgba(255, 255, 255, 42)", "act_bord": "#FFFFFF", "div": "rgba(255, 255, 255, 65)",
+            "danger": "#FF6961", "rad": "0px", "font": "'JetBrains Mono', 'Consolas', monospace",
+        },
+        "classic": {
+            "hdr": "#FFB3D4", "fg": "#F5F5F7", "hov_bg": "#FF5C9E", "hov_fg": "#FFFFFF",
+            "act_bg": "rgba(255, 92, 158, 65)", "act_bord": "#FF85B6", "div": "rgba(255, 255, 255, 35)",
+            "danger": "#FF6961", "rad": "8px", "font": _FONT_STACK,
+        },
+    }
+
+    def __init__(self, theme: str = "vn_pixel", parent=None):
+        super().__init__(parent)
+        self._theme = theme if theme in self._PALETTES else "vn_pixel"
+        self._p = self._PALETTES[self._theme]
+        self.setWindowFlags(
+            Qt.WindowType.Popup
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setMinimumWidth(225)
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(12, 11, 12, 11)
+        self._lay.setSpacing(3)
+
+    def add_header(self, title: str) -> None:
+        lbl = QLabel(title)
+        lbl.setStyleSheet(
+            f"background: transparent; color: {self._p['hdr']}; font-size: 10.5px; "
+            f"font-weight: 700; font-family: {self._p['font']}; padding: 2px 6px;"
+        )
+        self._lay.addWidget(lbl)
+
+    def add_separator(self) -> None:
+        line = QFrame()
+        line.setFixedHeight(1)
+        line.setStyleSheet(f"background-color: {self._p['div']}; border: none; margin: 3px 4px;")
+        self._lay.addWidget(line)
+
+    def add_item(self, text: str, callback, active: bool = False, danger: bool = False) -> None:
+        prefix = "● " if active else "  "
+        btn = QPushButton(f"{prefix}{text}" if active else text)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        fg = self._p["danger"] if danger else self._p["fg"]
+        bg = self._p["act_bg"] if active else "transparent"
+        bord = f"1px solid {self._p['act_bord']}" if active else "1px solid transparent"
+        btn.setStyleSheet(
+            f"QPushButton {{ background-color: {bg}; color: {fg}; border: {bord}; "
+            f"border-radius: {self._p['rad']}; padding: 6px 10px; text-align: left; "
+            f"font-size: 12px; font-weight: {'700' if active else '600'}; font-family: {self._p['font']}; }}"
+            f"QPushButton:hover {{ background-color: {self._p['hov_bg']}; color: {self._p['hov_fg']}; }}"
+        )
+
+        def _trigger() -> None:
+            self.close()
+            if callback:
+                callback()
+
+        btn.clicked.connect(_trigger)
+        self._lay.addWidget(btn)
+
+    def popup_at(self, global_pos: QPoint) -> None:
+        self.adjustSize()
+        screen = QApplication.screenAt(global_pos) or QApplication.primaryScreen()
+        geo = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+        x = min(global_pos.x(), geo.right() - self.width() - 6)
+        y = min(global_pos.y(), geo.bottom() - self.height() - 6)
+        self.move(max(geo.left() + 6, x), max(geo.top() + 6, y))
+        self.show()
+        self.raise_()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        draw_themed_box_frame(p, QRectF(2.0, 2.0, self.width() - 4.0, self.height() - 4.0), self._theme)
+        p.end()
+
+
 class BrainWorker(QThread):
     screen_capture_requested = pyqtSignal()
     reply_ready = pyqtSignal(str, str)
@@ -2568,6 +2663,8 @@ class WaifuOverlay(QWidget):
         self._style_continue_bar()
         if self._sc_widget is not None:
             self._sc_widget.apply_theme(self._chat_style)
+        if self._long_panel is not None:
+            self._long_panel.set_theme(self._chat_style)
         if self._jarvis_hud is not None:
             self._jarvis_hud.set_theme(self._chat_style)
         self.adjustSize()
@@ -2888,14 +2985,38 @@ class WaifuOverlay(QWidget):
     def _maybe_show_morning_briefing(self) -> None:
         if self._exiting or self._hidden_by_hotkey:
             return
-        try:
-            from modules.proactive_brain import check_auto_morning_briefing
-            res = check_auto_morning_briefing()
-            if res:
-                emo, report = res
-                self._on_reply("explain" if len(report) > 220 else emo, report)
-        except Exception:
-            pass
+        # Ждём, пока пройдёт стартовое приветствие (не перебиваем его и не даём ему стереть брифинг!)
+        if self.worker.is_busy() or self._is_speaking or not self._chat_history:
+            QTimer.singleShot(2500, self._maybe_show_morning_briefing)
+            return
+        if getattr(self, "_morning_briefing_loading", False):
+            return
+        self._morning_briefing_loading = True
+
+        def _bg() -> None:
+            try:
+                from modules.proactive_brain import check_auto_morning_briefing, format_briefing_for_speech
+                res = check_auto_morning_briefing()
+                if res:
+                    emo, report = res
+                    spoken = format_briefing_for_speech(report)
+                    QTimer.singleShot(0, lambda e=emo, r=report, sp=spoken: self._present_morning_briefing(e, r, sp))
+            except Exception as exc:
+                print(f"[Briefing] Ошибка авто-брифинга: {exc}")
+            finally:
+                self._morning_briefing_loading = False
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _present_morning_briefing(self, emo: str, report: str, spoken: str) -> None:
+        if self._exiting or self._hidden_by_hotkey:
+            return
+        if self.worker.is_busy() or self._is_speaking:
+            QTimer.singleShot(2000, lambda: self._present_morning_briefing(emo, report, spoken))
+            return
+        self._on_reply("explain" if len(report) > 180 else emo, report)
+        if spoken:
+            self.worker.speak_local(spoken, emo, cached=False)
 
     def _on_clipboard_sense_tick(self) -> None:
         if self._exiting or self._is_speaking or self._chat_mode_active or self._hidden_by_hotkey:
@@ -4045,7 +4166,55 @@ class WaifuOverlay(QWidget):
         parent.addMenu(sub)
         return sub
 
+    def _switch_api_model_slot_from_menu(self, slot_num: int) -> None:
+        from modules.api_llm import set_active_api_model_slot
+        chosen = set_active_api_model_slot(slot_num)
+        if chosen:
+            self.set_emotion("wink")
+            self._set_bot_text(f"Переключилась на модель: {chosen}")
+
     def contextMenuEvent(self, event) -> None:
+        from modules.api_llm import get_api_model_slots
+        cfg_api = load_custom_api_config()
+        show_api_models = (get_base_module() == "api_llm") and bool(cfg_api.llm_rmb_switcher)
+        api_slots = get_api_model_slots() if show_api_models else []
+        active_model_name = (cfg_api.llm_model or "").strip()
+
+        use_custom_gui = bool(load_settings().get("custom_context_menu", True))
+        if use_custom_gui:
+            cm = ThemedContextMenu(theme=self._chat_style, parent=None)
+            self._active_ctx_menu = cm
+            cm.add_header(f"✦ {get_assistant_name()}")
+            cm.add_item("Показать сердечко ♡", self._on_menu_heart)
+
+            if is_module_enabled("wedding") and not is_married():
+                cm.add_item("Сделать предложение 💍", self._on_propose_marriage)
+
+            if self._chat_mode_active:
+                cm.add_item(
+                    f"Остановить общение («{self._chat_mode_target}»)",
+                    lambda: self._stop_tg_chat_mode(show_prompt=False),
+                )
+
+            if api_slots:
+                cm.add_separator()
+                cm.add_header("Модель ИИ (API)")
+                for s_num, m_name in api_slots:
+                    is_act = (s_num == cfg_api.llm_active_slot) or (m_name == active_model_name)
+                    cm.add_item(
+                        m_name,
+                        lambda sn=s_num: self._switch_api_model_slot_from_menu(sn),
+                        active=is_act,
+                    )
+
+            cm.add_separator()
+            cm.add_item("Настройки…", self.open_settings_window)
+            cm.add_item("Инструкция", self.open_guide_window)
+            cm.add_separator()
+            cm.add_item("Выход", self._on_quit, danger=True)
+            cm.popup_at(event.globalPos())
+            return
+
         menu = QMenu(self)
         menu.setStyleSheet(_MENU_STYLE)
 
@@ -4062,6 +4231,21 @@ class WaifuOverlay(QWidget):
             stop_chat_action = QAction(f"Остановить общение («{self._chat_mode_target}»)", self)
             stop_chat_action.triggered.connect(lambda: self._stop_tg_chat_mode(show_prompt=False))
             menu.addAction(stop_chat_action)
+
+        if api_slots:
+            menu.addSeparator()
+            m_sub = QMenu("Модель ИИ", menu)
+            m_sub.setStyleSheet(_MENU_STYLE)
+            m_grp = QActionGroup(self)
+            m_grp.setExclusive(True)
+            for s_num, m_name in api_slots:
+                act = QAction(m_name, self)
+                act.setCheckable(True)
+                act.setChecked((s_num == cfg_api.llm_active_slot) or (m_name == active_model_name))
+                act.triggered.connect(lambda _c, sn=s_num: self._switch_api_model_slot_from_menu(sn))
+                m_grp.addAction(act)
+                m_sub.addAction(act)
+            menu.addMenu(m_sub)
 
         menu.addSeparator()
 

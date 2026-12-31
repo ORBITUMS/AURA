@@ -87,21 +87,110 @@ _DAY_NAMES_RU = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 # п. 12: Утренний и вечерний брифинг
 # ============================================================
 
+_WMO_CODES_RU: dict[int, str] = {
+    0: "ясно",
+    1: "малооблачно",
+    2: "переменная облачность",
+    3: "пасмурно",
+    45: "туман",
+    48: "изморозь",
+    51: "слабая морось",
+    53: "морось",
+    55: "сильная морось",
+    61: "небольшой дождь",
+    63: "дождь",
+    65: "сильный дождь",
+    66: "ледяной дождь",
+    67: "сильный ледяной дождь",
+    71: "небольшой снег",
+    73: "снег",
+    75: "сильный снег",
+    77: "снежная крупа",
+    80: "кратковременный дождь",
+    81: "ливень",
+    82: "сильный ливень",
+    85: "снегопад",
+    86: "сильный снегопад",
+    95: "гроза",
+    96: "гроза с градом",
+    99: "сильная гроза с градом",
+}
+
+
+def _fetch_weather_open_meteo(city: str) -> str:
+    """Быстрый и стабильный прогноз погоды через Open-Meteo (без API-ключей, <0.5с)."""
+    geo_q = urllib.parse.urlencode({"name": city, "count": 1, "language": "ru", "format": "json"})
+    geo_url = f"https://geocoding-api.open-meteo.com/v1/search?{geo_q}"
+    req_g = urllib.request.Request(geo_url, headers={"User-Agent": "AURA/5.9"})
+    with urllib.request.urlopen(req_g, timeout=6.0) as r:
+        gdata = json.loads(r.read().decode("utf-8", errors="replace"))
+    results = gdata.get("results") or []
+    if not results:
+        return ""
+    loc = results[0]
+    lat, lon = loc["latitude"], loc["longitude"]
+    loc_name = str(loc.get("name") or city)
+
+    wx_q = urllib.parse.urlencode({
+        "latitude": lat,
+        "longitude": lon,
+        "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m",
+        "daily": "temperature_2m_max,temperature_2m_min",
+        "timezone": "auto",
+        "forecast_days": 1,
+    })
+    wx_url = f"https://api.open-meteo.com/v1/forecast?{wx_q}"
+    req_w = urllib.request.Request(wx_url, headers={"User-Agent": "AURA/5.9"})
+    with urllib.request.urlopen(req_w, timeout=6.0) as r:
+        wdata = json.loads(r.read().decode("utf-8", errors="replace"))
+
+    cur = wdata.get("current") or {}
+    daily = wdata.get("daily") or {}
+    temp = cur.get("temperature_2m")
+    feels = cur.get("apparent_temperature")
+    code = int(cur.get("weather_code", 0) or 0)
+    wind = cur.get("wind_speed_10m")
+    if temp is None:
+        return ""
+
+    cond = _WMO_CODES_RU.get(code, "облачно")
+    t_str = f"{temp:+.0f}°C" if temp != 0 else "0°C"
+    parts = [f"{cond}, {t_str}"]
+    if feels is not None:
+        f_str = f"{feels:+.0f}°C" if feels != 0 else "0°C"
+        parts.append(f"ощущается {f_str}")
+
+    t_mins = daily.get("temperature_2m_min") or []
+    t_maxs = daily.get("temperature_2m_max") or []
+    if t_mins and t_maxs:
+        parts.append(f"днём {t_mins[0]:+.0f}…{t_maxs[0]:+.0f}°C")
+    if wind is not None:
+        parts.append(f"ветер {wind:.0f} км/ч")
+    return f"{loc_name}: " + ", ".join(parts)
+
+
 def fetch_weather_short(city: str = "") -> str:
-    """Получает короткую сводку погоды через wttr.in без API-ключей."""
+    """Получает сводку погоды: сначала быстрый Open-Meteo, при сбое — фоллбэк на wttr.in."""
     c = (city or str(load_settings().get("briefing_city") or "Minsk")).strip()
     if not c:
         return ""
+    try:
+        om = _fetch_weather_open_meteo(c)
+        if om:
+            return om
+    except Exception as e:
+        print(f"[Briefing] Open-Meteo недоступен ({c}): {e}")
+
     encoded = urllib.parse.quote(c)
     url = f"https://wttr.in/{encoded}?format=%C,+%t+(ощущается+%f),+ветер+%w&lang=ru"
     req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0 AURA"})
     try:
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
             txt = resp.read().decode("utf-8", errors="ignore").strip()
             if txt and "unknown location" not in txt.lower() and len(txt) < 160:
                 return f"{c}: {txt}"
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[Briefing] wttr.in недоступен ({c}): {e}")
     return ""
 
 
@@ -117,6 +206,9 @@ def build_briefing(kind: str = "auto", unread_tg: list[tuple[str, int]] | None =
     weather = fetch_weather_short()
     if weather:
         lines.append(f"• Погода — {weather}")
+    else:
+        city = str(load_settings().get("briefing_city") or "Minsk").strip()
+        lines.append(f"• Погода ({city}) — не удалось загрузить (проверь интернет или город в Настройках).")
 
     # Активные заметки
     try:
@@ -161,6 +253,20 @@ def check_auto_morning_briefing() -> tuple[str, str] | None:
     update_settings(briefing_last_auto_date=today)
     _ok, report = build_briefing(kind="morning")
     return "happy", report
+
+
+def format_briefing_for_speech(report: str) -> str:
+    """Делает короткую живую фразу для озвучки брифинга (погода + дела)."""
+    spoken_parts: list[str] = ["Утренний брифинг!"]
+    for ln in (report or "").splitlines():
+        s = ln.strip().lstrip("•- ").strip()
+        if s.startswith("Погода"):
+            spoken_parts.append(s.replace("°C", " градусов").replace("км/ч", "километров в час") + ".")
+        elif s.startswith("Активных незакрытых дел"):
+            spoken_parts.append("Активных дел в заметках нет.")
+        elif s.startswith("Активные дела"):
+            spoken_parts.append("У тебя есть незакрытые дела, я показала их в окне.")
+    return " ".join(spoken_parts)
 
 
 # ============================================================

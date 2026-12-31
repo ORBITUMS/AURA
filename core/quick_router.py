@@ -24,6 +24,7 @@ _RE_TIMER = re.compile(
 _RE_CLOSE_WIN = re.compile(r"^(?:закрой|выключи|заверши)\s+(.+)$", flags=re.IGNORECASE)
 _RE_YT_STOP = re.compile(r"^(?:закрой|выключи|останови|убери)\s+(?:окно\s+|мини[\s-]?окно\s+)?(?:ютуб\w*|youtube|видео|ролик)$", flags=re.IGNORECASE)
 _RE_OPEN_APP = re.compile(r"^(?:открой|запусти)\s+(?:приложение\s+|программу\s+)?(.+)$", flags=re.IGNORECASE)
+_RE_WALLPAPER = re.compile(r"^(?:поставь|установи|смени|поменяй|обнови)\s+(?:мне\s+)?(?:другие\s+|новые\s+)?обои(?:\s+на\s+рабочий\s+стол)?(?:\s+(?:на|с|про|из)\s+)?(.*)$", flags=re.IGNORECASE)
 _RE_BRIGHTNESS = re.compile(r"^(?:сделай\s+|поставь\s+|выстави\s+)?яркость\s+(?:экрана\s+)?(?:на\s+)?([+-]?\d{1,3})\s*%?$", flags=re.IGNORECASE)
 _RE_WORKSPACE = re.compile(r"^(?:включи\s+|запусти\s+|активируй\s+)?режим\s+(кода|код|разработки|игры|игра|фокуса|фокус|уч[её]бы)$", flags=re.IGNORECASE)
 _RE_SORT_DL = re.compile(r"^(?:разбери|отсортируй|прибери)\s+(?:папку\s+)?загрузк\w*(.*)$", flags=re.IGNORECASE)
@@ -365,6 +366,12 @@ class QuickCommandRouter:
         # 9. JARVIS 5.9.1 быстрые команды (ПК, Workspaces, Загрузки, Порты, Брифинг, HUD, Hands-Free, Region/OCR, Перевод)
         if is_module_enabled("pc_control"):
             from modules.pc_control import execute_pc_command
+            m_wp = _RE_WALLPAPER.match(text)
+            if m_wp:
+                wp_arg = (m_wp.group(1) or "").strip()
+                wp_arg = re.sub(r"\s*на\s+рабочий\s+стол\s*$", "", wp_arg, flags=re.IGNORECASE).strip()
+                ok_wp, msg_wp = execute_pc_command("pc_wallpaper", wp_arg)
+                return QuickRouteResult(handled=True, emotion="happy" if ok_wp else "sad", reply=msg_wp, use_tts_cache=False)
             m_br = _RE_BRIGHTNESS.match(low)
             if m_br:
                 ok_b, msg_b = execute_pc_command("pc_brightness", m_br.group(1))

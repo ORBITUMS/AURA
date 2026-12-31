@@ -475,6 +475,184 @@ def sort_downloads(remove_dupes: bool = False, dry_run: bool = False) -> tuple[b
     return True, msg
 
 
+
+
+_WP_RU_TO_EN: dict[str, str] = {
+    "космос": "space nebula galaxy",
+    "галактика": "galaxy space stars",
+    "природа": "nature landscape mountains",
+    "горы": "mountains landscape",
+    "лес": "forest nature aesthetic",
+    "море": "ocean sunset sea",
+    "океан": "ocean waves dark",
+    "аниме": "anime scenery night",
+    "киберпанк": "cyberpunk city neon",
+    "неон": "neon cyberpunk night",
+    "ночь": "night city aesthetic",
+    "город": "night city architecture",
+    "минимализм": "minimalist dark abstract",
+    "минимал": "minimalist dark",
+    "чёрные": "dark minimal abstract",
+    "черные": "dark minimal abstract",
+    "тёмные": "dark aesthetic minimal",
+    "темные": "dark aesthetic minimal",
+    "машины": "sports car night",
+    "машина": "sports car night",
+    "коты": "cute cat aesthetic",
+    "кот": "cute cat aesthetic",
+    "сакура": "cherry blossom sakura anime",
+    "дождь": "rainy night city aesthetic",
+    "закат": "sunset sky clouds aesthetic",
+    "зима": "winter snow forest night",
+    "осень": "autumn forest aesthetic",
+}
+_WP_IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+
+def _wallpapers_save_dir() -> Path:
+    for cand in (Path.home() / "Изображения", Path.home() / "Pictures"):
+        if cand.is_dir():
+            out = cand / "AURA_Wallpapers"
+            out.mkdir(parents=True, exist_ok=True)
+            return out
+    out = Path.home() / "Pictures" / "AURA_Wallpapers"
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def _apply_wallpaper_file(img_path: Path) -> tuple[bool, str]:
+    abs_p = img_path.resolve()
+    if not abs_p.is_file():
+        return False, f"Файл обоев не найден: {abs_p}"
+
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            ok = ctypes.windll.user32.SystemParametersInfoW(20, 0, str(abs_p), 3)
+            if ok:
+                return True, f"Обои установлены: {abs_p.name}!"
+            return False, "Windows не позволила сменить обои."
+        except Exception as e:
+            return False, f"Ошибка смены обоев в Windows: {e}"
+
+    # Linux: GNOME (Ubuntu 24.04 light + dark), KDE, XFCE, MATE, Cinnamon, feh
+    uri = abs_p.as_uri()
+    if shutil.which("gsettings"):
+        r1 = _run_cmd(["gsettings", "set", "org.gnome.desktop.background", "picture-uri", uri])
+        r2 = _run_cmd(["gsettings", "set", "org.gnome.desktop.background", "picture-uri-dark", uri])
+        _run_cmd(["gsettings", "set", "org.gnome.desktop.background", "picture-options", "zoom"])
+        if r1.returncode == 0 or r2.returncode == 0:
+            return True, f"Новые обои установлены ({abs_p.name})!"
+
+    if shutil.which("plasma-apply-wallpaperimage"):
+        r = _run_cmd(["plasma-apply-wallpaperimage", str(abs_p)])
+        if r.returncode == 0:
+            return True, f"Новые обои установлены в KDE ({abs_p.name})!"
+
+    if shutil.which("feh"):
+        r = _run_cmd(["feh", "--bg-fill", str(abs_p)])
+        if r.returncode == 0:
+            return True, f"Новые обои установлены через feh ({abs_p.name})!"
+
+    return False, f"Картинка скачана ({abs_p}), но не удалось определить окружение рабочего стола для автоприменения."
+
+
+def _download_wallpaper_url(url: str, label: str = "wallpaper") -> Path | None:
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 AURA/5.9"})
+    try:
+        with urllib.request.urlopen(req, timeout=18.0) as resp:
+            data = resp.read()
+            ctype = str(resp.headers.get("Content-Type", "")).lower()
+        if not data or len(data) < 4096:
+            return None
+        ext = ".png" if ("png" in ctype or url.lower().endswith(".png")) else ".jpg"
+        safe = re.sub(r"[^a-zA-Z0-9_\-]+", "_", label)[:28].strip("_") or "wp"
+        out = _wallpapers_save_dir() / f"{safe}_{int(time.time())}{ext}"
+        out.write_bytes(data)
+        return out
+    except Exception as e:
+        print(f"[Wallpaper] Ошибка скачивания {url}: {e}")
+        return None
+
+
+def _search_and_download_wallpaper(query: str) -> tuple[Path | None, str]:
+    import random as _rnd
+    import urllib.parse
+    import urllib.request
+
+    q_clean = " ".join((query or "").strip().split())
+    low = q_clean.lower()
+    en_parts: list[str] = []
+    for w in low.split():
+        en_parts.append(_WP_RU_TO_EN.get(w, w))
+    en_query = " ".join(en_parts).strip() or "minimalist dark aesthetic"
+
+    # 1. Wallhaven public API (1920x1080+, SFW purity=100, без ключей)
+    try:
+        qs = urllib.parse.urlencode({
+            "q": en_query,
+            "atleast": "1920x1080",
+            "ratios": "16x9,16x10",
+            "purity": "100",
+            "sorting": "toplist" if not q_clean else "relevance",
+        })
+        api_url = f"https://wallhaven.cc/api/v1/search?{qs}"
+        req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0 AURA/5.9"})
+        with urllib.request.urlopen(req, timeout=12.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        items = payload.get("data") or []
+        if items:
+            pick = _rnd.choice(items[:min(8, len(items))])
+            img_url = str(pick.get("path") or "").strip()
+            if img_url:
+                saved = _download_wallpaper_url(img_url, label=en_query)
+                if saved:
+                    return saved, f"Wallhaven ({en_query})"
+    except Exception as e:
+        print(f"[Wallpaper] Wallhaven недоступен: {e}")
+
+    # 2. Фоллбэк: случайные качественные 1920x1080 обои с Picsum
+    seed = urllib.parse.quote(en_query + str(_rnd.randint(1, 999)))
+    saved = _download_wallpaper_url(f"https://picsum.photos/seed/{seed}/1920/1080", label=en_query)
+    if saved:
+        return saved, "Picsum 1920×1080"
+    return None, "Не удалось скачать обои из интернета — проверь сеть или укажи путь к локальной картинке."
+
+
+def set_desktop_wallpaper(query_or_path: str = "") -> tuple[bool, str]:
+    """Меняет обои рабочего стола: принимает локальный путь, URL картинки или тему/запрос (например «космос», «аниме ночь»)."""
+    raw = (query_or_path or "").strip().strip("\"'«»<>")
+
+    # 1. Прямой путь к локальному файлу
+    if raw:
+        direct = Path(raw).expanduser()
+        if direct.is_file() and direct.suffix.lower() in _WP_IMG_EXTS:
+            return _apply_wallpaper_file(direct)
+
+    # 2. Прямой URL картинки
+    if raw.lower().startswith(("http://", "https://")):
+        saved = _download_wallpaper_url(raw, label="custom_url")
+        if not saved:
+            return False, "Не удалось скачать картинку по этой ссылке."
+        return _apply_wallpaper_file(saved)
+
+    # 3. Если указано имя локального файла (например «мои обои кот.jpg») — ищем в Изображениях / Загрузках
+    if raw and any(raw.lower().endswith(ext) for ext in _WP_IMG_EXTS):
+        for folder in (Path.home() / "Изображения", Path.home() / "Pictures", Path.home() / "Загрузки", Path.home() / "Downloads", Path.home() / "Desktop"):
+            if folder.is_dir():
+                for cand in folder.rglob("*"):
+                    if cand.is_file() and cand.name.lower() == raw.lower():
+                        return _apply_wallpaper_file(cand)
+
+    # 4. Подбор и скачивание свежих 1920×1080 обоев по теме (Wallhaven -> Picsum)
+    saved, src_info = _search_and_download_wallpaper(raw)
+    if not saved:
+        return False, src_info
+    ok, msg = _apply_wallpaper_file(saved)
+    return ok, (f"{msg} (источник: {src_info})" if ok else msg)
+
+
 def execute_pc_command(action: str, arg: str = "", sys_ctrl=None) -> tuple[bool, str]:
     if not is_module_enabled("pc_control"):
         return False, "Модуль «Управление ПК, Workspaces и Загрузки» выключен в Настройках."

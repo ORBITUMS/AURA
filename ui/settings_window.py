@@ -1112,6 +1112,55 @@ class SettingsWindow(QWidget):
         key_row.addWidget(self._api_key_edit, stretch=1)
         key_row.addWidget(save_llm_btn)
         api_box_lay.addLayout(key_row)
+
+        # Быстрый выбор из 3 API-моделей по ПКМ на персонаже
+        _add_divider(api_box_lay)
+        self._rmb_models_box, rmb_lay = _make_sub_block()
+
+        def _on_rmb_sw_toggle(ch: bool) -> None:
+            update_settings(custom_llm_rmb_switcher=bool(ch))
+            self._rmb_models_box.set_expanded(bool(ch), animated=True)
+
+        _add_toggle_row(
+            api_box_lay,
+            "Выбор модели по ПКМ (3 пресета)",
+            "Позволяет мгновенно переключаться между 3 моделями прямо в меню ПКМ по персонажу (в меню видны названия моделей).",
+            bool(cfg.llm_rmb_switcher),
+            _on_rmb_sw_toggle,
+        )
+
+        self._api_slot1_edit = QLineEdit(cfg.llm_model_slot_1 or cfg.llm_model)
+        self._api_slot1_edit.setPlaceholderText("Модель 1 (основная, напр. qwen4-35b-a3b-256k)")
+        self._api_slot2_edit = QLineEdit(cfg.llm_model_slot_2)
+        self._api_slot2_edit.setPlaceholderText("Модель 2 (напр. deepseek-v4.1-flash-1214)")
+        self._api_slot3_edit = QLineEdit(cfg.llm_model_slot_3)
+        self._api_slot3_edit.setPlaceholderText("Модель 3 (напр. claude-sonnet-5.6)")
+
+        for idx_s, ed_s in enumerate((self._api_slot1_edit, self._api_slot2_edit, self._api_slot3_edit), start=1):
+            srow = QHBoxLayout()
+            srow.setSpacing(8)
+            slbl = QLabel(f"Слот {idx_s}:")
+            slbl.setFixedWidth(56)
+            slbl.setStyleSheet("font-size: 12px; color: #FFD6EB; font-weight: 600;")
+            srow.addWidget(slbl)
+            srow.addWidget(ed_s, stretch=1)
+            rmb_lay.addLayout(srow)
+
+        _add_toggle_row(
+            rmb_lay,
+            "При старте всегда включать модель из слота 1",
+            "По умолчанию включено: даже если ты переключалась на дорогую модель, при следующем запуске снова будет базовая модель 1.",
+            bool(cfg.llm_always_start_slot_1),
+            lambda ch: update_settings(custom_llm_always_start_slot_1=bool(ch)),
+        )
+        save_slots_btn = QPushButton("Сохранить модели для ПКМ")
+        save_slots_btn.setObjectName("MacPrimary")
+        save_slots_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_slots_btn.clicked.connect(self._save_llm_api_settings)
+        rmb_lay.addWidget(save_slots_btn)
+
+        self._rmb_models_box.set_expanded(bool(cfg.llm_rmb_switcher), animated=False)
+        api_box_lay.addWidget(self._rmb_models_box)
         b_lay.addWidget(self._api_llm_box)
 
         # Отдельная Vision-модель для скриншотов и фото (экономия бюджета + общая история без base64)
@@ -1475,6 +1524,10 @@ class SettingsWindow(QWidget):
             cfg.vision_url = self._vis_url_edit.text().strip()
             cfg.vision_model = self._vis_model_edit.text().strip()
             cfg.vision_api_key = self._vis_key_edit.text().strip()
+        if hasattr(self, "_api_slot1_edit"):
+            cfg.llm_model_slot_1 = self._api_slot1_edit.text().strip()
+            cfg.llm_model_slot_2 = self._api_slot2_edit.text().strip()
+            cfg.llm_model_slot_3 = self._api_slot3_edit.text().strip()
         save_custom_api_config(cfg)
         self._ov._set_bot_text("Настройки ядра ИИ сохранены!")
 
@@ -1880,6 +1933,14 @@ class SettingsWindow(QWidget):
             "Выключи, если используешь текстовую LLM по API без Vision-модели и не хочешь случайно отправлять скриншоты.",
             bool(load_settings().get("show_screen_buttons", True)),
             self._ov._toggle_screen_buttons,
+        )
+        _add_divider(lay)
+        _add_toggle_row(
+            lay,
+            "Кастомное меню по ПКМ (в стиле скина)",
+            "Красивое пиксельное/тематическое меню при правом клике по персонажу (под каждый из 4 скинов своё). Выключи для стандартного меню.",
+            bool(load_settings().get("custom_context_menu", True)),
+            lambda ch: update_settings(custom_context_menu=bool(ch)),
         )
         _add_divider(lay)
         _add_combo_row(

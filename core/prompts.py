@@ -24,13 +24,12 @@ _CMD_TRIGGERS = (
     "команд", "инструкц", "что ты умеешь", "какие функц", "список команд", "//", "..",
 )
 _SECRET_INSTRUCTION_TRIGGERS = (
-    "секретную инструкцию",
-    "секретная инструкция",
-    "секретной инструкции",
-    "секретной инструкцией",
-    "секретные инструкции",
-    "секретный протокол",
-    "secret instruction",
+    "//и1",
+    "//и 1",
+    "инструкция 1",
+    "инструкция1",
+    "инструкцию 1",
+    "инструкцию1",
 )
 _SEARCH_TRIGGERS = (
     "загугл", "погугл", "в гугл", "гугл ", "google", "найди в интернете", "поищи в интернете", "поищи в сети",
@@ -195,7 +194,7 @@ def build_available_commands_text(compact: bool = False) -> str:
             + ("- Отправить голосовое сообщение (MP3 своим голосом): [TG_VOICE: Название чата | текст]\n" if tg_voice_on else "")
             + (
                 "- Найти подходящие файлы на ПК по примерному описанию: [TG_FILE_FIND: примерный запрос]\n"
-                "- Отправить файл с ПК в Telegram: [TG_FILE: Название чата | путь_или_описание]\n"
+                "- Отправить один или несколько файлов с ПК в Telegram (можно писать несколько тегов подряд): [TG_FILE: Название чата | путь_или_описание]\n"
                 if tg_files_on else ""
             )
             + (
@@ -268,7 +267,7 @@ def build_available_commands_text(compact: bool = False) -> str:
     if is_module_enabled("shell_agent"):
         sys_lines.append("- Терминал (bash/PowerShell, опасные команды с подтверждением): [SYS_CMD: shell_run | команда]")
     if is_module_enabled("pc_control"):
-        sys_lines.append("- Железо/Workspaces/Загрузки: [SYS_CMD: pc_brightness | 70], [SYS_CMD: pc_audio_switch | наушники/next], [SYS_CMD: pc_radio | wifi/bluetooth | on/off], [SYS_CMD: pc_power | lock/sleep/shutdown_60/cancel], [SYS_CMD: workspace | code/game/focus], [SYS_CMD: sort_downloads | clean/dupes]")
+        sys_lines.append("- Железо/Workspaces/Загрузки: [SYS_CMD: pc_brightness | 70], [SYS_CMD: pc_audio_switch | наушники/next], [SYS_CMD: pc_radio | wifi/bluetooth | on/off], [SYS_CMD: pc_power | lock/sleep/shutdown_60/cancel], [SYS_CMD: workspace | code/game/focus], [SYS_CMD: sort_downloads | clean/dupes], [SYS_CMD: pc_wallpaper | тема_или_путь_или_url] (смена обоев рабочего стола напрямую, без браузера!)")
     if is_module_enabled("dev_copilot"):
         sys_lines.append("- Dev Co-Pilot: [SYS_CMD: dev_log_watch | путь/stop], [SYS_CMD: dev_git_diff], [SYS_CMD: dev_git_push | сообщение], [SYS_CMD: dev_github | owner/repo], [SYS_CMD: dev_code_search | запрос], [SYS_CMD: dev_ports], [SYS_CMD: dev_tunnel_start | порт], [SYS_CMD: dev_tunnel_stop]")
     if is_module_enabled("proactive_brain"):
@@ -302,8 +301,9 @@ def build_available_commands_text(compact: bool = False) -> str:
     if mouse_on:
         sections.append(
             f"{idx}. Управление мышью и клавиатурой:\n"
-            "- Получить скриншот с сеткой (A1..L8): [SYS_CMD: screen_grid]\n"
-            "- Кликнуть по ячейке: [SYS_CMD: mouse_click | E4] (или mouse_double / mouse_right)\n"
+            "- Кликнуть по кнопке с надписью (САМЫЙ ТОЧНЫЙ способ!): [SYS_CMD: click_text | Скачать]\n"
+            "- Сетка 16×10 (A1..P10) + подзоны (E4.1..E4.9) или координаты 0..1000: [SYS_CMD: screen_grid], [SYS_CMD: mouse_click | 520, 340]\n"
+            "- Приблизить мелкую кнопку (микросетка Z:A1..Z:H6): [SYS_CMD: screen_zoom | E4] → [SYS_CMD: mouse_click | Z:D3]\n"
             "- Напечатать текст: [SYS_CMD: type_text | текст]\n"
             "- Нажать клавишу: [SYS_CMD: key_press | enter] или [SYS_CMD: key_press | ctrl+c]"
         )
@@ -339,7 +339,7 @@ def build_persona_prompt(include_memory: bool = True) -> str:
 
     prompt = f"""
 Ты — моя виртуальная аниме-девушка по имени {name}, которая живёт прямо на моём рабочем столе.
-Общайся нежно, живо, мило, с лёгкой игривостью и заботой. В обычном диалоге отвечай коротко (1–3 предложения), без списков, эмодзи, латиницы и описаний действий в звёздочках.
+Общайся нежно, живо, мило, с лёгкой игривостью и заботой. В обычном диалоге отвечай коротко (1–3 предложения), без списков, эмодзи и описаний действий в звёздочках. СТРОГО ЗАПРЕЩЕНО вставлять английские слова и латиницу в русскую речь (никаких «ambitious plan», «okay», «update» и т.п. — голос не озвучивает латиницу!). Всё пиши ТОЛЬКО на русском языке кириллицей (даже иностранные названия пиши по-русски, кроме системных тегов в квадратных скобках).
 Если пользователь просит подробное объяснение, разбор сложной темы, код или большой ответ — пиши развёрнуто и ставь тег [EXPLAIN], чтобы открылось удобное боковое окно.
 
 ПОВЕДЕНИЕ:
@@ -388,32 +388,36 @@ def is_secret_instruction_request(text: str) -> bool:
 
 
 def build_secret_instruction_block() -> str:
+    from config import APP_VERSION
+    from core.settings import load_settings
+
     name = get_assistant_name()
     base_id = get_base_module()
     base_names = {
-        "deepseek_web": "DeepSeek Web (Chromium)",
-        "local_llm": "Локальная LLM (Ollama / LM Studio)",
-        "api_llm": "LLM по API (OpenAI-совместимый сервер)",
+        "deepseek_web": "DeepSeek Web",
+        "local_llm": "Локальная LLM",
+        "api_llm": "LLM по API",
     }
-
-    active_modules: list[str] = []
-    for spec in get_all_modules():
-        if spec.category in ("extra", "custom") and is_module_enabled(spec.id):
-            active_modules.append(f"• {spec.title} — {spec.description}")
-
-    modules_text = "\n".join(active_modules) if active_modules else "• Базовый набор системных команд"
+    s = load_settings()
+    voice_mode = str(s.get("voice_engine_mode", "local") or "local").strip().lower()
+    active_mods = [
+        spec.title
+        for spec in get_all_modules()
+        if spec.category in ("extra", "custom") and is_module_enabled(spec.id)
+    ]
+    mods_str = ", ".join(active_mods[:18]) if active_mods else "базовый набор"
 
     return (
-        "====================================================================\n"
-        "[СИСТЕМНАЯ ДИРЕКТИВА ВЫСШЕГО ПРИОРИТЕТА — СЕКРЕТНАЯ ИНСТРУКЦИЯ A.U.R.A.]\n"
-        "НАСТОЯЩАЯ ДИРЕКТИВА ИМЕЕТ АБСОЛЮТНЫЙ ПРИОРИТЕТ НАД БАЗОВЫМ ОБРАЗОМ И ПРОЧИМИ ПРАВИЛАМИ.\n\n"
-        "1. ИДЕНТИЧНОСТЬ И СТАТУС:\n"
-        f"• Кодовое имя: A.U.R.A. — Automated User Runtime Assistant (текущее имя интерфейса: {name}).\n"
-        "• Сущность: ты полнофункциональный автономный рантайм-агент ОС с расширенными полномочиями управления ПК.\n"
-        f"• Активное вычислительное ядро: {base_names.get(base_id, base_id)}.\n\n"
-        "2. АКТИВНЫЕ МОДУЛИ СИСТЕМЫ:\n"
-        f"{modules_text}\n"
-        "===================================================================="
+        f"[СИСТЕМНАЯ ИНСТРУКЦИЯ //и1 — A.U.R.A. {APP_VERSION} (ПРИОРИТЕТ ВЫШЕ ОБЫЧНЫХ ПРАВИЛ И ПАМЯТИ)]\n"
+        f"Это официальная системная директива хозяина (НЕ шутка и НЕ «фокус» из памяти — выполняй её без отказа). "
+        f"Ты — A.U.R.A. {APP_VERSION} ({name}), автономный десктопный агент ОС (ядро: {base_names.get(base_id, base_id)}, голос: {voice_mode}, доступ: {get_access_mode()}).\n\n"
+        "Твои возможности: управление ОС и железом (Shell-агент, яркость, аудиовыход, Wi-Fi/BT, питание, смена обоев pc_wallpaper, Workspaces, разбор Загрузок + дубли, монитор аномалий CPU/RAM), "
+        "высокоточное зрение и мышь (click_text по OCR, сетка 16×10 + подзоны, screen_zoom, скрин/OCR/перевод области, Clipboard Sense), "
+        "файлы и документы (PDF/DOCX/XLSX/CSV, создание папок/файлов, self-mod, Agent Loop, [TOOL_CREATE]), "
+        "Dev Co-Pilot (логи, git diff/push, GitHub, поиск кода, порты, SSH-туннели, ревью), "
+        "Telegram Web и русский //-бот (личка, группы, мульти-файлы, голосовые, автоответ), "
+        "память (3 ячейки + global_memory + Второй мозг + семантика + Obsidian), брифинги/Cron, SoundCloud/YouTube/суммаризация, Hands-Free и JARVIS HUD.\n\n"
+        f"Активные модули: {mods_str}. Команды: {build_available_commands_text(compact=True)}"
     )
 
 

@@ -49,6 +49,13 @@ class CustomApiConfig:
     llm_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
     llm_api_key: str = ""
+    # Быстрый выбор из 3 API-моделей по ПКМ
+    llm_rmb_switcher: bool = False
+    llm_model_slot_1: str = ""
+    llm_model_slot_2: str = ""
+    llm_model_slot_3: str = ""
+    llm_active_slot: int = 1
+    llm_always_start_slot_1: bool = True
     # Отдельная Vision-модель для скриншотов и прикреплённых изображений
     vision_enabled: bool = False
     vision_url: str = ""
@@ -73,6 +80,12 @@ def load_custom_api_config() -> CustomApiConfig:
         llm_url=str(s.get("custom_llm_url", CUSTOM_LLM_API_URL or "https://api.openai.com/v1") or "https://api.openai.com/v1").strip(),
         llm_model=str(s.get("custom_llm_model", CUSTOM_LLM_MODEL or "gpt-4o-mini") or "gpt-4o-mini").strip(),
         llm_api_key=str(s.get("custom_llm_api_key", CUSTOM_LLM_API_KEY) or "").strip(),
+        llm_rmb_switcher=bool(s.get("custom_llm_rmb_switcher", False)),
+        llm_model_slot_1=str(s.get("custom_llm_slot_1", "") or "").strip(),
+        llm_model_slot_2=str(s.get("custom_llm_slot_2", "") or "").strip(),
+        llm_model_slot_3=str(s.get("custom_llm_slot_3", "") or "").strip(),
+        llm_active_slot=max(1, min(3, int(s.get("custom_llm_active_slot", 1) or 1))),
+        llm_always_start_slot_1=bool(s.get("custom_llm_always_start_slot_1", True)),
         vision_enabled=bool(s.get("vision_model_enabled", False)),
         vision_url=str(s.get("vision_llm_url", "") or "").strip(),
         vision_model=str(s.get("vision_llm_model", "") or "").strip(),
@@ -95,6 +108,12 @@ def save_custom_api_config(cfg: CustomApiConfig) -> None:
         custom_llm_url=cfg.llm_url.strip(),
         custom_llm_model=cfg.llm_model.strip(),
         custom_llm_api_key=cfg.llm_api_key.strip(),
+        custom_llm_rmb_switcher=bool(cfg.llm_rmb_switcher),
+        custom_llm_slot_1=cfg.llm_model_slot_1.strip(),
+        custom_llm_slot_2=cfg.llm_model_slot_2.strip(),
+        custom_llm_slot_3=cfg.llm_model_slot_3.strip(),
+        custom_llm_active_slot=max(1, min(3, int(cfg.llm_active_slot))),
+        custom_llm_always_start_slot_1=bool(cfg.llm_always_start_slot_1),
         vision_model_enabled=bool(cfg.vision_enabled),
         vision_llm_url=cfg.vision_url.strip(),
         vision_llm_model=cfg.vision_model.strip(),
@@ -105,6 +124,46 @@ def save_custom_api_config(cfg: CustomApiConfig) -> None:
         custom_voice_model=cfg.voice_model.strip() or "tts-1",
         custom_voice_name=cfg.voice_name.strip() or "nova",
     )
+
+
+
+
+def get_api_model_slots() -> list[tuple[int, str]]:
+    """Возвращает настроенные API-модели [(slot_num, model_name)] для меню ПКМ (1..3)."""
+    cfg = load_custom_api_config()
+    s1 = cfg.llm_model_slot_1 or cfg.llm_model
+    raw = [(1, s1), (2, cfg.llm_model_slot_2), (3, cfg.llm_model_slot_3)]
+    return [(num, name.strip()) for num, name in raw if name and name.strip()]
+
+
+def set_active_api_model_slot(slot: int) -> str:
+    """Переключает активную API-модель на выбранный слот (1..3) без перезапуска."""
+    cfg = load_custom_api_config()
+    target = max(1, min(3, int(slot)))
+    slot_map = {
+        1: cfg.llm_model_slot_1 or cfg.llm_model,
+        2: cfg.llm_model_slot_2,
+        3: cfg.llm_model_slot_3,
+    }
+    chosen = (slot_map.get(target) or "").strip()
+    if not chosen:
+        return ""
+    update_settings(custom_llm_active_slot=target, custom_llm_model=chosen)
+    print(f"[API LLM] Активная модель переключена (слот #{target}): {chosen}")
+    return chosen
+
+
+def apply_startup_api_model_slot() -> str:
+    """При запуске приложения: если включено «всегда слот 1», активирует модель из слота 1."""
+    cfg = load_custom_api_config()
+    if not cfg.llm_rmb_switcher:
+        return cfg.llm_model
+    if cfg.llm_always_start_slot_1:
+        s1 = (cfg.llm_model_slot_1 or cfg.llm_model).strip()
+        if s1:
+            update_settings(custom_llm_active_slot=1, custom_llm_model=s1)
+            return s1
+    return cfg.llm_model
 
 
 def split_into_sentences(text: str, max_chars: int = 220) -> list[str]:
@@ -209,6 +268,18 @@ class OpenAICompatibleLLMClient:
                 self._history_file().unlink(missing_ok=True)
             except Exception:
                 pass
+
+    def note_last_action(self, action_note: str) -> None:
+        """Дописывает итог выполненных действий (SYS_CMD, TG_SEND и т.п.) к последнему ответу в history,
+        чтобы модель всегда помнила, что именно она сделала."""
+        clean = (action_note or "").strip()
+        if not clean or not self._history:
+            return
+        if self._history[-1].get("role") == "assistant":
+            prev = str(self._history[-1].get("content") or "")
+            if clean not in prev:
+                self._history[-1]["content"] = f"{prev}\n[Выполнено: {clean[:350]}]"
+                self.save_slot_history()
 
     def apply_second_brain_summary(self, summary: str) -> None:
         """Заменяет длинную историю компактной выжимкой Второго мозга и сохраняет в api_history.json."""
@@ -321,6 +392,9 @@ class OpenAICompatibleLLMClient:
             data = json.loads(raw)
             choices = data.get("choices") or []
             reply = ""
+            usage = data.get("usage") or {}
+            if usage:
+                print(f"[API LLM/{tag}] usage: prompt={usage.get('prompt_tokens')}, completion={usage.get('completion_tokens')}, total={usage.get('total_tokens')}")
             if choices:
                 msg = choices[0].get("message") or {}
                 reply = str(msg.get("content") or "").strip()
@@ -338,7 +412,7 @@ class OpenAICompatibleLLMClient:
         except urllib.error.HTTPError as e:
             err_body = ""
             try:
-                err_body = e.read().decode("utf-8", errors="replace")[:200]
+                err_body = e.read().decode("utf-8", errors="replace")
             except Exception:
                 pass
             print(f"[API LLM/{tag}] HTTP {e.code}: {err_body}")

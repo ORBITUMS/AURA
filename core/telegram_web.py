@@ -119,6 +119,7 @@ class TelegramWebClient:
         self._aura_mids: set[int] = set()
         self._page: Page | None = None
         self._last_seen_mid: int = 0
+        self._reply_target_mid: int = 0
         self._active_chat: str | None = None
         self.last_poll_from_owner: bool = True
 
@@ -394,6 +395,7 @@ class TelegramWebClient:
     def stop_chat_mode(self) -> None:
         self._active_chat = None
         self._last_seen_mid = 0
+        self._reply_target_mid = 0
         self.last_poll_from_owner = True
 
     def open_chat_for_mode(self, chat_name: str) -> tuple[bool, str, list[str], bool]:
@@ -406,16 +408,81 @@ class TelegramWebClient:
         history = self._read_history_dom(page, limit=self._default_limit())
         self._last_seen_mid = max((mid for mid, _, _ in history), default=0)
         self._active_chat = chat_name
+        self._reply_target_mid = 0
 
         lines = [txt for _, _, txt in history]
         last_needs_reply = bool(history) and history[-1][1] != "aura"
         self.last_poll_from_owner = bool(history) and history[-1][1] == "user"
+        if last_needs_reply and history:
+            self._reply_target_mid = history[-1][0]
 
         print(
             f"[TG Chat] Открыт «{chat_name}», сообщений в контексте: {len(lines)}, "
             f"нужен ответ: {last_needs_reply}, от хозяина: {self.last_poll_from_owner}"
         )
         return True, f"Открыла «{chat_name}», читаю переписку.", lines, last_needs_reply
+
+    @staticmethod
+    def _is_dot_consent(txt: str) -> bool:
+        body = txt.split(":", 1)[1].strip() if ":" in txt else txt.strip()
+        return body in (".", "…", "..")
+
+    def _delete_message_by_mid(self, page: Page, mid: int) -> bool:
+        """Удаляет сообщение по data-mid (например точку-согласие '.') через контекстное меню Telegram Web K."""
+        if not mid:
+            return False
+        try:
+            bub = page.locator(f".chat.active .bubble[data-mid='{mid}'], .bubble[data-mid='{mid}']").first
+            if bub.count() == 0 or not bub.is_visible():
+                return False
+            bub.click(button="right")
+            time.sleep(0.25)
+            del_item = page.locator(
+                ".btn-menu-item:has-text('Удалить'), .btn-menu-item:has-text('Delete')"
+            ).first
+            if del_item.count() == 0 or not del_item.is_visible():
+                page.keyboard.press("Escape")
+                return False
+            del_item.click()
+            time.sleep(0.25)
+            confirm = page.locator(
+                ".popup-delete-message .btn.danger, .popup .btn.danger, "
+                "button:has-text('Удалить'), button:has-text('Delete')"
+            ).last
+            if confirm.count() > 0 and confirm.is_visible():
+                confirm.click()
+                time.sleep(0.25)
+            print(f"[TG Chat] Удалена точка-согласие (mid={mid}).")
+            return True
+        except Exception as e:
+            print(f"[TG Chat] Не удалось удалить точку (mid={mid}): {e}")
+            return False
+
+    def _select_reply_to_mid(self, page: Page, mid: int) -> bool:
+        """Выбирает «Ответить» (native Reply) на конкретное сообщение data-mid внутри Telegram Web K."""
+        if not mid:
+            return False
+        try:
+            bub = page.locator(f".chat.active .bubble[data-mid='{mid}'], .bubble[data-mid='{mid}']").first
+            if bub.count() == 0 or not bub.is_visible():
+                return False
+            bub.click(button="right")
+            time.sleep(0.2)
+            rep_item = page.locator(
+                ".btn-menu-item:has-text('Ответить'), .btn-menu-item:has-text('Reply')"
+            ).first
+            if rep_item.count() > 0 and rep_item.is_visible():
+                rep_item.click()
+                time.sleep(0.2)
+                return True
+            page.keyboard.press("Escape")
+            # Фоллбэк: двойной клик по пузырю сообщения в Telegram Web K включает Reply
+            bub.dblclick()
+            time.sleep(0.2)
+            return True
+        except Exception as e:
+            print(f"[TG Chat] Не удалось выбрать Reply на mid={mid}: {e}")
+            return False
 
     def poll_new_messages(self) -> list[str]:
         if not self._page or self._page.is_closed() or not self._active_chat:
@@ -424,21 +491,48 @@ class TelegramWebClient:
         new_texts: list[str] = []
         has_owner = False
         max_mid = self._last_seen_mid
-        for mid, role, txt in history:
+        target_mid = 0
+
+        for idx_h, (mid, role, txt) in enumerate(history):
             if mid > self._last_seen_mid:
                 if mid > max_mid:
                     max_mid = mid
-                if role != "aura":
+                if role == "user" and self._is_dot_consent(txt):
+                    # Точка '.' от хозяина: 1) удаляем точку, 2) принимаем как согласие ответить на предыдущее сообщение!
+                    self._delete_message_by_mid(self._page, mid)
+                    prev_msg = ""
+                    for p_mid, p_role, p_txt in reversed(history[:idx_h]):
+                        if p_role != "aura" and not self._is_dot_consent(p_txt):
+                            target_mid = p_mid
+                            prev_msg = p_txt
+                            break
+                    has_owner = True
+                    new_texts.append(
+                        f"Пользователь: [Согласие точкой — ответь на сообщение: «{prev_msg}»]"
+                        if prev_msg
+                        else "Пользователь: [Согласие точкой — ответь в чат]"
+                    )
+                elif role != "aura":
                     new_texts.append(txt)
+                    target_mid = mid
                     if role == "user":
                         has_owner = True
         self._last_seen_mid = max_mid
         if new_texts:
             self.last_poll_from_owner = has_owner
+            if target_mid:
+                self._reply_target_mid = target_mid
         return new_texts
 
-    def send_to_current_chat(self, text: str, human_typing: bool = False) -> tuple[bool, str]:
+    def send_to_current_chat(
+        self,
+        text: str,
+        human_typing: bool = False,
+        reply_to_mid: int = 0,
+    ) -> tuple[bool, str]:
         page = self._ensure_page()
+        if reply_to_mid:
+            self._select_reply_to_mid(page, reply_to_mid)
 
         msg_box = None
         deadline = time.time() + 5.0

@@ -99,7 +99,7 @@ STEALTH_USER_AGENT = (
     "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 )
 
-_RE_EMOTION = re.compile(r"^\s*\[([A-Za-z]+)\]\s*(.*)", flags=re.DOTALL)
+_RE_EMOTION = re.compile(r"^\s*\[?([A-Za-z]+)\]\s*(.*)", flags=re.DOTALL)
 _RE_TG_SEND = re.compile(r"\[TG_SEND:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
 _RE_TG_SEND_RAW = re.compile(r"\[TG_SEND_RAW:\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
 _RE_TG_SAY = re.compile(r"\[TG_SAY:\s*([^\]]+?)\s*\]", flags=re.DOTALL | re.IGNORECASE)
@@ -367,6 +367,18 @@ def extract_tg_file(text: str) -> tuple[str, tuple[str, str] | None]:
     if chat_name.lower() in _PLACEHOLDER_CHATS or not file_query:
         return clean, None
     return clean, (chat_name, file_query)
+
+
+def extract_tg_files_all(text: str, max_items: int = 10) -> tuple[str, list[tuple[str, str]]]:
+    """Извлекает ВСЕ [TG_FILE: чат | файл] из ответа в порядке появления (чтобы отправлять 2+ файла за раз!)."""
+    items: list[tuple[str, str]] = []
+    for m in _RE_TG_FILE.finditer(text):
+        ch = m.group(1).strip().strip("«»\"'")
+        fq = m.group(2).strip().strip("«»\"'")
+        if ch.lower() not in _PLACEHOLDER_CHATS and fq:
+            items.append((ch, fq))
+    clean = _RE_TG_FILE.sub("", text).strip()
+    return clean, items[:max_items]
 
 
 def extract_tg_file_find(text: str) -> tuple[str, str | None]:
@@ -819,6 +831,9 @@ class DeepSeekClient:
         """Переключает ячейку памяти (1..3): сохраняет текущий чат и открывает чат целевой ячейки."""
         target_slot = max(1, min(3, int(slot)))
         if self._using_api_engine():
+            if get_base_module() == "api_llm":
+                from modules.api_llm import apply_startup_api_model_slot
+                apply_startup_api_model_slot()
             llm = self._ensure_api_llm()
             llm.save_slot_history()
             update_settings(memory_slot=target_slot)
@@ -1443,6 +1458,7 @@ class DeepSeekClient:
         wants_grid = False
         did_input_action = False
         next_hint: str | None = None
+        self._pending_zoom_cell: str | None = None
 
         for cmd in sys_cmds:
             parts = [p.strip() for p in cmd.split("|", 1)]
@@ -1459,7 +1475,25 @@ class DeepSeekClient:
                 continue
             if action == "screen_grid":
                 wants_grid = True
-                print("[System] screen_grid -> Запрошен скриншот с сеткой A1..L8")
+                print("[System] screen_grid -> Запрошен скриншот с сеткой 16x10 (A1..P10)")
+                continue
+            if action == "screen_zoom":
+                self._pending_zoom_cell = arg.strip() or "H5"
+                wants_grid = True
+                print(f"[System] screen_zoom -> Приближение области {self._pending_zoom_cell}")
+                continue
+            if action == "click_text":
+                if not is_module_enabled("screen_control"):
+                    results.append((False, "Включи модуль «Управление мышью по экрану» в Настройках → Модули."))
+                    continue
+                raw_img = self._capture_screen()
+                if not raw_img:
+                    results.append((False, "Не удалось сделать скриншот для поиска текста кнопки."))
+                    continue
+                ok, msg = self._screen_ctrl.click_text_on_image(raw_img, arg)
+                results.append((ok, msg))
+                if ok:
+                    did_input_action = True
                 continue
             if action == "next":
                 next_hint = arg
@@ -1608,7 +1642,7 @@ class DeepSeekClient:
                 ok_s, msg_s, executed_s = request_shell_command(arg)
                 results.append((ok_s, f"__LLM_FEEDBACK__{msg_s}" if (ok_s and executed_s and len(msg_s) > 160) else msg_s))
                 continue
-            if action in ("pc_brightness", "pc_audio_switch", "pc_radio", "pc_power", "workspace", "sort_downloads"):
+            if action in ("pc_brightness", "pc_audio_switch", "pc_radio", "pc_power", "workspace", "sort_downloads", "pc_wallpaper"):
                 from modules.pc_control import execute_pc_command
                 ok_p, msg_p = execute_pc_command(action, arg, sys_ctrl=self._sys)
                 results.append((ok_p, msg_p))
@@ -1790,15 +1824,31 @@ class DeepSeekClient:
             if interim and self._interim_cb:
                 self._interim_cb(emotion, interim)
             raw_img = self._capture_screen()
+            zoom_cell = getattr(self, "_pending_zoom_cell", None)
+            self._pending_zoom_cell = None
+            if zoom_cell and raw_img:
+                grid_img, z_msg = self._screen_ctrl.draw_zoom_on_image(raw_img, zoom_cell)
+                if not grid_img:
+                    return "sad", z_msg
+                return self.send_message(
+                    f"[СИСТЕМА: {z_msg} Микросетка Z:A1..Z:H6 прикреплена. "
+                    "Кликни точно по нужной микроячейке: [SYS_CMD: mouse_click | Z:D3] и добавь [SYS_CMD: look_screen].]",
+                    include_time=False,
+                    image_path=str(grid_img),
+                    steps_left=steps_left - 1,
+                    include_memory=False,
+                )
             grid_img = self._screen_ctrl.draw_grid_on_image(raw_img) if raw_img else None
             if not grid_img:
                 return "sad", "Не получилось сделать скриншот с сеткой..."
             action_report = "; ".join(msg for _, msg in sys_results)
             prefix = f"Выполнено: {action_report}. " if action_report else ""
             return self.send_message(
-                f"[СИСТЕМА: {prefix}Скриншот с координатной сеткой A1..L8 прикреплён. "
-                "Выбери нужную ячейку и вызови [SYS_CMD: mouse_click | ячейка] (или mouse_double/mouse_right/type_text). "
-                "Чтобы сразу проверить, сработал ли клик, добавь в том же ответе [SYS_CMD: look_screen].]",
+                f"[СИСТЕМА: {prefix}Скриншот с точной сеткой 16×10 (A1..P10, шкала 0..1000 по краям) прикреплён. "
+                "Если на кнопке есть чёткая надпись — лучше используй [SYS_CMD: click_text | надпись]. "
+                "Для мелкой кнопки сначала приблизь область: [SYS_CMD: screen_zoom | ячейка], либо укажи ячейку с подзоной "
+                "(E4.1..E4.9, где 1=верх-лево, 5=центр, 9=низ-право) или координаты 0..1000: [SYS_CMD: mouse_click | 520, 340]. "
+                "Добавь [SYS_CMD: look_screen], чтобы проверить результат (красный крестик покажет точку клика).]",
                 include_time=False,
                 image_path=str(grid_img),
                 steps_left=steps_left - 1,
@@ -2094,39 +2144,53 @@ class DeepSeekClient:
                 include_memory=False,
             )
 
-        # Отправка файла с ПК в Telegram (по точному пути или примерному описанию)
-        clean_text, tg_file = extract_tg_file(clean_text)
-        if tg_file:
-            chat_name, file_query = tg_file
+        # Отправка одного или НЕСКОЛЬКИХ файлов с ПК в Telegram за раз!
+        clean_text, tg_files_all = extract_tg_files_all(clean_text, max_items=10)
+        if tg_files_all:
             if not (self.tg_enabled and is_module_enabled("telegram") and is_module_enabled("tg_files")):
                 return "shy", "Включи модули Telegram и «Отправка файлов в Telegram» в настройках!"
-            print(f"[Cmd] TG_FILE -> чат «{chat_name}», запрос «{file_query}»")
-            candidates = search_files_on_pc(file_query, max_results=6)
-            if not candidates:
-                return "sad", f"Не нашла на ПК файл «{file_query}» — подскажи точное название или папку!"
-            # Если файл найден не по точному пути и есть несколько похожих кандидатов — даём модели выбрать самой
-            best_path, best_score = candidates[0]
-            ambiguous = (
-                len(candidates) > 1
-                and best_score < 50
-                and (best_score - candidates[1][1]) < 8
-                and steps_left > 0
-            )
-            if ambiguous:
-                listing = format_candidates_for_llm(file_query, candidates)
-                return self.send_message(
-                    f"[СИСТЕМА — Найдено несколько файлов для чата «{chat_name}»]:\n{listing}\n"
-                    f"Выбери самый подходящий и отправь строго командой [TG_FILE: {chat_name} | полный_путь].",
-                    include_time=False,
-                    steps_left=steps_left - 1,
-                    include_memory=False,
-                )
-            if self._tg:
-                ok, status_msg = self._tg.send_file(best_path, chat_name=chat_name)
-                if not ok:
-                    return "sad", status_msg
-                report = f"(Отправила файл «{best_path.name}» → {chat_name})"
-                clean_text = f"{clean_text}\n{report}" if clean_text else report
+            if self._ensure_browser_for_tg() and self._tg:
+                self._emit_lamp("red")
+                sent_names: list[str] = []
+                last_chat_f = ""
+                for idx_f, (chat_name, file_query) in enumerate(tg_files_all):
+                    if self._aborted or self._cancel_current:
+                        break
+                    print(f"[Cmd] TG_FILE ({idx_f + 1}/{len(tg_files_all)}) -> чат «{chat_name}», запрос «{file_query}»")
+                    candidates = search_files_on_pc(file_query, max_results=6)
+                    if not candidates:
+                        return "sad", f"Не нашла на ПК файл «{file_query}» — подскажи точное название или папку!"
+                    best_path, best_score = candidates[0]
+                    ambiguous = (
+                        len(tg_files_all) == 1
+                        and len(candidates) > 1
+                        and best_score < 50
+                        and (best_score - candidates[1][1]) < 8
+                        and steps_left > 0
+                    )
+                    if ambiguous:
+                        listing = format_candidates_for_llm(file_query, candidates)
+                        return self.send_message(
+                            f"[СИСТЕМА — Найдено несколько файлов для чата «{chat_name}»]:\n{listing}\n"
+                            f"Выбери самый подходящий и отправь строго командой [TG_FILE: {chat_name} | полный_путь].",
+                            include_time=False,
+                            steps_left=steps_left - 1,
+                            include_memory=False,
+                        )
+                    target_ch = None if (idx_f > 0 and chat_name.lower() == last_chat_f.lower()) else chat_name
+                    ok, status_msg = self._tg.send_file(best_path, chat_name=target_ch)
+                    if not ok:
+                        return "sad", status_msg
+                    sent_names.append(best_path.name)
+                    last_chat_f = chat_name
+                    if idx_f < len(tg_files_all) - 1:
+                        time.sleep(1.2)
+                if sent_names:
+                    if len(sent_names) == 1:
+                        report = f"(Отправила файл «{sent_names[0]}» → {last_chat_f})"
+                    else:
+                        report = f"(Отправила {len(sent_names)} файла в {last_chat_f}: {', '.join(sent_names)})"
+                    clean_text = f"{clean_text}\n{report}" if clean_text else report
 
         clean_text = clean_deepseek_citations(_RE_ANY_EMOTION.sub("", _RE_CLEAN_TAGS.sub("", clean_text)))
 
@@ -2318,7 +2382,10 @@ class DeepSeekClient:
             merged_say = "\n".join(s.strip() for s in tg_says if s.strip())
             if merged_say:
                 time.sleep(random.uniform(0.7, 1.5))
-                ok, err = self._tg.send_to_current_chat(self._format_tg_text(merged_say))
+                r_mid = getattr(self._tg, "_reply_target_mid", 0)
+                ok, err = self._tg.send_to_current_chat(self._format_tg_text(merged_say), reply_to_mid=r_mid)
+                if ok:
+                    self._tg._reply_target_mid = 0
                 if ok:
                     sent_summaries.append(merged_say)
                     step_notes.append(f"Отправлено в чат: «{merged_say}».")
@@ -2329,7 +2396,10 @@ class DeepSeekClient:
             merged_raw = "\n".join(s.strip() for s in tg_says_raw if s.strip())
             if merged_raw:
                 time.sleep(random.uniform(0.6, 1.2))
-                ok, err = self._tg.send_to_current_chat(merged_raw)
+                r_mid = getattr(self._tg, "_reply_target_mid", 0)
+                ok, err = self._tg.send_to_current_chat(merged_raw, reply_to_mid=r_mid)
+                if ok:
+                    self._tg._reply_target_mid = 0
                 if ok:
                     sent_summaries.append(merged_raw)
                     step_notes.append(f"Отправлено без тега: «{merged_raw}».")
@@ -2574,15 +2644,18 @@ class DeepSeekClient:
             payload = f"{' '.join(prefix_parts)}\n{text}" if prefix_parts else text
             req_t0 = time.monotonic()
             if include_time and not raw_mode:
-                print(f"[User/{llm.mode}] {' '.join(text.split())[:120]}")
+                print(f"[User/{llm.mode}] {text}")
             raw_reply = llm.complete(payload, system_prompt=self._build_persona_prompt() if not llm._system_prompt else "", image_path=image_path)
+            print(f"[RawReply/{llm.mode}] {raw_reply}")
             if raw_mode:
                 return parse_emotion(raw_reply)
             if include_time:
                 self._second_brain.record_turn("Пользователь", text)
             emo, final = self._handle_reply(raw_reply, steps_left=steps_left, allow_more_retry=allow_more_retry)
+            if final and final != raw_reply:
+                llm.note_last_action(final)
             if include_time:
-                print(f"[Reply/{llm.mode}] [{emo.upper()}] ({time.monotonic() - req_t0:.1f}s) {' '.join((final or '').split())[:110]}")
+                print(f"[Reply/{llm.mode}] [{emo.upper()}] ({time.monotonic() - req_t0:.1f}s) {final or '(тихо)'}")
                 if final:
                     self._second_brain.record_turn(get_assistant_name(), final)
                     self.maybe_run_second_brain()
@@ -2649,8 +2722,7 @@ class DeepSeekClient:
 
         req_t0 = time.monotonic()
         if include_time and not raw_mode:
-            short_u = " ".join(text.split())[:120]
-            print(f"[User] {short_u}{' (со скриншотом)' if image_path else ''}")
+            print(f"[User] {text}{' (со скриншотом)' if image_path else ''}")
 
         textarea = self._page.locator("textarea").first
         self._human_type(textarea, payload)
@@ -2678,6 +2750,7 @@ class DeepSeekClient:
                     stable_ticks += 1
                     if stable_ticks >= 3:
                         self._save_chat_url()
+                        print(f"[RawReply] {current}")
                         if raw_mode:
                             return parse_emotion(current)
                         if include_time:
@@ -2689,8 +2762,7 @@ class DeepSeekClient:
                         )
                         dt_sec = time.monotonic() - req_t0
                         if include_time:
-                            short_r = " ".join((final or "").split())[:110]
-                            print(f"[Reply] [{emo.upper()}] ({dt_sec:.1f}s) {short_r or '(тихо)'}")
+                            print(f"[Reply] [{emo.upper()}] ({dt_sec:.1f}s) {final or '(тихо)'}")
                         if include_time and final:
                             self._second_brain.record_turn(get_assistant_name(), final)
                             self.maybe_run_second_brain()
