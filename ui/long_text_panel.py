@@ -1,6 +1,14 @@
-"""Боковая панель для больших подробных ответов AURA (стилизуется под все 4 скина интерфейса)."""
+"""Боковая панель для больших подробных ответов AURA (4 скина + плавное следование за персонажем без телепортаций)."""
 
-from PyQt6.QtCore import QPoint, QRectF, Qt, QTimer
+from PyQt6.QtCore import (
+    QEasingCurve,
+    QParallelAnimationGroup,
+    QPoint,
+    QPropertyAnimation,
+    QRectF,
+    Qt,
+    QTimer,
+)
 from PyQt6.QtGui import QPainter
 from PyQt6.QtWidgets import (
     QApplication,
@@ -77,14 +85,16 @@ _THEME_PALETTES: dict[str, dict[str, str]] = {
 
 
 class LongTextPanel(QWidget):
-    """Плавающая боковая панель для длинных ответов (тег [EXPLAIN] и длинный текст) в стиле активного скина."""
+    """Плавающая боковая панель для длинных ответов с плавным следованием за Аурой и мягким перелётом позади неё у краёв экрана."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._side = str(load_settings().get("long_text_side", LONG_TEXT_SIDE) or LONG_TEXT_SIDE)
+        self._actual_side = self._side
         self._theme = str(load_settings().get("chat_style", "vn_pixel") or "vn_pixel")
         self._anchor = None
         self._drag_pos: QPoint | None = None
+        self._chase_target: QPoint | None = None
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -93,6 +103,21 @@ class LongTextPanel(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedSize(460, 320)
+
+        self._anim_group = QParallelAnimationGroup(self)
+        self._pos_anim = QPropertyAnimation(self, b"pos", self)
+        self._pos_anim.setDuration(280)
+        self._pos_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._op_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._op_anim.setDuration(240)
+        self._op_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim_group.addAnimation(self._pos_anim)
+        self._anim_group.addAnimation(self._op_anim)
+
+        # Плавный 60fps-догоняющий таймер: панель мягко скользит за Аурой и плавно перелетает за её спиной у краёв экрана!
+        self._chase_timer = QTimer(self)
+        self._chase_timer.setInterval(16)
+        self._chase_timer.timeout.connect(self._step_chase)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -113,14 +138,14 @@ class LongTextPanel(QWidget):
         self._flip_btn = QPushButton("⇄")
         self._flip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._flip_btn.setFixedSize(30, 28)
-        self._flip_btn.setToolTip("Переместить окно на другую сторону от персонажа")
+        self._flip_btn.setToolTip("Плавно переместить окно на другую сторону от персонажа")
         self._flip_btn.clicked.connect(self._on_flip_side)
         hdr.addWidget(self._flip_btn)
 
         self._close_btn = QPushButton("✕")
         self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._close_btn.setFixedSize(30, 28)
-        self._close_btn.clicked.connect(self.hide)
+        self._close_btn.clicked.connect(self._smooth_hide)
         hdr.addWidget(self._close_btn)
 
         root.addLayout(hdr)
@@ -163,14 +188,58 @@ class LongTextPanel(QWidget):
         )
         self.update()
 
-    def set_side(self, side: str) -> None:
+    def _compute_target_pos(self, anchor: QWidget) -> tuple[QPoint, str]:
+        screen = QApplication.screenAt(anchor.frameGeometry().center()) or QApplication.primaryScreen()
+        geo = screen.availableGeometry() if screen else QRectF(0, 0, 1920, 1080).toRect()
+
+        a_geo = anchor.frameGeometry()
+        gap = 10
+        actual_side = self._side
+        if self._side == "right":
+            x = a_geo.right() + gap
+            if x + self.width() > geo.right() - 6:
+                x = a_geo.left() - self.width() - gap
+                actual_side = "left"
+        else:
+            x = a_geo.left() - self.width() - gap
+            if x < geo.left() + 6:
+                x = a_geo.right() + gap
+                actual_side = "right"
+
+        x = max(geo.left() + 6, min(geo.right() - self.width() - 6, x))
+        y = a_geo.bottom() - self.height()
+        y = max(geo.top() + 6, min(geo.bottom() - self.height() - 6, y))
+        return QPoint(x, y), actual_side
+
+    def _step_chase(self) -> None:
+        if self._chase_target is None or not self.isVisible() or self._drag_pos is not None:
+            self._chase_timer.stop()
+            return
+        cur = self.pos()
+        dx = self._chase_target.x() - cur.x()
+        dy = self._chase_target.y() - cur.y()
+        if abs(dx) <= 1 and abs(dy) <= 1:
+            self.move(self._chase_target)
+            self._chase_timer.stop()
+            return
+        # При перелёте на другую сторону (большой dx) — чуть мягче, чтобы был виден плавный проезд за спиной Ауры
+        factor = 0.22 if abs(dx) > 120 else 0.34
+        nx = cur.x() + int(round(dx * factor))
+        ny = cur.y() + int(round(dy * factor))
+        if nx == cur.x() and dx != 0:
+            nx += 1 if dx > 0 else -1
+        if ny == cur.y() and dy != 0:
+            ny += 1 if dy > 0 else -1
+        self.move(nx, ny)
+
+    def set_side(self, side: str, animated: bool = True) -> None:
         self._side = "right" if str(side).lower() == "right" else "left"
         update_settings(long_text_side=self._side)
         if self._anchor is not None and self.isVisible():
-            self.follow_anchor(self._anchor)
+            self.follow_anchor(self._anchor, animated=animated)
 
     def _on_flip_side(self) -> None:
-        self.set_side("right" if self._side == "left" else "left")
+        self.set_side("right" if self._side == "left" else "left", animated=True)
 
     def _on_copy(self) -> None:
         cb = QApplication.clipboard()
@@ -179,44 +248,90 @@ class LongTextPanel(QWidget):
         self._copy_btn.setText("Скопировано!")
         QTimer.singleShot(1400, lambda: self._copy_btn.setText("Копировать"))
 
+    def _smooth_hide(self) -> None:
+        if not self.isVisible():
+            return
+        self._chase_timer.stop()
+        self._anim_group.stop()
+        try:
+            self._anim_group.finished.disconnect()
+        except Exception:
+            pass
+        cur = self.pos()
+        dx = 26 if self._actual_side == "left" else -26
+        self._pos_anim.setDuration(200)
+        self._pos_anim.setEasingCurve(QEasingCurve.Type.InCubic)
+        self._pos_anim.setStartValue(cur)
+        self._pos_anim.setEndValue(QPoint(cur.x() + dx, cur.y()))
+        self._op_anim.setDuration(180)
+        self._op_anim.setStartValue(self.windowOpacity())
+        self._op_anim.setEndValue(0.0)
+        self._anim_group.finished.connect(self.hide)
+        self._anim_group.start()
+
     def show_text(self, text: str, anchor: QWidget) -> None:
         self._anchor = anchor
         self._title_lbl.setText(f"{get_assistant_name()} — Подробный ответ")
         self._text_view.setPlainText((text or "").strip())
-        # Подбираем удобную высоту окна под объём текста (от 240 до 520 px)
         line_cnt = max(4, len((text or "").splitlines()) + len(text or "") // 52)
         target_h = max(240, min(520, 96 + line_cnt * 20))
         self.setFixedSize(460, target_h)
-        self.follow_anchor(anchor)
-        self.setWindowOpacity(1.0)
-        self.show()
-        self.raise_()
 
-    def follow_anchor(self, anchor: QWidget) -> None:
-        if anchor is None:
+        target, actual_side = self._compute_target_pos(anchor)
+        self._actual_side = actual_side
+        self._anim_group.stop()
+        self._chase_timer.stop()
+        try:
+            self._anim_group.finished.disconnect()
+        except Exception:
+            pass
+
+        if self.isVisible() and self.windowOpacity() > 0.85:
+            self.follow_anchor(anchor, animated=True)
+            if anchor:
+                anchor.raise_()
+            return
+
+        dx = 32 if actual_side == "left" else -32
+        self.move(QPoint(target.x() + dx, target.y()))
+        self.setWindowOpacity(0.0)
+        self.show()
+        # Держим Ауру поверх панели, чтобы панель плавно выезжала и перелетала прямо за ней!
+        if anchor:
+            anchor.raise_()
+
+        self._pos_anim.setDuration(270)
+        self._pos_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._pos_anim.setStartValue(self.pos())
+        self._pos_anim.setEndValue(target)
+        self._op_anim.setDuration(230)
+        self._op_anim.setStartValue(0.0)
+        self._op_anim.setEndValue(1.0)
+        self._anim_group.start()
+
+    def follow_anchor(self, anchor: QWidget, animated: bool = True) -> None:
+        if anchor is None or self._drag_pos is not None:
             return
         self._anchor = anchor
-        screen = QApplication.screenAt(anchor.frameGeometry().center()) or QApplication.primaryScreen()
-        geo = screen.availableGeometry() if screen else QRectF(0, 0, 1920, 1080).toRect()
+        target, actual_side = self._compute_target_pos(anchor)
+        side_changed = actual_side != self._actual_side
+        self._actual_side = actual_side
 
-        a_geo = anchor.frameGeometry()
-        gap = 10
-        if self._side == "right":
-            x = a_geo.right() + gap
-            if x + self.width() > geo.right() - 6:
-                x = a_geo.left() - self.width() - gap
+        if side_changed or animated or self.isVisible():
+            self._anim_group.stop()
+            if side_changed:
+                # Аура поверх панели, чтобы панель плавно проехала прямо за ней на другую сторону!
+                anchor.raise_()
+            self._chase_target = target
+            if not self._chase_timer.isActive():
+                self._chase_timer.start()
         else:
-            x = a_geo.left() - self.width() - gap
-            if x < geo.left() + 6:
-                x = a_geo.right() + gap
-
-        x = max(geo.left() + 6, min(geo.right() - self.width() - 6, x))
-        y = a_geo.bottom() - self.height()
-        y = max(geo.top() + 6, min(geo.bottom() - self.height() - 6, y))
-        self.move(x, y)
+            self.move(target)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            self._chase_timer.stop()
+            self._anim_group.stop()
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
 

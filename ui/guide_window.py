@@ -289,7 +289,7 @@ class GuideWindow(QWidget):
             ("requests", "4. О чём её можно попросить", self._build_requests_page()),
             ("step5", "5. Свои модули (+)", self._build_custom_dev_page()),
             ("api_vision", "6. API, Vision и файлы", self._build_api_vision_page()),
-            ("jarvis", "7. JARVIS 5.9.1", self._build_jarvis_page()),
+            ("jarvis", "7. JARVIS 6.0", self._build_jarvis_page()),
         ]
         for idx, (tid, title, page) in enumerate(base_topics):
             self._append_nav_topic(tid, title, page, checked=(idx == 0))
@@ -684,6 +684,13 @@ class GuideWindow(QWidget):
                 "• <b>Чистая история:</b> после ответа Vision-модели в <code>history</code> сохраняется только её текстовый ответ (без тяжёлой картинки в base64) — дальше снова работает дешёвая текстовая модель.",
             ),
             _make_card(
+                "Native OpenAI Tool Calling (JSON-схемы инструментов)",
+                "В <b>Настройки → Модули → Базовый движок</b> (для <b>LLM по API</b> и <b>Локальная LLM</b>) доступен тумблер "
+                "<b>Native OpenAI Tool Calling</b>:<br>"
+                "• Вместо хрупких квадратных тегов модель получает строгие JSON-схемы инструментов (<code>sys_cmd</code>, <code>tg_send</code>, <code>tg_file</code>, <code>file_write</code>, <code>memory_op</code> и др.) с проверкой типов аргументов.<br>"
+                "• Если локальная модель или провайдер не поддерживают <code>tools</code>, AURA автоматически и без ошибок откатывается на классический теговый режим.",
+            ),
+            _make_card(
                 "Перетаскивание файлов (Drag & Drop) прямо на Ауру",
                 "Просто перетащи любой файл (код, текст, JSON, фото/скриншот) мышкой прямо на персонажа или панель чата:<br>"
                 "• Слева от бабла Ауры появится <b>значок документа/картинки</b>.<br>"
@@ -722,7 +729,7 @@ class GuideWindow(QWidget):
                 "Проактивный мозг, Память, Голос, Экран и Удалёнка",
                 "• <b>День и память:</b> «брифинг», «что я делал сегодня?», «выгрузи итоги дня в обсидиан», Cron-расписание, семантический поиск по памяти + Obsidian, Agent Loop и песочница своих [SYS_CMD] инструментов.<br>"
                 "• <b>Голос и зрение:</b> локальный <code>faster-whisper</code>, «включи голосовой звонок» (Hands-Free), авто-тишина при созвонах, «скрин области», «ocr области», «переведи область», суммаризатор YouTube/статей.<br>"
-                "• <b>Коммуникации и HUD:</b> «проверь календарь», «проверь почту», стили Telegram по контактам, группы/автоответ без спроса, «включи hud» (JARVIS HUD-виджет) и Telegram-бот с командами на русском <code>//хелп</code> (все команды без ИИ), <code>//скрин</code>, <code>//статус</code>, <code>//пауза</code>, <code>//файл</code>, <code>//выкл</code> (отвечает прямо в тот же чат или группу).",
+                "• <b>Коммуникации и HUD:</b> «проверь календарь», «проверь почту», стили Telegram по контактам, группы/автоответ без спроса, «включи hud» (JARVIS HUD-виджет) и Telegram-бот с командами на русском <code>//хелп</code> (все команды без ИИ), <code>//скрин</code> (чистый экран), <code>//скрин2</code> (экран с Аурой), <code>//статус</code>, <code>//пауза</code>, <code>//файл</code>, <code>//выкл</code> (отвечает прямо в тот же чат или группу).",
             ),
         ]
-        return _wrap_topic_page("7. JARVIS 5.9.1", cards)
+        return _wrap_topic_page("7. JARVIS 6.0", cards)

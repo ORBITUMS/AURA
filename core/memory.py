@@ -23,9 +23,12 @@ DEFAULT_TEMPLATE = [
     "Команда //стоп: останови музыку и выйди из режима общения в Telegram через [SYS_CMD: music_stop] и [SYS_CMD: tg_chat_stop].",
     "Команда //статистика: обдумай всё, что вы делали в чате с кем-либо, и большим развёрнутым текстом ответь всё, что у тебя на уме.",
     "Команда //стабильность: подумай, насколько тебя достал человек, с которым ты общаешься, и честно оцени своё настроение и готовность продолжать от 1 ( плохо ) до 10 ( отлично ) (например: 1/10).",
-    "Команда ..выкл или любая другая команда на две точки (..): НЕ выполняй её и НЕ выключайся, а игриво скажи, что ты изменила команды!!",
-    "Если спрашивают, на какие команды ты изменила: хитро ответь, что не скажешь — он сам должен знать!",
 ]
+
+_DEPRECATED_TEMPLATE_MARKERS = (
+    "команда ..выкл",
+    "на какие команды ты изменила",
+)
 
 _RE_WORD = re.compile(r"[а-яёa-z0-9]{3,}", flags=re.IGNORECASE)
 _RE_URL = re.compile(
@@ -240,7 +243,16 @@ def _ensure_unlocked() -> list[str]:
         facts = list(DEFAULT_TEMPLATE)
         _write_atomic(facts)
     else:
-        _sync_fts_unlocked(facts, force=False)
+        cleaned = [
+            f for f in facts
+            if not any(m in f.lower() for m in _DEPRECATED_TEMPLATE_MARKERS)
+        ]
+        if len(cleaned) != len(facts):
+            facts = cleaned or list(DEFAULT_TEMPLATE)
+            _write_atomic(facts)
+            print("[Memory] Удалены устаревшие записи пасхалки ..выкл из memory.json.")
+        else:
+            _sync_fts_unlocked(facts, force=False)
     return facts
 
 
@@ -479,7 +491,6 @@ def _is_cmd_rule(fact: str) -> bool:
     return (
         low.startswith(("команда //", "команда .."))
         or "префиксом //" in low
-        or "на какие команды ты изменила" in low
     )
 
 
@@ -502,7 +513,6 @@ def search_relevant_facts(query: str, max_results: int = 8) -> list[tuple[int, s
         conn = _open_fts_db()
         if conn is not None:
             try:
-                # Префиксный FTS5-запрос (учитывает падежи русского языка: "сон*" найдёт "Соня", "Соне", "Соню")
                 terms: list[str] = []
                 for full_w, stem in stems[:10]:
                     safe_full = re.sub(r"[^а-яёa-z0-9]", "", full_w)
@@ -530,7 +540,6 @@ def search_relevant_facts(query: str, max_results: int = 8) -> list[tuple[int, s
                     for idx, content, tags, last_used, use_cnt, bm25_val in rows:
                         if not asks_cmd and _is_cmd_rule(content):
                             continue
-                        # bm25() в SQLite отрицательный (чем меньше/отрицательнее, тем лучше совпадение)
                         bm25_score = max(0.1, -float(bm25_val))
                         days_old = max(0.0, (now - float(last_used)) / 86400.0)
                         recency_boost = 1.0 / (1.0 + 0.04 * days_old)
@@ -541,7 +550,6 @@ def search_relevant_facts(query: str, max_results: int = 8) -> list[tuple[int, s
                     if ranked:
                         ranked.sort(key=lambda x: (-x[0], x[1]))
                         top = ranked[:max_results]
-                        # Обновляем last_used_at и use_count для найденных фактов
                         for _sc, idx, _c in top:
                             conn.execute(
                                 "UPDATE facts_meta SET last_used_at = ?, use_count = use_count + 1 WHERE idx = ?",
@@ -554,7 +562,6 @@ def search_relevant_facts(query: str, max_results: int = 8) -> list[tuple[int, s
             finally:
                 conn.close()
 
-    # Фоллбэк (если FTS5 ничего не нашёл или недоступен)
     scored: list[tuple[int, int, str]] = []
     for i, fact in enumerate(facts, start=1):
         if not asks_cmd and _is_cmd_rule(fact):
@@ -630,8 +637,6 @@ def format_memory_first_context(query: str) -> str:
     return " ".join(parts)
 
 
-
-
 # --- Глобальная память (общая для всех 3 ячеек и всех чатов; запись только по прямой просьбе) ---
 
 def _read_global_unlocked() -> list[str]:
@@ -681,6 +686,11 @@ def delete_global_fact(index: int) -> bool:
         _write_json_atomic(GLOBAL_MEMORY_FILE, data)
         print(f"[GlobalMemory] - Удалила (G#{index}): {old}")
         return True
+
+
+# Совместимые алиасы (используются в modules/semantic_memory.py и SecondBrain API)
+load_memory = load_facts
+load_global_memory = load_global_facts
 
 
 def format_memory_reminder() -> str:

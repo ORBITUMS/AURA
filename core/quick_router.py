@@ -4,8 +4,10 @@
 
 from dataclasses import dataclass
 import re
+import time
 
 from core.module_manager import is_module_enabled, is_paid_unlocked
+from core.settings import update_settings
 from modules.scenarios import match_scenario
 from modules.timers_notes import add_timer
 from modules.file_manager import handle_confirmation_reply
@@ -24,6 +26,9 @@ _RE_TIMER = re.compile(
 _RE_CLOSE_WIN = re.compile(r"^(?:закрой|выключи|заверши)\s+(.+)$", flags=re.IGNORECASE)
 _RE_YT_STOP = re.compile(r"^(?:закрой|выключи|останови|убери)\s+(?:окно\s+|мини[\s-]?окно\s+)?(?:ютуб\w*|youtube|видео|ролик)$", flags=re.IGNORECASE)
 _RE_OPEN_APP = re.compile(r"^(?:открой|запусти)\s+(?:приложение\s+|программу\s+)?(.+)$", flags=re.IGNORECASE)
+_RE_SLASH_SCREEN = re.compile(r"^//(?:скрин|screen)(2)?(?:\s+(.+))?$", flags=re.IGNORECASE)
+_RE_SITE_SEARCH = re.compile(r"^(?:найди|поищи)\s+(?:на|в)\s+(ютуб\w*|youtube|гитхаб\w*|github|википеди\w*|вики|wiki|яндекс\w*|yandex|гугл\w*|google|озон\w*|ozon|вб|wb|wildberries|кинопоиск\w*|kinopoisk|реддит\w*|reddit|твич\w*|twitch|хабр\w*|habr|пинтерест\w*|pinterest)\s+(.+)$", flags=re.IGNORECASE)
+_RE_OPEN_SITE = re.compile(r"^(?:открой|зайди\s+на)\s+(?:сайт\s+)?(.+)$", flags=re.IGNORECASE)
 _RE_WALLPAPER = re.compile(r"^(?:поставь|установи|смени|поменяй|обнови)\s+(?:мне\s+)?(?:другие\s+|новые\s+)?обои(?:\s+на\s+рабочий\s+стол)?(?:\s+(?:на|с|про|из)\s+)?(.*)$", flags=re.IGNORECASE)
 _RE_BRIGHTNESS = re.compile(r"^(?:сделай\s+|поставь\s+|выстави\s+)?яркость\s+(?:экрана\s+)?(?:на\s+)?([+-]?\d{1,3})\s*%?$", flags=re.IGNORECASE)
 _RE_WORKSPACE = re.compile(r"^(?:включи\s+|запусти\s+|активируй\s+)?режим\s+(кода|код|разработки|игры|игра|фокуса|фокус|уч[её]бы)$", flags=re.IGNORECASE)
@@ -79,9 +84,13 @@ class QuickCommandRouter:
         self._sys = sys_ctrl
         self._awaiting_music_source = False
         self._awaiting_rasskazhem_egg = False
+        self._awaiting_update_confirm = False
 
     def arm_rasskazhem_egg(self) -> None:
         self._awaiting_rasskazhem_egg = True
+
+    def arm_startup_update(self) -> None:
+        self._awaiting_update_confirm = True
 
     def route(self, raw_text: str) -> QuickRouteResult:
         text = " ".join((raw_text or "").strip().split())
@@ -95,13 +104,23 @@ class QuickCommandRouter:
             ok_fm, msg_fm = fm_ans
             return QuickRouteResult(handled=True, emotion="happy" if ok_fm else "sad", reply=msg_fm, use_tts_cache=False)
 
-        # -1.8 Подтверждение «да/нет» для Shell-агента (без ИИ)
+        # -1.8 Подтверждение «да/нет» для Shell-агента:
+        # отмену отвечаем мгновенно без ИИ, а результат выполненной команды отдаём в LLM, чтобы Аура сама красиво ответила и продолжила задачу!
         try:
             from modules.shell_agent import handle_shell_confirmation
             sh_ans = handle_shell_confirmation(text)
             if sh_ans is not None:
                 ok_sh, msg_sh = sh_ans
-                return QuickRouteResult(handled=True, emotion="explain" if len(msg_sh) > 180 else ("happy" if ok_sh else "sad"), reply=msg_sh, use_tts_cache=False)
+                if msg_sh.startswith("Хорошо, отменила"):
+                    return QuickRouteResult(handled=True, emotion="wink", reply=msg_sh, use_tts_cache=True)
+                return QuickRouteResult(
+                    handled=False,
+                    llm_prompt=(
+                        f"[СИСТЕМА — Пользователь подтвердил выполнение команды в терминале. Вот результат]:\n{msg_sh}\n"
+                        "НЕ копируй сырой вывод консоли пользователю — коротко и по-человечески на русском расскажи, что нашла/сделала, "
+                        "и если нужно сразу выполнить следующее действие (например открыть найденный файл через [SYS_CMD: open_file | путь]), сделай это!"
+                    ),
+                )
         except Exception:
             pass
 
@@ -155,6 +174,31 @@ class QuickCommandRouter:
                     ),
                 )
 
+        # -0.6 Подтверждение «да/нет» на автообновление из GitHub при старте (без ИИ)
+        if self._awaiting_update_confirm:
+            yes_u = {"да", "давай", "обнови", "обновляй", "обновить", "ага", "конечно", "ок", "окей", "yes"}
+            no_u = {"нет", "неа", "не надо", "потом", "позже", "отмена", "отмени", "не сейчас", "no"}
+            if low in yes_u or any(low.startswith(w + " ") for w in ("да", "давай", "обнови")):
+                self._awaiting_update_confirm = False
+                update_settings(update_prompt_snooze_until=0.0)
+                return QuickRouteResult(
+                    handled=True,
+                    emotion="happy",
+                    reply="Скачиваю и устанавливаю свежее обновление из GitHub — подожди пару секунд…",
+                    use_tts_cache=False,
+                    ui_action="apply_github_update",
+                )
+            if low in no_u or any(low.startswith(w + " ") for w in ("нет", "не надо", "позже", "потом")):
+                self._awaiting_update_confirm = False
+                update_settings(update_prompt_snooze_until=time.time() + 3 * 86400)
+                return QuickRouteResult(
+                    handled=True,
+                    emotion="wink",
+                    reply="Хорошо, напомню про обновление через 3 дня — если передумаешь, оно всегда в Настройках → Автообновление ♡",
+                    use_tts_cache=False,
+                )
+            self._awaiting_update_confirm = False
+
         # -0.5 Пасхалка: ответ «да/нет» на предложение послушать «Расскажем» в SoundCloud
         if self._awaiting_rasskazhem_egg:
             self._awaiting_rasskazhem_egg = False
@@ -170,6 +214,21 @@ class QuickCommandRouter:
                 )
             if low in no_w:
                 return QuickRouteResult(handled=True, emotion="wink", reply="Ладно-ладно, в другой раз послушаем ♡", use_tts_cache=True)
+
+        # -0.3 Команды //скрин [ИмяЧата] (без Ауры/HUD) и //скрин2 [ИмяЧата] (с Аурой и HUD) без LLM
+        m_scr = _RE_SLASH_SCREEN.match(text)
+        if m_scr:
+            with_aura = bool(m_scr.group(1))
+            target_chat = (m_scr.group(2) or "").strip().strip("«»\"'")
+            act_name = "quick_tg_screen2" if with_aura else "quick_tg_screen"
+            label_s = "скриншот экрана вместе со мной" if with_aura else "скриншот всего экрана"
+            return QuickRouteResult(
+                handled=True,
+                emotion="wink",
+                reply=f"Делаю {label_s} и отправляю в «{target_chat}»…" if target_chat else f"Делаю {label_s}…",
+                use_tts_cache=False,
+                ui_action=f"{act_name}:{target_chat}",
+            )
 
         # -0.2 Команда //хелп — выводит вообще все команды мгновенно БЕЗ участия LLM
         if low in ("//хелп", "//помощь", "//команды", "//help"):
@@ -475,6 +534,43 @@ class QuickCommandRouter:
                 from modules.comm_hub import check_imap_mail
                 ok_m, msg_m = check_imap_mail(limit=6)
                 return QuickRouteResult(handled=True, emotion="explain" if ok_m else "sad", reply=msg_m, use_tts_cache=False)
+
+        # 10. Браузер и сайты (мгновенно без LLM)
+        if is_module_enabled("browser_agent"):
+            from modules.browser_agent import _POPULAR_SITES, _RE_DOMAIN, browser_tab_action, open_url_or_site, search_on_site
+            tab_phrases = {
+                "новая вкладка": "new",
+                "открой новую вкладку": "new",
+                "закрой вкладку": "close",
+                "закрыть вкладку": "close",
+                "верни вкладку": "reopen",
+                "восстанови вкладку": "reopen",
+                "следующая вкладка": "next",
+                "предыдущая вкладка": "prev",
+                "обнови страницу": "reload",
+                "перезагрузи страницу": "reload",
+                "назад в браузере": "back",
+                "вперёд в браузере": "forward",
+                "вперед в браузере": "forward",
+                "история браузера": "history",
+                "загрузки браузера": "downloads",
+            }
+            if low in tab_phrases:
+                ok_tb, msg_tb = browser_tab_action(tab_phrases[low])
+                return QuickRouteResult(handled=True, emotion="wink" if ok_tb else "sad", reply=msg_tb)
+
+            m_ss = _RE_SITE_SEARCH.match(text)
+            if m_ss:
+                ok_ss, msg_ss = search_on_site(m_ss.group(1), m_ss.group(2))
+                return QuickRouteResult(handled=True, emotion="search" if ok_ss else "sad", reply=msg_ss, use_tts_cache=False)
+
+            m_os = _RE_OPEN_SITE.match(text)
+            if m_os:
+                cand = m_os.group(1).strip().strip("«»\"'")
+                c_low = cand.lower()
+                if c_low in _POPULAR_SITES or c_low.startswith(("http://", "https://")) or _RE_DOMAIN.match(cand) or text.lower().startswith(("открой сайт ", "зайди на ")):
+                    ok_os, msg_os = open_url_or_site(cand)
+                    return QuickRouteResult(handled=True, emotion="happy" if ok_os else "sad", reply=msg_os, use_tts_cache=False)
 
         if low in ("включи hud", "покажи hud", "включи джарвис hud"):
             return QuickRouteResult(handled=True, emotion="happy", reply="Включаю JARVIS HUD!", ui_action="hud:show")

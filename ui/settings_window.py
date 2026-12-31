@@ -320,7 +320,7 @@ _MODULE_THEMES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     (
         "system_pc",
         "Система, ПК и автоматизация",
-        ("pc_control", "shell_agent", "clipboard_sense", "anomaly_monitor", "file_manager", "window_control", "window_watcher", "global_hotkey", "resource_monitor", "auto_updater"),
+        ("browser_agent", "pc_control", "shell_agent", "clipboard_sense", "anomaly_monitor", "file_manager", "window_control", "window_watcher", "global_hotkey", "resource_monitor", "auto_updater"),
     ),
     (
         "dev_docs",
@@ -350,6 +350,7 @@ _MODULE_HASHTAGS: dict[str, str] = {
     "screen_ocr_tools": "#скрин #область #ocr #текст #перевод #переводчик #экран",
     "web_summarizer": "#youtube #ютуб #видео #субтитры #статья #выжимка #пересказ",
     "screen_control": "#мышь #клик #экран #сетка #клавиатура #pyautogui",
+    "browser_agent": "#браузер #сайты #вкладки #url #поиск #web #chrome #firefox",
     "pc_control": "#пк #яркость #звук #наушники #wifi #bluetooth #сон #выключение #workspace #загрузки #дубли",
     "shell_agent": "#терминал #shell #bash #powershell #консоль #команды #джарвис",
     "clipboard_sense": "#буфер #clipboard #ошибка #traceback #ссылка #перевод",
@@ -389,7 +390,6 @@ def _make_card(title: str = "") -> tuple[QFrame, QVBoxLayout]:
     if title:
         lbl = QLabel(title)
         lbl.setObjectName("Section")
-        _apply_pink_glow(lbl, radius=12.0, alpha=110)
         lay.addWidget(lbl)
     return card, lay
 
@@ -528,9 +528,9 @@ class SettingsWindow(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        self._update_resources_label()
         self._sync_dynamic_tabs(animated=False)
         self._rebuild_history_list()
+        QTimer.singleShot(120, self._update_resources_label)
         if not self._res_timer.isActive():
             self._res_timer.start()
 
@@ -1204,6 +1204,14 @@ class SettingsWindow(QWidget):
 
         self._vision_fields_box.set_expanded(bool(cfg.vision_enabled), animated=False)
         vis_out_lay.addWidget(self._vision_fields_box)
+        _add_divider(vis_out_lay)
+        _add_toggle_row(
+            vis_out_lay,
+            "Native OpenAI Tool Calling (JSON-схемы инструментов)",
+            "Для API / Local LLM: передаёт строгие JSON-схемы инструментов (tools) с валидацией аргументов. Если модель не поддерживает tools — автоматический откат на теговый режим.",
+            bool(cfg.llm_native_tools),
+            lambda ch: update_settings(custom_llm_native_tools=bool(ch)),
+        )
         b_lay.addWidget(self._vision_outer_box)
 
         self._local_llm_box.set_expanded(cur_base == "local_llm", animated=False)
@@ -1690,12 +1698,14 @@ class SettingsWindow(QWidget):
         vx_lay.addLayout(vx_dir_row)
 
         host_vx, port_vx, _k_vx = get_voxra_endpoint_info(det_dir)
-        is_up = check_voxra_health(host_vx, port_vx, timeout=0.6)
-        self._voxra_status_lbl = QLabel(
-            f"VOXRA API: ● Активен (http://{host_vx}:{port_vx})"
-            if is_up
-            else f"VOXRA API: ○ Не запущен (http://{host_vx}:{port_vx})"
-        )
+        self._voxra_status_lbl = QLabel(f"VOXRA API: проверка (http://{host_vx}:{port_vx})…")
+
+        def _bg_voxra_chk(h=host_vx, p=port_vx) -> None:
+            up = check_voxra_health(h, p, timeout=0.5)
+            txt = f"VOXRA API: ● Активен (http://{h}:{p})" if up else f"VOXRA API: ○ Не запущен (http://{h}:{p})"
+            QTimer.singleShot(0, lambda t=txt: hasattr(self, "_voxra_status_lbl") and self._voxra_status_lbl.setText(t))
+
+        threading.Thread(target=_bg_voxra_chk, daemon=True).start()
         self._voxra_status_lbl.setObjectName("ResBadge")
         vx_lay.addWidget(self._voxra_status_lbl)
 
@@ -2927,8 +2937,8 @@ class SettingsWindow(QWidget):
             QMessageBox.warning(self, "Ошибка", msg)
 
     def _build_history_page(self) -> QWidget:
-        card, lay = _make_card("Последние 15 фраз диалога")
-        hint = QLabel("Здесь сохраняются последние реплики текущей сессии — удобно перечитать, если окно обновилось.")
+        card, lay = _make_card("Полная история диалога (до 200 сообщений, сохраняется сразу)")
+        hint = QLabel("Сюда мгновенно записываются все сообщения и ответы (обновляется в реальном времени и сохраняется в chat_history.json).")
         hint.setObjectName("Hint")
         hint.setWordWrap(True)
         lay.addWidget(hint)

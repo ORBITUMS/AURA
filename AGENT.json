@@ -1,6 +1,6 @@
 {
   "project": "AURA",
-  "version": "5.9.1",
+  "version": "6.0.0",
   "author_github": "ORBITUMS",
   "author_youtube": "XD450",
   "os": "Linux (Ubuntu 24.04) / Windows 10-11",
@@ -12,45 +12,53 @@
     "always_first_bash_deploy_script": false,
     "deploy_script_behavior": "Пользователь использует утилиту aura_sync_gui.py (алиас pop). Не присылать bash-скрипт деплоя по умолчанию — просто выдавать готовые файлы (и обновлённый sync_map.json при добавлении новых файлов).",
     "language": "ru",
-    "style": "Прагматичный, конкретный, без воды; все модифицируемые Python-файлы обязательно проверять через python -W error::SyntaxWarning -m py_compile перед отправкой.",
+    "style": "Прагматичный, конкретный, без воды; все модифицируемые Python-файлы обязательно проверять через .venv/bin/python -W error::SyntaxWarning -m py_compile и прогонять тесты перед отправкой.",
     "code_delivery": "Присылать готовые полные файлы, а не обрывки diff-ов.",
-    "sync_manifest": "При добавлении новых файлов или изменении структуры проекта присылать обновлённый sync_map.json — скрипт aura_sync_gui.py (алиас pop) автоматически съедает его из /home/orbitum/Загрузки, раскладывает файлы по проекту и удаляет перенесённые/старые дубли из Загрузок."
+    "sync_manifest": "При добавлении новых файлов или изменении структуры проекта присылать обновлённый sync_map.json — скрипт aura_sync_gui.py (алиас pop) автоматически съедает его из /home/orbitum/Загрузки, раскладывает файлы по проекту и удаляет перенесённые/старые дубли из Загрузок.",
+    "update_notes_rule": "При каждом новом обновлении перезаписывать файл UPDATE_NOTES.md с нуля — в нём хранятся только изменения текущего обновления (старые записи сбрасываются при следующем обновлении). При старте AURA без LLM проверяет GitHub и показывает UPDATE_NOTES.md пользователю."
   },
   "special_commands": {
-    "//и1": "Системная директива высшего приоритета (Инструкция 1) — подмешивает полный реестр возможностей, активные модули и синтаксис всех команд AURA 5.9.1.",
+    "//и1": "Системная директива высшего приоритета (срабатывает сразу при виде //и1 в любом месте сообщения): краткое официальное представление AURA (Automated User Runtime Assistant) и перечень всех возможностей.",
     "//хелп": "Мгновенный вывод полного списка всех команд AURA и Telegram-бота без участия LLM.",
     "tg_remote_bot_ru": [
       "//хелп",
       "//статус",
       "//скрин",
+      "//скрин2",
       "//пауза",
       "//файл",
       "//выкл",
       "//спроси"
-    ]
+    ],
+    "//скрин": "Мгновенный чистый скриншот всего экрана (без Ауры и JARVIS HUD) без LLM: в Telegram-боте, в Telegram Web чат-режиме (тихо) и в основном чате (//скрин или //скрин ИмяЧата).",
+    "//скрин2": "Мгновенный скриншот всего экрана вместе с Аурой и JARVIS HUD без LLM (тихо в Telegram Web, либо с отправкой в указанный чат)."
   },
   "architecture": {
     "core": [
-      "deepseek_client.py (DeepSeek Web + API/Local LLM + мульти-TG_FILE + полноценный API Second Brain + 3 ячейки памяти для API + screen_zoom/click_text/pc_wallpaper)",
+      "brain_worker.py (выделенный поток Playwright + конечный автомат WorkerStateMachine: IDLE/BUSY/WAITING_NEXT/TG_CHAT + разделение временного статуса и постоянной реплики)",
+      "command_executor.py (единый исполнитель всех тегов [SYS_CMD]/[TG_*]/[FILE_*]/[MEM_*]/[OBS_*]/[TIMER_*]/[NOTE_*]/[PLAN_*] для основного чата и Telegram Web + анти-галлюцинация resolve_tg_file_honest)",
+      "deepseek_client.py (DeepSeek Web + API/Local LLM + мульти-TG_FILE + API Second Brain + 3 ячейки памяти)",
       "event_bus.py",
-      "logger.py",
-      "memory.py (SQLite FTS5 + BM25 + memory.json + global_memory.json + 3 слота)",
+      "logger.py (шинный логгер с мгновенным flush(), ротацией 2 МБ и категориями INFO/WARN/ERROR/TG/CMD/QUICK)",
+      "memory.py (SQLite FTS5 + BM25 + memory.json + global_memory.json + 3 слота + алиасы load_memory/load_global_memory)",
       "mock_client.py (тестовый режим python main.py --mock)",
       "module_manager.py (поддержка .py и папок modules/custom/<dir>/)",
       "prompts.py (системные промпты, директива //и1, точечные микро-подсказки)",
-      "quick_router.py (Zero-Latency роутер: //хелп, смена обоев, ПК, Workspaces, порты, туннели, брифинг, HUD, Hands-Free, OCR/перевод, музыка)",
+      "quick_router.py (Zero-Latency роутер: //хелп, //скрин, //скрин2, браузер/сайты/вкладки, обои, ПК, Workspaces, порты, туннели, брифинг, HUD, Hands-Free, OCR/перевод, музыка)",
       "reaction_sounds.py",
-      "settings.py",
-      "system_control.py",
-      "telegram_web.py (личка + группы/форумы + упоминания @ + антибан-печать + мульти-файлы + тихий ТГ)",
+      "settings.py (включая custom_llm_native_tools)",
+      "system_control.py (изоляция дочерних плееров/CLI: start_new_session=True / CREATE_NO_WINDOW, stdin=DEVNULL, явные таймауты, os.killpg)",
+      "tag_parser.py (единый парсер всех тегов + ParsedReply)",
+      "telegram_web.py (личка + группы/форумы + reply + точка-согласие + антибан-печать + мульти-файлы + тихий ТГ)",
       "tts.py",
       "tts_cache.py"
     ],
     "modules": [
       "agent_planner.py (многошаговый Agent Loop + песочница динамических [SYS_CMD]-инструментов с AST-проверкой)",
       "anomaly_monitor.py (фоновый контроль CPU/RAM/батареи + убийство зависшего процесса)",
-      "api_llm.py (Ollama/LM Studio + OpenAI API + отдельная Vision-модель + сохранение api_history.json по слотам + stateless Второй мозг + конвейер TTS API)",
+      "api_llm.py (Ollama/LM Studio + OpenAI API + опциональный Native OpenAI Tool Calling с JSON-валидацией и авто-откатом + отдельная Vision-модель + 3 пресета ПКМ + api_history.json + stateless Второй мозг + конвейер TTS API)",
       "auto_updater.py",
+      "browser_agent.py (открытие любых сайтов/URL, поиск на YouTube/GitHub/Wiki/Ozon/WB, управление вкладками, чтение текста страниц)",
       "clipboard_sense.py (умный буфер обмена: traceback, YouTube/URL, иностранный текст; фильтр <= 3 слов)",
       "comm_hub.py (календарь .ics, почта IMAP, индивидуальные стили контактов Telegram)",
       "desktop_shortcut.py (ярлык Win/Linux с иконкой neko.png + автосинхронизация при старте)",
@@ -78,7 +86,7 @@
       "soundcloud.py (yt-dlp + Chromium-профиль + лайки/плейлисты)",
       "tg_files.py",
       "tg_full_history.py",
-      "tg_remote_bot.py (long-polling Telegram-бот с русскими командами //хелп, //статус, //скрин, //пауза, //файл, //выкл, работа в группах)",
+      "tg_remote_bot.py (long-polling Telegram-бот с русскими командами //хелп, //статус, //скрин, //скрин2, //пауза, //файл, //выкл, работа в группах)",
       "tg_voice.py",
       "tg_watcher.py (наблюдатель входящих + опция автоответа без спроса)",
       "timers_notes.py",
@@ -91,13 +99,22 @@
       "window_watcher.py"
     ],
     "ui": [
-      "guide_window.py (светящиеся тематики сайдбара, шаги SoundCloud, //и1, //хелп, JARVIS 5.9.1)",
-      "long_text_panel.py",
-      "overlay.py (XWayland xcb + Wayland startSystemMove, центр при первом запуске, отступ над JARVIS HUD, тумблер кнопок скриншота, Drag & Drop бейдж, 4 скина, SakuraPetalsOverlay)",
-      "settings_window.py (ширина 0.70 экрана / макс 1320px, светящиеся заголовки тематик, 6 категорий модулей + плавный поиск по #хештегам, автоответ ТГ, тумблер глазика)",
-      "setup_wizard.py (плавные CollapsibleSubBlock для Local/API LLM, VOXRA, TTS API, тумблер тега ТГ и тумблер SoundCloud со ссылкой профиля)",
-      "soundcloud_widget.py (чистые кастомные иконки управления треком + громкость под 4 скина, без выпадающего списка жанров)",
+      "context_menu.py (ThemedContextMenu с живыми кнопками, _AttachmentBadge, _ChatDockPanel, _PixelChatShell)",
+      "guide_window.py (светящиеся тематики сайдбара, шаги SoundCloud, //и1, //хелп, Native Tool Calling, JARVIS 6.0)",
+      "long_text_panel.py (плавное 60 FPS слежение и перелёт за спиной)",
+      "overlay.py (декомпозированный WaifuOverlay, XWayland xcb + Wayland startSystemMove, разделение временных статусов и постоянной реплики, 4 скина)",
+      "sakura_overlay.py (SakuraPetalsOverlay на виртуальную область всех мониторов)",
+      "screen_capture.py (ScreenCaptureService с явным списком скрываемых окон и изолированным CLI)",
+      "settings_window.py (ширина 0.70 экрана / макс 1320px, светящиеся заголовки, 6 категорий модулей + поиск по #хештегам, тумблер Native Tool Calling, автоответ ТГ, тумблер глазика)",
+      "setup_wizard.py (плавные CollapsibleSubBlock для Local/API LLM, VOXRA, TTS API, тумблер тега ТГ и SoundCloud)",
+      "soundcloud_widget.py (кастомные иконки управления треком + громкость под 4 скина)",
       "vn_chat_box.py (draw_themed_box_frame, NameBadgeWidget, 60fps аудио-эквалайзер)"
+    ],
+    "tests": [
+      "tests/test_tags_and_router.py (парсер тегов, QuickCommandRouter, browser_agent, pc_control, memory FTS5)",
+      "tests/test_command_executor.py (единый CommandExecutor для desktop/tg_web, анти-галлюцинация файлов, права доступа, TG_SCREEN)",
+      "tests/test_worker_and_system.py (WorkerStateMachine, clean_for_tts, изоляция процессов SystemController)",
+      "tests/test_api_tools.py (Native OpenAI Tool Calling, JSON-валидация, roundtrip в теги, HTTP-фоллбэк без tools)"
     ]
   },
   "ui_preferences": {
@@ -125,5 +142,6 @@
       "В main.py на Linux Wayland автоматически выставляется QT_QPA_PLATFORM=xcb до создания QApplication для стабильного перетаскивания, центрирования и always-on-top."
     ]
   },
-  "cli_alias": "pop"
+  "cli_alias": "pop",
+  "update_notes_file": "UPDATE_NOTES.md"
 }

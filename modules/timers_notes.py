@@ -58,7 +58,6 @@ def parse_duration_seconds(raw: str) -> tuple[int, str]:
         elif unit.startswith(("s", "с")):
             total_sec += val
         else:
-            # Без единицы измерения по умолчанию считаем минуты
             total_sec += val * 60
 
     if not matched_any:
@@ -197,11 +196,12 @@ def delete_note(index: int) -> tuple[bool, str]:
 
 def clear_done_notes() -> int:
     with _lock:
-        notes = _read_json(get_slot_file("notes.json"))
+        notes_path = get_slot_file("notes.json")
+        notes = _read_json(notes_path)
         active = [n for n in notes if not n.get("done")]
         removed = len(notes) - len(active)
         if removed:
-            _write_json_atomic(active)
+            _write_json_atomic(notes_path, active)
         return removed
 
 

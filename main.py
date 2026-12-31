@@ -6,9 +6,12 @@
 - Поднимает VOXRA в фоне при выбранном режиме голоса 'voxra'."""
 
 import ctypes
+import faulthandler
 import os
 import sys
+import threading
 import time
+import traceback
 
 # На Linux Wayland композитор блокирует программное перемещение/центрирование frameless-окон:
 # включаем XWayland (xcb) до создания QApplication — перетаскивание, центр экрана и поверх всех окон работают идеально.
@@ -65,8 +68,32 @@ def _start_single_instance_server(on_ping) -> QLocalServer | None:
     return server
 
 
+def _install_crash_handlers() -> None:
+    try:
+        from config import BROWSER_PROFILE_DIR
+        BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        crash_f = open(BROWSER_PROFILE_DIR / "aura_crash.log", "a", encoding="utf-8")
+        faulthandler.enable(file=crash_f, all_threads=True)
+    except Exception:
+        pass
+
+    def _sys_hook(exc_type, exc_value, exc_tb):
+        print("[CRASH/MainThread]", "".join(traceback.format_exception(exc_type, exc_value, exc_tb)), flush=True)
+
+    def _thr_hook(args):
+        print(
+            f"[CRASH/Thread:{getattr(args.thread, 'name', '?')}]",
+            "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)),
+            flush=True,
+        )
+
+    sys.excepthook = _sys_hook
+    threading.excepthook = _thr_hook
+
+
 def main() -> None:
     setup_logging()
+    _install_crash_handlers()
 
     if "--restart-wait" in sys.argv[1:]:
         time.sleep(1.1)

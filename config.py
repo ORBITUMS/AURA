@@ -2,7 +2,7 @@ from pathlib import Path
 import sys
 
 # --- Версия ---
-APP_VERSION = "5.9.1"
+APP_VERSION = "6.0.0"
 
 # --- Пути ---
 BASE_DIR = Path(__file__).resolve().parent

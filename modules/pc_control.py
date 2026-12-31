@@ -1,7 +1,7 @@
-"""[Модуль] Управление ПК, Рабочие пространства (Workspaces) и Умная сортировка Загрузок (AURA 5.9.1):
-Объединяет 3 тесно связанных инструмента в один аккуратный модуль:
+"""[Модуль] Управление ПК, Рабочие пространства (Workspaces), смена обоев и Умная сортировка Загрузок (AURA 6.0):
+Объединяет инструменты управления системой:
 - Железо и режимы ПК: яркость экрана, переключение аудиовыхода (наушники/колонки), Wi-Fi/Bluetooth,
-  блокировка экрана, сон, таймер выключения ПК («выключи комп через час»).
+  блокировка экрана, сон, таймер выключения ПК («выключи комп через час»), смена обоев рабочего стола.
 - Workspaces: переключение целых рабочих сценариев одной фразой («режим кода», «режим игры», «режим фокуса»).
 - Умная сортировка Загрузок: раскладка файлов по папкам-категориям + поиск/удаление точных дублей по SHA-256."""
 
@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 from config import get_slot_file
 from core.module_manager import is_module_enabled
@@ -24,12 +25,12 @@ _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS els
 MODULE_META = {
     "id": "pc_control",
     "title": "Управление ПК, Workspaces и Загрузки",
-    "description": "Яркость, аудиовыход, Wi-Fi/BT, блокировка/сон/таймер выключения ПК, пресеты «режим кода / игры» и умный разбор Загрузок.",
+    "description": "Яркость, аудиовыход, Wi-Fi/BT, блокировка/сон/таймер выключения ПК, смена обоев, пресеты «режим кода / игры» и умный разбор Загрузок.",
     "category": "extra",
     "default_enabled": True,
     "guide_title": "Управление ПК, Workspaces и Загрузки",
     "guide_body": (
-        "• Железо и питание: «яркость 70%», «переключи звук на наушники», «выключи bluetooth», «заблокируй экран», «выключи ПК через 60 минут», «отмени выключение».\n"
+        "• Железо, питание и обои: «яркость 70%», «переключи звук на наушники», «выключи bluetooth», «заблокируй экран», «выключи ПК через 60 минут», «отмени выключение», «поставь обои космос».\n"
         "• Workspaces (рабочие пространства): «режим кода» (VS Code + терминал + lofi + тихий режим), «режим игры» (Discord + Steam), «режим фокуса» (Obsidian + таймер 25м + ambient).\n"
         "• Умная сортировка Загрузок: «разбери загрузки» (разложит по папкам Изображения/Документы/Архивы/Видео/Программы/Код) или «разбери загрузки и удали дубли»."
     ),
@@ -38,6 +39,7 @@ MODULE_META = {
         "[SYS_CMD: pc_audio_switch | наушники/колонки/next], "
         "[SYS_CMD: pc_radio | wifi/bluetooth | on/off], "
         "[SYS_CMD: pc_power | lock/sleep/shutdown_60/cancel], "
+        "[SYS_CMD: pc_wallpaper | тема_или_путь_или_url], "
         "[SYS_CMD: workspace | code/game/focus], "
         "[SYS_CMD: sort_downloads | clean или dupes]."
     ),
@@ -81,7 +83,13 @@ _SKIP_DOWNLOAD_EXTS = {".part", ".crdownload", ".tmp", ".download"}
 
 
 def _run_cmd(cmd: list[str], timeout: float = 10.0) -> subprocess.CompletedProcess:
-    kwargs: dict = {"capture_output": True, "text": True, "timeout": timeout, "check": False}
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+        "check": False,
+    }
     if IS_WINDOWS:
         kwargs["creationflags"] = _CREATE_NO_WINDOW
     return subprocess.run(cmd, **kwargs)
@@ -116,7 +124,6 @@ def set_brightness(raw_arg: str) -> tuple[bool, str]:
             return True, f"Яркость экрана обновлена ({val_str}%)."
         return False, "Не удалось изменить яркость (на настольных мониторах Windows WMI может быть недоступен)."
 
-    # Linux: brightnessctl -> xrandr
     bctl = shutil.which("brightnessctl")
     if bctl:
         if is_delta:
@@ -143,7 +150,6 @@ def set_brightness(raw_arg: str) -> tuple[bool, str]:
 def switch_audio_output(target: str = "next") -> tuple[bool, str]:
     clean = (target or "next").strip().lower()
     if IS_WINDOWS:
-        # Проверяем AudioDeviceCmdlets (PowerShell) или nircmd
         nircmd = shutil.which("nircmd")
         if nircmd and clean not in ("next", ""):
             res = _run_cmd([nircmd, "setdefaultsounddevice", target.strip()])
@@ -187,7 +193,6 @@ def switch_audio_output(target: str = "next") -> tuple[bool, str]:
         chosen_id, chosen_name = matched
 
     _run_cmd([pactl, "set-default-sink", chosen_name])
-    # Переводим уже играющие потоки на новый выход
     inp_res = _run_cmd([pactl, "list", "short", "sink-inputs"])
     for ln in inp_res.stdout.splitlines():
         parts = ln.split("\t")
@@ -402,7 +407,6 @@ def sort_downloads(remove_dupes: bool = False, dry_run: bool = False) -> tuple[b
     if not files:
         return True, "В папке Загрузки и так идеальный порядок — ни одного лишнего файла!"
 
-    # 1. Поиск точных дублей по размеру + SHA-256
     by_size: dict[int, list[Path]] = {}
     for f in files:
         try:
@@ -439,7 +443,6 @@ def sort_downloads(remove_dupes: bool = False, dry_run: bool = False) -> tuple[b
 
     dupe_set = set(dupes_found) if (remove_dupes and not dry_run) else set()
 
-    # 2. Раскладка оставшихся файлов по категориям
     moved_counts: dict[str, int] = {}
     for f in files:
         if f in dupe_set or not f.exists():
@@ -475,7 +478,9 @@ def sort_downloads(remove_dupes: bool = False, dry_run: bool = False) -> tuple[b
     return True, msg
 
 
-
+# ============================================================
+# 4. Смена обоев рабочего стола (pc_wallpaper)
+# ============================================================
 
 _WP_RU_TO_EN: dict[str, str] = {
     "космос": "space nebula galaxy",
@@ -535,7 +540,6 @@ def _apply_wallpaper_file(img_path: Path) -> tuple[bool, str]:
         except Exception as e:
             return False, f"Ошибка смены обоев в Windows: {e}"
 
-    # Linux: GNOME (Ubuntu 24.04 light + dark), KDE, XFCE, MATE, Cinnamon, feh
     uri = abs_p.as_uri()
     if shutil.which("gsettings"):
         r1 = _run_cmd(["gsettings", "set", "org.gnome.desktop.background", "picture-uri", uri])
@@ -559,7 +563,7 @@ def _apply_wallpaper_file(img_path: Path) -> tuple[bool, str]:
 
 def _download_wallpaper_url(url: str, label: str = "wallpaper") -> Path | None:
     import urllib.request
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 AURA/5.9"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 AURA/6.0"})
     try:
         with urllib.request.urlopen(req, timeout=18.0) as resp:
             data = resp.read()
@@ -588,7 +592,6 @@ def _search_and_download_wallpaper(query: str) -> tuple[Path | None, str]:
         en_parts.append(_WP_RU_TO_EN.get(w, w))
     en_query = " ".join(en_parts).strip() or "minimalist dark aesthetic"
 
-    # 1. Wallhaven public API (1920x1080+, SFW purity=100, без ключей)
     try:
         qs = urllib.parse.urlencode({
             "q": en_query,
@@ -598,7 +601,7 @@ def _search_and_download_wallpaper(query: str) -> tuple[Path | None, str]:
             "sorting": "toplist" if not q_clean else "relevance",
         })
         api_url = f"https://wallhaven.cc/api/v1/search?{qs}"
-        req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0 AURA/5.9"})
+        req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0 AURA/6.0"})
         with urllib.request.urlopen(req, timeout=12.0) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         items = payload.get("data") or []
@@ -612,7 +615,6 @@ def _search_and_download_wallpaper(query: str) -> tuple[Path | None, str]:
     except Exception as e:
         print(f"[Wallpaper] Wallhaven недоступен: {e}")
 
-    # 2. Фоллбэк: случайные качественные 1920x1080 обои с Picsum
     seed = urllib.parse.quote(en_query + str(_rnd.randint(1, 999)))
     saved = _download_wallpaper_url(f"https://picsum.photos/seed/{seed}/1920/1080", label=en_query)
     if saved:
@@ -621,31 +623,33 @@ def _search_and_download_wallpaper(query: str) -> tuple[Path | None, str]:
 
 
 def set_desktop_wallpaper(query_or_path: str = "") -> tuple[bool, str]:
-    """Меняет обои рабочего стола: принимает локальный путь, URL картинки или тему/запрос (например «космос», «аниме ночь»)."""
+    """Меняет обои рабочего стола: принимает локальный путь, URL картинки или тему/запрос."""
     raw = (query_or_path or "").strip().strip("\"'«»<>")
 
-    # 1. Прямой путь к локальному файлу
     if raw:
         direct = Path(raw).expanduser()
         if direct.is_file() and direct.suffix.lower() in _WP_IMG_EXTS:
             return _apply_wallpaper_file(direct)
 
-    # 2. Прямой URL картинки
     if raw.lower().startswith(("http://", "https://")):
         saved = _download_wallpaper_url(raw, label="custom_url")
         if not saved:
             return False, "Не удалось скачать картинку по этой ссылке."
         return _apply_wallpaper_file(saved)
 
-    # 3. Если указано имя локального файла (например «мои обои кот.jpg») — ищем в Изображениях / Загрузках
     if raw and any(raw.lower().endswith(ext) for ext in _WP_IMG_EXTS):
-        for folder in (Path.home() / "Изображения", Path.home() / "Pictures", Path.home() / "Загрузки", Path.home() / "Downloads", Path.home() / "Desktop"):
+        for folder in (
+            Path.home() / "Изображения",
+            Path.home() / "Pictures",
+            Path.home() / "Загрузки",
+            Path.home() / "Downloads",
+            Path.home() / "Desktop",
+        ):
             if folder.is_dir():
                 for cand in folder.rglob("*"):
                     if cand.is_file() and cand.name.lower() == raw.lower():
                         return _apply_wallpaper_file(cand)
 
-    # 4. Подбор и скачивание свежих 1920×1080 обоев по теме (Wallhaven -> Picsum)
     saved, src_info = _search_and_download_wallpaper(raw)
     if not saved:
         return False, src_info
@@ -673,6 +677,8 @@ def execute_pc_command(action: str, arg: str = "", sys_ctrl=None) -> tuple[bool,
         return toggle_radio(parts[0], parts[1])
     if act == "pc_power":
         return power_action(arg)
+    if act == "pc_wallpaper":
+        return set_desktop_wallpaper(arg)
     if act == "workspace":
         return activate_workspace(arg, sys_ctrl=sys_ctrl)
     if act == "sort_downloads":

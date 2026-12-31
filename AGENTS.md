@@ -1,35 +1,73 @@
-# AGENTS.md — Техническая карта AURA 5.9.1 и правила работы для LLM
+# AGENTS.md — Техническая карта AURA 6.0.0
 
-Этот файл предназначен для ИИ-ассистентов, продолжающих разработку **AURA 5.9.1** в новом чате.
+Этот файл предназначен для ИИ-ассистентов, продолжающих разработку **AURA** в новом чате.
 
-## 1. Единый источник версии и запуск
-- Версия задаётся в одном месте: `config.py` → `APP_VERSION = "5.9.1"`.
-- `main.py` при запуске под Linux Wayland автоматически выставляет `QT_QPA_PLATFORM=xcb` до создания `QApplication`, регистрирует приложение для Dock/Taskbar (`desktopFileName="aura"`, `AppUserModelID`), защищает от двойного запуска (`QLocalServer`), обновляет ярлык на Рабочем столе и при выбранном режиме `voxra` поднимает VOXRA API в фоне.
+---
 
-## 2. Ключевая архитектура AURA 5.9.1
+## 0. Жёсткие правила безопасности для ИИ-ассистента (ОБЯЗАТЕЛЬНО!)
+
+1. **НИКОГДА не удаляй существующие функции, модули, настройки, скины или команды** ради «упрощения» или «чистоты кода». Любой рефакторинг обязан сохранять 100% рабочей функциональности.
+2. **НИКОГДА не пиши правки «вслепую» по памяти.** Если файла нет в текущем контексте или есть хоть малейшее сомнение в сигнатурах, импортах или логике — **сначала попроси пользователя прислать этот файл**, и только потом редактируй его.
+3. **Присылай готовые полные файлы**, а не обрывки diff-ов (пользователь раскладывает файлы утилитой `aura_sync_gui.py` / алиас `pop`). При добавлении нового файла обязательно присылай обновлённый `sync_map.json`.
+4. **Обязательная проверка синтаксиса и тестов** перед каждым релизом:
+   - `.venv/bin/python -W error::SyntaxWarning -m py_compile <файлы.py>`
+   - `.venv/bin/python -m unittest discover -s tests -v` (все тесты 100% офлайн, без LLM).
+5. **Обновление `UPDATE_NOTES.md`:** при каждом релизе перезаписывать с нуля (только изменения последнего обновления).
+6. **Язык общения и кода комментариев:** русский, стиль — прагматичный, конкретный, без воды.
+
+---
+
+## 1. Архитектура AURA 6.0.0
+
+- **Единый источник версии:** `config.py` → `APP_VERSION = "6.0.0"`.
+- **Точка входа (`main.py`):** Wayland→`xcb`, single-instance (`QLocalServer`), `faulthandler` (`browser_profile/aura_crash.log`), `sys.excepthook` / `threading.excepthook`, автообновление ярлыка, фоновый старт VOXRA.
 - **Ядро (`core/`):**
-  - `deepseek_client.py`: работа с DeepSeek Web, Локальной LLM (Ollama/LM Studio) и внешним OpenAI-совместимым API; разделение на текстовую и отдельную Vision-модель; полноценный **«Второй мозг»** и **3 ячейки памяти** (сохранение в `api_history.json`) в API-режиме; мульти-отправка файлов `[TG_FILE]` × N; маршрутизация `screen_zoom`, `click_text`, `pc_wallpaper` и всех JARVIS-модулей.
-  - `prompts.py`: системные промпты, точечные микро-подсказки и директива высшего приоритета **`//и1`** (`build_secret_instruction_block()` — полный реестр всех возможностей и команд AURA 5.9.1).
-  - `quick_router.py`: Zero-Latency роутер без LLM — `//хелп` (полный список команд), смена обоев (`поставь обои ...`), музыка/СК, ПК/Workspaces/Загрузки, порты/туннели, брифинг/хронология, Hands-Free, скрин/OCR/перевод области, HUD, игры, таймеры.
-  - `telegram_web.py`: личка и группы/супергруппы/форумы (автовход в ветку, обнаружение `@`-упоминаний), антибан-печать при серийной отправке, мульти-отправка файлов, тихий ТГ (`JS_MUTE_TELEGRAM_ONLY`).
-  - `memory.py` (SQLite FTS5 + BM25 + 3 слота + `global_memory.json`), `module_manager.py`, `reaction_sounds.py`, `system_control.py`, `tts.py`, `tts_cache.py`, `event_bus.py`, `logger.py`, `mock_client.py`.
+  - `tag_parser.py`: единый парсер всех тегов (`parse_all_tags` → `ParsedReply`, очистка сносок DeepSeek, распознавание `//скрин` / `//скрин2`).
+  - `command_executor.py`: единый `CommandExecutor` + `ExecutionContext(source, chat_name, from_owner, allow_commands, allow_dangerous)` для основного чата и Telegram Web; файловые мутации (`[FILE_WRITE]`, `[DIR_CREATE]`) выполняются до `[TG_FILE]`; `resolve_tg_file_honest` никогда не подставляет чужой файл вместо отсутствующего.
+  - `brain_worker.py`: выделенный поток `BrainWorker` (весь Playwright строго здесь) + конечный автомат `WorkerStateMachine` (`IDLE → BUSY → WAITING_NEXT → TG_CHAT → IDLE`) с гарантированным сбросом в `finally` и сигналами `temp_status_changed` (временные статусы не затирают постоянную реплику).
+  - `deepseek_client.py`: DeepSeek Web + Ollama/LM Studio + OpenAI API (раздельная Vision-модель, 3 пресета моделей по ПКМ, `api_history.json`, Второй мозг в API), маршрутизация через `CommandExecutor`.
+  - `system_control.py`: все внешние плееры/CLI (`ffplay`, `mpv`, `yt-dlp`, `playerctl`, `pactl`, `xdg-open`, приложения) изолированы (`start_new_session=True` / `CREATE_NO_WINDOW`, `stdin=DEVNULL`, таймауты, `os.killpg`).
+  - `logger.py`: шинный логгер с принудительным `flush()` после каждой записи, ротацией 2 МБ и хелперами `log_info`, `log_warn`, `log_error`, `log_tg`, `log_cmd`, `log_quick`.
+  - `memory.py`: SQLite FTS5 + BM25 + 3 ячейки + `global_memory.json` + совместимые алиасы `load_memory` / `load_global_memory`.
+  - `quick_router.py`, `prompts.py`, `telegram_web.py`, `module_manager.py`, `settings.py`, `tts.py`, `tts_cache.py`, `reaction_sounds.py`, `event_bus.py`, `mock_client.py`.
 - **Модули (`modules/`):**
-  - **Ядро API и голос:** `api_llm.py` (`api_history.json` по слотам, `complete_stateless`, понятная ошибка при отсутствии Vision, конвейер TTS API с prefetch), `voxra_bridge.py` (`--headless-api` в фоне, автоподхват `active_voice_id`, лог в `browser_profile/voxra_bg.log`), `whisper_handsfree.py` (`faster-whisper`, Hands-Free звонок, авто-тишина при созвонах), `voice_input.py`.
-  - **Система и ПК:** `pc_control.py` (яркость, аудиовыход, Wi-Fi/BT, питание, Workspaces, разбор Загрузок + SHA-256 дубли, **смена обоев рабочего стола `pc_wallpaper`**), `shell_agent.py`, `anomaly_monitor.py`, `clipboard_sense.py`, `file_manager.py` (AST-защита, TTL 75с + фильтр ≤ 3 слов), `window_control.py`, `window_watcher.py`, `global_hotkey.py`, `resource_monitor.py`, `desktop_shortcut.py`, `auto_updater.py`.
-  - **Зрение и точность мыши:** `screen_control.py` (сетка 16×10 `A1..P10` + 9 подзон `.1..9` + шкала `0..1000` + микро-зум `screen_zoom` `Z:A1..Z:H6` + OCR-клик по тексту `click_text` + красный маркер клика), `screen_ocr_tools.py` (область / OCR / перевод), `web_summarizer.py`.
-  - **Dev Co-Pilot и Документы:** `dev_copilot.py` (Log Watcher, git diff/push, GitHub, поиск по коду, занятые порты, SSH-туннели Pinggy/localhost.run, код-ревью), `doc_reader.py` (PDF, DOCX, XLSX, CSV).
-  - **Интеллект и коммуникации:** `proactive_brain.py` (брифинги, хронология дня, Cron), `semantic_memory.py`, `agent_planner.py` (Agent Loop + песочница `[TOOL_CREATE]`), `second_brain.py`, `obsidian_sync.py`, `comm_hub.py` (календарь `.ics`, IMAP, стили ТГ), `tg_remote_bot.py` (русские команды `//хелп`, `//статус`, `//скрин`, `//пауза`, `//файл`, `//выкл`, работа в группах), `tg_watcher.py` (опция автоответа без спроса), `tg_files.py`, `tg_full_history.py`, `tg_voice.py`, `timers_notes.py`, `scenarios.py`.
-  - **Атмосфера и игры:** `jarvis_hud.py`, `soundcloud.py`, `wedding.py`, `eye_care.py`, `idle_chat.py`, `memology.py`, `letter_swap.py`, `game_pingpong.py`, `game_blackjack.py`.
-- **Интерфейс (`ui/`):**
-  - `overlay.py`: 4 скина, центр при первом запуске, переезд панели ввода выше `JARVIS HUD` у нижнего края, тумблер кнопок скриншота («глазик» + «фотоаппарат»), Drag & Drop файлов с бейджем, `SakuraPetalsOverlay` на все мониторы, чистый выход.
-  - `settings_window.py`: ширина `0.70` экрана (макс `1320px`), светящиеся заголовки тематик, 6 категорий модулей + плавный поиск по `#хештегам` (пользовательские модули оставлены отдельно без тематик), тумблер автоответа ТГ и тумблер кнопок скриншота.
-  - `setup_wizard.py`: плавные `CollapsibleSubBlock` для Local/API LLM, VOXRA, TTS API, тумблер подписи тегом ТГ и тумблер SoundCloud со ссылкой профиля.
-  - `guide_window.py`: светящиеся секции, шаг настройки SoundCloud, `//хелп`, `//и1`, JARVIS 5.9.1.
-  - `soundcloud_widget.py` (чистые кастомные иконки управления треком + громкость), `vn_chat_box.py`, `long_text_panel.py`.
+  - `api_llm.py`: OpenAI-совместимый API / Ollama / LM Studio, отдельная Vision-модель, опциональный **Native OpenAI Tool Calling (`tools`)** с валидацией JSON-схем (`AURA_OPENAI_TOOLS`, `validate_tool_call`) и автоматическим откатом на текстовый режим при неподдержке `tools`, конвейер TTS API.
+  - Все остальные модули 5.9.1 сохранены в полном объёме (`browser_agent.py`, `pc_control.py`, `dev_copilot.py`, `voxra_bridge.py`, `tg_remote_bot.py`, `jarvis_hud.py`, `proactive_brain.py`, `semantic_memory.py`, `agent_planner.py`, `screen_control.py`, `screen_ocr_tools.py`, `web_summarizer.py`, `whisper_handsfree.py`, `comm_hub.py`, `clipboard_sense.py`, `anomaly_monitor.py`, `doc_reader.py`, `file_manager.py`, `shell_agent.py`, `soundcloud.py`, `obsidian_sync.py`, `second_brain.py`, `timers_notes.py`, `window_control.py`, `window_watcher.py`, `global_hotkey.py`, `eye_care.py`, `idle_chat.py`, `auto_updater.py`, `desktop_shortcut.py`, `game_pingpong.py`, `game_blackjack.py`, `wedding.py`, `memology.py`, `letter_swap.py`, `scenarios.py`, `tg_files.py`, `tg_full_history.py`, `tg_voice.py`, `tg_watcher.py`, `resource_monitor.py`).
+- **UI (`ui/`):**
+  - `overlay.py` (декомпозированный `WaifuOverlay`), `sakura_overlay.py`, `context_menu.py`, `screen_capture.py`, `settings_window.py`, `guide_window.py`, `setup_wizard.py`, `long_text_panel.py`, `soundcloud_widget.py`, `vn_chat_box.py`.
+- **Автотесты (`tests/`):**
+  - `test_tags_and_router.py`, `test_command_executor.py`, `test_worker_and_system.py`, `test_api_tools.py` — 23 офлайн-теста без LLM и без GUI.
 
-## 3. Критичные правила разработки
-- Всегда проверять все изменённые `.py` файлы через `python -W error::SyntaxWarning -m py_compile` перед выдачей.
-- Не присылать bash-скрипт деплоя по умолчанию — пользователь использует `aura_sync_gui.py` (алиас `pop`). Выдавать полные готовые файлы (и обновлённый `sync_map.json`, если добавлены новые файлы).
-- Кроссплатформенность Linux (X11/Wayland) + Windows 10/11 (`CREATE_NO_WINDOW`, `_open_file_native`, `app.setQuitOnLastWindowClosed(False)`).
-- В PyQt6 для слотов сигнала `destroyed` использовать `functools.partial`, а не `lambda` с default-аргументами.
-- Все зависимые/скрываемые блоки настроек — только через `CollapsibleSubBlock` (без `adjustSize()`); контролы — только кастомные (`PinkComboBox`, `PinkParticleSlider`, `MacToggleSwitch`, `PinkHoverNavButton`).
+---
+
+## 2. Золотые правила потоков и архитектуры v6.0
+
+1. Весь PyQt6 UI — **строго** в главном потоке; из фоновых потоков — только `pyqtSignal`.
+2. Весь Playwright (`DeepSeek Web`, `TelegramWebClient`, `SoundCloudWebClient`) — **строго** в потоке `BrainWorker` через очередь команд.
+3. Любые новые команды/теги добавляются в `core/tag_parser.py` и `core/command_executor.py` — тогда они автоматически работают и в основном чате, и в Telegram Web.
+4. Перед отправкой изменений всегда прогонять `py_compile -W error::SyntaxWarning` и `unittest discover -s tests -v`.
+
+---
+
+## 3. Техдолг / Бэклог на будущее (v6.0.x)
+
+### Очистка шумовых предупреждений в офлайн-тестах (`tests/`)
+
+1. **`ResourceWarning` (`unclosed file` / `unclosed socket` от `pygame.mixer` / SDL при импорте `VoiceEngine` в `test_worker_and_system.py`):**
+   - **Причина:** импорт `core.brain_worker` тянет за собой `core.tts` → `import pygame`, а при тестировании `WorkerStateMachine` и `clean_for_tts` движок `pygame` вообще не нужен.
+   - **Как сделать чисто:**
+     - **Вариант А (лучший — архитектурный):** перенести `WorkerStateMachine` и `clean_for_tts` в отдельный лёгкий модуль (или сделать ленивый импорт `VoiceEngine` внутри `BrainWorker.__init__`), чтобы импорт автомата состояний вообще не трогал `pygame` и X11/SDL.
+     - **Вариант Б (точечно в тесте):** в `tests/test_worker_and_system.py` замокать `core.tts` через `unittest.mock.patch.dict(sys.modules, {"pygame": MagicMock()})` до импорта `core.brain_worker`, а если `pygame` всё же инициализировался — вызывать `pygame.quit()` в `tearDownModule()`.
+
+2. **`DeprecationWarning` от `pygame/pkgdata.py` (`pkg_resources is deprecated` в `pygame 2.6.1`) и баннер `Hello from the pygame community`:**
+   - **Как сделать чисто:**
+     - В `pyproject.toml` (если тесты запускаются через `pytest`) добавить секцию `filterwarnings`:
+       ```toml
+       [tool.pytest.ini_options]
+       filterwarnings = [
+           "ignore:pkg_resources is deprecated as an API:DeprecationWarning:pygame.*",
+       ]
+       ```
+     - В `core/tts.py` перед `import pygame` выставить `os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")` (убирает баннер `Hello from the pygame community` из консоли и тестов).
+     - В долгосрочной перспективе заменить зависимость `pygame` на `pygame-ce` (активно поддерживаемый форк, где `pkg_resources` уже заменён на `importlib.resources`) или на `sounddevice` / `ffplay` без SDL.
+

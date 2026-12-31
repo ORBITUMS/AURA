@@ -1,19 +1,25 @@
-# AURA 5.9
+"""Изолированный системный контроллер AURA 6.0 (музыка, YouTube, SoundCloud, приложения, файлы, Google).
+
+Все внешние плееры и CLI (ffplay, mpv, yt-dlp, playerctl, pactl, приложения) запускаются
+в изолированных дочерних сессиях (start_new_session=True на Linux / CREATE_NO_WINDOW на Windows),
+с stdin=DEVNULL (где не используется pipe) и явными таймаутами на синхронных вызовах.
+"""
+
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import signal
 import socket
-import tempfile
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
 import webbrowser
-from pathlib import Path
 
 import config
 from config import (
@@ -31,6 +37,7 @@ from config import (
     USER_MODULES_DIR,
     get_slot_file,
 )
+from core.logger import log_info, log_warn
 from core.settings import load_settings, update_settings
 
 IS_WINDOWS = sys.platform == "win32"
@@ -38,7 +45,8 @@ _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS els
 AUDIO_EXTS = {".mp3", ".ogg", ".wav", ".flac", ".m4a", ".opus"}
 
 
-def _popen_kwargs(hide_window: bool = True, detached: bool = False) -> dict:
+def _popen_kwargs(hide_window: bool = True, detached: bool = True) -> dict:
+    """Единые параметры изоляции дочерних процессов (Linux: start_new_session, Windows: CREATE_NO_WINDOW)."""
     kwargs: dict = {}
     if IS_WINDOWS:
         if hide_window:
@@ -140,7 +148,7 @@ class SystemController:
         self._proc: subprocess.Popen | None = None
         self._yt_proc: subprocess.Popen | None = None
         self._paused: bool = False
-        self._mpv_ipc: str = str(Path(tempfile.gettempdir()) / f'aura_mpv_{os.getpid()}.sock')
+        self._mpv_ipc: str = str(Path(tempfile.gettempdir()) / f"aura_mpv_{os.getpid()}.sock")
         self._manual_stop: bool = False
 
         self._ffplay = _find_binary("ffplay")
@@ -177,10 +185,10 @@ class SystemController:
                     s.connect(self._mpv_ipc)
                     cmd = json.dumps({"command": ["set_property", "volume", int(volume)]}) + "\n"
                     s.sendall(cmd.encode("utf-8"))
-                    print(f"[Music] Живая громкость (mpv IPC) -> {volume}%")
+                    log_info("Music", f"Живая громкость (mpv IPC) -> {volume}%")
                     return
             except Exception as e:
-                print(f"[Music] mpv IPC недоступен: {e}")
+                log_warn("Music", f"mpv IPC недоступен: {e}")
 
         if sys.platform.startswith("linux") and self._proc and self._proc.poll() is None:
             pactl = shutil.which("pactl")
@@ -189,6 +197,7 @@ class SystemController:
                     pid_str = str(self._proc.pid)
                     res = subprocess.run(
                         [pactl, "list", "sink-inputs"],
+                        stdin=subprocess.DEVNULL,
                         capture_output=True,
                         text=True,
                         timeout=1.5,
@@ -206,49 +215,50 @@ class SystemController:
                         ):
                             subprocess.run(
                                 [pactl, "set-sink-input-volume", sid, f"{int(volume)}%"],
+                                stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL,
                                 timeout=1.0,
                                 check=False,
                             )
-                            print(f"[Music] Живая громкость (pactl #{sid}) -> {volume}%")
+                            log_info("Music", f"Живая громкость (pactl #{sid}) -> {volume}%")
                 except Exception as e:
-                    print(f"[Music] pactl ошибка: {e}")
+                    log_warn("Music", f"pactl ошибка: {e}")
 
     def set_volume(self, volume: int) -> None:
         self.volume = self._clamp_volume(volume)
         update_settings(music_volume=self.volume)
         self._apply_live_volume(self.volume)
-        print(f"[Music] Громкость: {self.volume}%")
+        log_info("Music", f"Громкость: {self.volume}%")
 
     def set_yt_player(self, player: str) -> None:
         clean = player.strip().lower()
         if clean in ("browser", "ffplay", "mpv"):
             self.yt_player = clean
             update_settings(yt_player=self.yt_player)
-            print(f"[YouTube] Плеер: {self.yt_player}")
+            log_info("YouTube", f"Плеер: {self.yt_player}")
 
     def set_sc_player(self, player: str) -> None:
         clean = player.strip().lower()
         if clean in ("auto", "mpv", "ffplay", "chromium", "browser"):
             self.sc_player = clean
             update_settings(sc_player=self.sc_player)
-            print(f"[SoundCloud] Плеер: {self.sc_player}")
+            log_info("SoundCloud", f"Плеер: {self.sc_player}")
 
     def set_yt_audio_only(self, audio_only: bool) -> None:
         self.yt_audio_only = bool(audio_only)
         update_settings(yt_audio_only=self.yt_audio_only)
-        print(f"[YouTube] Только звук: {self.yt_audio_only}")
+        log_info("YouTube", f"Только звук: {self.yt_audio_only}")
 
     def set_yt_window_size(self, size: str) -> None:
         self.yt_window_size = size.strip()
         update_settings(yt_window_size=self.yt_window_size)
-        print(f"[YouTube] Размер окна: {self.yt_window_size}")
+        log_info("YouTube", f"Размер окна: {self.yt_window_size}")
 
     def set_yt_cookies_browser(self, browser: str) -> None:
         self.yt_cookies_browser = browser.strip().lower()
         update_settings(yt_cookies_browser=self.yt_cookies_browser)
-        print(f"[YouTube] Куки браузера: {self.yt_cookies_browser or 'выкл'}")
+        log_info("YouTube", f"Куки браузера: {self.yt_cookies_browser or 'выкл'}")
 
     def _parse_win_size(self) -> tuple[int, int]:
         try:
@@ -270,11 +280,23 @@ class SystemController:
             try:
                 if self._paused:
                     _set_process_suspended(proc, suspend=False)
-                proc.terminate()
+                if not IS_WINDOWS:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    except Exception:
+                        proc.terminate()
+                else:
+                    proc.terminate()
                 proc.wait(timeout=1.5)
             except Exception:
                 try:
-                    proc.kill()
+                    if not IS_WINDOWS:
+                        try:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        except Exception:
+                            proc.kill()
+                    else:
+                        proc.kill()
                 except Exception:
                     pass
 
@@ -308,6 +330,7 @@ class SystemController:
         try:
             res = subprocess.run(
                 ["pactl", "list", "sink-inputs"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=1.0,
@@ -326,18 +349,18 @@ class SystemController:
                     if sid.isdigit():
                         subprocess.run(
                             ["pactl", "set-sink-input-mute", sid, flag],
+                            stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
+                            timeout=1.0,
                             check=False,
                         )
         except Exception:
             pass
 
     def _pause_running_locked(self, suspend: bool) -> None:
-        # 1. Для mpv на Linux используем нативную паузу через IPC-сокет (без зависания аудио-буфера и писка!)
         if self._mpv_ipc_command({"command": ["set_property", "pause", bool(suspend)]}):
             return
-        # 2. Для ffplay глушим sink-input в PulseAudio/PipeWire ПЕРЕД SIGSTOP, чтобы буфер не зациклился и не пищал!
         if suspend:
             self._set_pulse_mute_for_aura(True)
             time.sleep(0.04)
@@ -374,9 +397,10 @@ class SystemController:
                 str(self.volume),
                 str(track),
             ],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            **_popen_kwargs(hide_window=True),
+            **_popen_kwargs(hide_window=True, detached=True),
         )
         proc_ref = self._proc
 
@@ -395,10 +419,20 @@ class SystemController:
             return _send_win_media_key(action)
         if not self._playerctl:
             return False, "В папке assets/music нет треков, а playerctl не установлен."
-        res = subprocess.run([self._playerctl, action], capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            return False, "Активных системных плееров не найдено."
-        return True, f"Выполнено в системном плеере ({action})."
+        try:
+            res = subprocess.run(
+                [self._playerctl, action],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode != 0:
+                return False, "Активных системных плееров не найдено."
+            return True, f"Выполнено в системном плеере ({action})."
+        except subprocess.TimeoutExpired:
+            return False, "Таймаут обращения к системному плееру (playerctl)."
 
     def _open_url(self, url: str) -> None:
         if IS_WINDOWS:
@@ -410,6 +444,7 @@ class SystemController:
         elif self._xdg_open:
             subprocess.Popen(
                 [self._xdg_open, url],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 **_popen_kwargs(hide_window=True, detached=True),
@@ -446,6 +481,7 @@ class SystemController:
         elif sys.platform == "darwin":
             subprocess.Popen(
                 ["open", str(target)],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 **_popen_kwargs(hide_window=True, detached=True),
@@ -453,6 +489,7 @@ class SystemController:
         elif self._xdg_open:
             subprocess.Popen(
                 [self._xdg_open, str(target)],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 **_popen_kwargs(hide_window=True, detached=True),
@@ -513,7 +550,6 @@ class SystemController:
         if rel_base.exists():
             return rel_base
 
-        # Поиск по сохранённым путям в memory.json
         try:
             from core.memory import find_saved_paths
 
@@ -525,7 +561,6 @@ class SystemController:
         except Exception:
             pass
 
-        # Быстрый поиск по домашним папкам (Рабочий стол, Документы, Загрузки)
         home = Path.home()
         for folder_name in ("Desktop", "Рабочий стол", "Documents", "Документы", "Downloads", "Загрузки"):
             folder = home / folder_name
@@ -547,7 +582,6 @@ class SystemController:
         if target is None:
             return False, f"Не нашла файл или папку «{raw_target}». Укажи точный путь, и я запомню его!"
 
-        # Если запрошен встроенный json-файл, которого ещё нет — создаём аккуратно
         if target == MEMORY_FILE:
             from core.memory import ensure_memory_file
 
@@ -561,7 +595,6 @@ class SystemController:
         try:
             resolved = target.resolve()
             self._open_path_native(resolved)
-            # Сохраняем пользовательский путь в память (если это не внутренний файл проекта)
             try:
                 is_internal = BASE_DIR.resolve() in resolved.parents or resolved == BASE_DIR.resolve()
             except Exception:
@@ -585,7 +618,6 @@ class SystemController:
         return shutil.which("code")
 
     def _search_youtube_http(self, query: str) -> tuple[str | None, str | None]:
-        """Быстрый поиск первого видео без yt-dlp напрямую через HTML YouTube."""
         try:
             encoded = urllib.parse.quote_plus(query)
             req = urllib.request.Request(
@@ -610,7 +642,7 @@ class SystemController:
                 title = tm.group(1).replace('\\"', '"') if tm else query
                 return vid, title
         except Exception as e:
-            print(f"[YouTube HTTP] Ошибка поиска: {e}")
+            log_warn("YouTube HTTP", f"Ошибка поиска: {e}")
         return None, None
 
     def _search_youtube_fast(self, query: str) -> tuple[str | None, str | None]:
@@ -632,11 +664,12 @@ class SystemController:
                     "title",
                     f"ytsearch1:{query}",
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=15,
                 check=False,
-                **_popen_kwargs(hide_window=True),
+                **_popen_kwargs(hide_window=True, detached=False),
             )
             lines = [
                 ln.strip()
@@ -646,9 +679,9 @@ class SystemController:
             if len(lines) >= 2:
                 return lines[0], lines[1]
             if res.stderr.strip():
-                print(f"[YouTube search] {res.stderr.strip()}")
+                log_warn("YouTube search", res.stderr.strip())
         except Exception as e:
-            print(f"[YouTube] Ошибка поиска: {e}")
+            log_warn("YouTube", f"Ошибка поиска: {e}")
         return None, None
 
     def _play_youtube(self, query: str) -> tuple[bool, str]:
@@ -740,16 +773,17 @@ class SystemController:
 
             yt_proc = subprocess.Popen(
                 yt_cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                **_popen_kwargs(hide_window=True),
+                **_popen_kwargs(hide_window=True, detached=True),
             )
             player_proc = subprocess.Popen(
                 player_cmd,
                 stdin=yt_proc.stdout,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                **_popen_kwargs(hide_window=True),
+                **_popen_kwargs(hide_window=True, detached=True),
             )
             if yt_proc.stdout:
                 yt_proc.stdout.close()
@@ -766,16 +800,15 @@ class SystemController:
                     pass
             err_y = yp.stderr.read().decode("utf-8", errors="ignore").strip() if yp.stderr else ""
             if err_y:
-                print(f"[YouTube yt-dlp] {err_y}")
+                log_warn("YouTube yt-dlp", err_y)
             if err_p:
-                print(f"[YouTube player] {err_p}")
+                log_warn("YouTube player", err_p)
 
         threading.Thread(target=_watch_pipe, args=(yt_proc, player_proc), daemon=True).start()
         return True, f"Включила: {title}"
 
     @staticmethod
     def _clean_sc_query_and_count(raw_query: str) -> tuple[str, int]:
-        """Извлекает желаемое кол-во треков (если указано) и чистит мусорные слова из поискового запроса SoundCloud."""
         parts = [p.strip() for p in raw_query.split("|")]
         q = parts[0] if parts else ""
         count = 15
@@ -816,11 +849,12 @@ class SystemController:
                     "%(title)s\t%(webpage_url)s",
                     f"scsearch{count}:{query}",
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=22,
                 check=False,
-                **_popen_kwargs(hide_window=True),
+                **_popen_kwargs(hide_window=True, detached=False),
             )
             if res.returncode == 0:
                 for line in res.stdout.splitlines():
@@ -833,11 +867,10 @@ class SystemController:
                         seen.add(u)
                         tracks.append((t or query, u))
         except Exception as e:
-            print(f"[SoundCloud queue] Ошибка поиска ({query}): {e}")
+            log_warn("SoundCloud queue", f"Ошибка поиска ({query}): {e}")
         return tracks
 
     def _search_soundcloud_queue(self, query: str, count: int = 15) -> list[tuple[str, str]]:
-        """Ищет подборку треков SoundCloud; при пустом ответе автоматически упрощает длинный запрос."""
         words = query.split()
         candidates = [query]
         if len(words) > 3:
@@ -890,8 +923,6 @@ class SystemController:
             self._open_url(webpage_url)
             return True, f"Включила SoundCloud в браузере: {title}"
 
-        # На Windows при выборе ffplay (или auto без mpv) передаём прямой URL потока в ffplay,
-        # т.к. yt-dlp pipe:0 на Windows часто не отдаёт HLS-аудио в stdin ffplay
         prefer_mpv = (self.sc_player == "mpv" and bool(self._mpv)) or (self.sc_player == "auto" and bool(self._mpv))
         if IS_WINDOWS and not prefer_mpv and self._ffplay:
             try:
@@ -902,8 +933,9 @@ class SystemController:
                         "-f", "http_mp3_1_0/bestaudio[ext=mp3]/bestaudio/best",
                         "-g", webpage_url,
                     ],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True, text=True, timeout=15, check=False,
-                    **_popen_kwargs(hide_window=True),
+                    **_popen_kwargs(hide_window=True, detached=False),
                 )
                 direct_url = next((ln.strip() for ln in res_u.stdout.splitlines() if ln.strip().startswith("http")), "")
                 if direct_url:
@@ -917,8 +949,9 @@ class SystemController:
                             self._ffplay, "-nodisp", "-autoexit", "-loglevel", "error",
                             "-volume", str(self.volume), direct_url,
                         ],
+                        stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                        **_popen_kwargs(hide_window=True),
+                        **_popen_kwargs(hide_window=True, detached=True),
                     )
                     self._proc = player_proc
 
@@ -937,12 +970,11 @@ class SystemController:
                     threading.Thread(target=_watch_win_sc, args=(player_proc, started_at), daemon=True).start()
                     return True, f"Включила на SoundCloud: {title}"
             except Exception as e:
-                print(f"[SoundCloud Win] Фоллбэк на браузер: {e}")
+                log_warn("SoundCloud Win", f"Фоллбэк на браузер: {e}")
             self._sc_active = False
             self._open_url(webpage_url)
             return True, f"Включила SoundCloud в браузере: {title}"
 
-        # Приоритет прогрессивным HTTP/MP3 потокам — исключает рассинхрон и белый шум от битых HLS-сегментов в пайпе
         yt_cmd = [
             sys.executable,
             "-m",
@@ -991,16 +1023,17 @@ class SystemController:
         started_at = time.monotonic()
         yt_proc = subprocess.Popen(
             yt_cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            **_popen_kwargs(hide_window=True),
+            **_popen_kwargs(hide_window=True, detached=True),
         )
         player_proc = subprocess.Popen(
             player_cmd,
             stdin=yt_proc.stdout,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            **_popen_kwargs(hide_window=True),
+            **_popen_kwargs(hide_window=True, detached=True),
         )
         if yt_proc.stdout:
             yt_proc.stdout.close()
@@ -1018,9 +1051,9 @@ class SystemController:
                     pass
             err_y = yp.stderr.read().decode("utf-8", errors="ignore").strip() if yp.stderr else ""
             if err_y:
-                print(f"[SoundCloud yt-dlp] {err_y}")
+                log_warn("SoundCloud yt-dlp", err_y)
             if err_p:
-                print(f"[SoundCloud player] {err_p}")
+                log_warn("SoundCloud player", err_p)
 
             with self._lock:
                 if self._proc is pp and not self._manual_stop and self._sc_active and len(self._sc_queue) > 1:
@@ -1029,13 +1062,13 @@ class SystemController:
                     else:
                         self._sc_fast_fails = 0
                     if self._sc_fast_fails >= 3:
-                        print("[SoundCloud AutoPlay] Остановлено после 3 быстрых сбоев потока подряд.")
+                        log_warn("SoundCloud AutoPlay", "Остановлено после 3 быстрых сбоев потока подряд.")
                         self._sc_active = False
                         return
                     self._sc_index = (self._sc_index + 1) % len(self._sc_queue)
                     ok_next, msg_next = self._start_sc_index_locked()
                     if ok_next:
-                        print(f"[SoundCloud AutoPlay] {msg_next}")
+                        log_info("SoundCloud AutoPlay", msg_next)
 
         threading.Thread(target=_watch_sc, args=(yt_proc, player_proc, started_at), daemon=True).start()
         return True, f"Включила на SoundCloud: {title}"
@@ -1061,9 +1094,7 @@ class SystemController:
                 return True, f"{msg} (в очереди ещё {len(queue_tracks) - 1} треков)"
             return ok, msg
 
-
     def play_sc_track_list(self, tracks: list[tuple[str, str]], start_index: int = 0) -> tuple[bool, str]:
-        """Запускает готовую очередь треков SoundCloud (например, из Избранного)."""
         if not tracks:
             return False, "Список треков SoundCloud пуст."
         with self._lock:
@@ -1075,9 +1106,7 @@ class SystemController:
                 return True, f"{msg} (из Избранного, в очереди ещё {len(tracks) - 1})"
             return ok, msg
 
-
     def _stop_youtube_window(self) -> tuple[bool, str]:
-        """Закрывает открытое АУРОЙ мини-окно YouTube (mpv / ffplay) и процесс yt-dlp."""
         with self._lock:
             had_yt = (self._yt_proc is not None and self._yt_proc.poll() is None) or (
                 self._proc is not None and self._proc.poll() is None and not self._sc_active
@@ -1090,7 +1119,6 @@ class SystemController:
         return True, "Окно YouTube уже закрыто."
 
     def _open_app(self, raw_name: str) -> tuple[bool, str]:
-        """Запускает приложение по русскому или английскому названию (Linux и Windows)."""
         clean = (raw_name or "").strip().strip("\"'«».,!?")
         if not clean:
             return False, "Не указано, какое приложение открыть."
@@ -1100,7 +1128,6 @@ class SystemController:
             return self.execute("open_vscode")
 
         app_aliases: dict[str, tuple[list[str], list[str]]] = {
-            # key -> (linux_bins, windows_targets)
             "telegram": (["telegram-desktop", "Telegram", "kotatogram-desktop"], ["Telegram.exe", r"%APPDATA%\Telegram Desktop\Telegram.exe"]),
             "телеграм": (["telegram-desktop", "Telegram"], ["Telegram.exe", r"%APPDATA%\Telegram Desktop\Telegram.exe"]),
             "тг": (["telegram-desktop", "Telegram"], ["Telegram.exe", r"%APPDATA%\Telegram Desktop\Telegram.exe"]),
@@ -1153,9 +1180,8 @@ class SystemController:
                     return True, f"Открыла {clean}!"
                 found = shutil.which(exp)
                 if found:
-                    subprocess.Popen([found], **_popen_kwargs(hide_window=False))
+                    subprocess.Popen([found], stdin=subprocess.DEVNULL, **_popen_kwargs(hide_window=False))
                     return True, f"Открыла {clean}!"
-            # Поиск в меню Пуск (.lnk)
             start_dirs = [
                 Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / r"Microsoft\Windows\Start Menu\Programs",
                 Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
@@ -1167,26 +1193,30 @@ class SystemController:
                     if low in lnk.stem.lower():
                         os.startfile(str(lnk))
                         return True, f"Открыла {lnk.stem}!"
-            # Последняя попытка через cmd start
             try:
-                subprocess.Popen(["cmd", "/c", "start", "", clean], **_popen_kwargs(hide_window=True))
+                subprocess.Popen(
+                    ["cmd", "/c", "start", "", clean],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **_popen_kwargs(hide_window=True),
+                )
                 return True, f"Попробовала открыть {clean}!"
             except Exception as e:
                 return False, f"Не удалось открыть «{clean}»: {e}"
 
-        # Linux
         for cand in matched_bins:
             found = shutil.which(cand)
             if found:
                 subprocess.Popen(
                     [found],
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     **_popen_kwargs(hide_window=True, detached=True),
                 )
                 return True, f"Открыла {clean}!"
 
-        # Поиск по .desktop файлам (gtk-launch)
         desktop_dirs = [
             Path("/usr/share/applications"),
             Path.home() / ".local" / "share" / "applications",
@@ -1201,6 +1231,7 @@ class SystemController:
                     if low in df.stem.lower():
                         subprocess.Popen(
                             [gtk_launch, df.stem],
+                            stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                             **_popen_kwargs(hide_window=True, detached=True),
@@ -1216,22 +1247,16 @@ class SystemController:
 
         if action == "google_search":
             return self._open_google_ai_search(arg)
-
         if action == "open_url":
             return self._open_saved_url(arg)
-
         if action == "open_file":
             return self._open_file(arg)
-
         if action == "yt_play":
             return self._play_youtube(arg)
-
         if action == "yt_stop":
             return self._stop_youtube_window()
-
         if action == "open_app":
             return self._open_app(arg)
-
         if action == "sc_play":
             return self._play_soundcloud(arg)
 
@@ -1253,6 +1278,7 @@ class SystemController:
                 return False, "VS Code (команда code) не найден в PATH."
             subprocess.Popen(
                 [code_bin],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 **_popen_kwargs(hide_window=True, detached=True),
@@ -1313,15 +1339,12 @@ class SystemController:
 
                 if action in ("music_play", "music_pause"):
                     return self._start_track_locked()
-
                 if action == "music_next":
                     self._index = (self._index + 1) % len(self._tracks)
                     return self._start_track_locked()
-
                 if action == "music_prev":
                     self._index = (self._index - 1) % len(self._tracks)
                     return self._start_track_locked()
-
                 if action == "music_stop":
                     self._manual_stop = True
                     self._kill_proc_locked()

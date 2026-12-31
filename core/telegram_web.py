@@ -420,7 +420,12 @@ class TelegramWebClient:
             f"[TG Chat] Открыт «{chat_name}», сообщений в контексте: {len(lines)}, "
             f"нужен ответ: {last_needs_reply}, от хозяина: {self.last_poll_from_owner}"
         )
-        return True, f"Открыла «{chat_name}», читаю переписку.", lines, last_needs_reply
+        status_txt = (
+            f"Открыла «{chat_name}», читаю переписку…"
+            if last_needs_reply
+            else f"Зашла в «{chat_name}» — новых сообщений пока нет, жду!"
+        )
+        return True, status_txt, lines, last_needs_reply
 
     @staticmethod
     def _is_dot_consent(txt: str) -> bool:
@@ -680,16 +685,16 @@ class TelegramWebClient:
             )
         )
 
-    def _wait_and_confirm_media_popup(self, page: Page, timeout: float = 5.0) -> bool:
+    def _wait_and_confirm_media_popup(self, page: Page, timeout: float = 6.0) -> bool:
         popup_btn_selectors = (
+            ".popup-new-media button.btn-primary.btn-color-primary",
             ".popup-new-media .btn-primary",
-            ".popup-new-media button.btn-color-primary",
             ".popup-send-photo .btn-primary",
-            ".popup-container .popup-header .btn-primary",
             ".popup-container .popup-footer .btn-primary",
-            ".popup .btn-primary",
+            ".popup-container .popup-header .btn-primary",
             "button.btn-primary:has-text('Send')",
             "button.btn-primary:has-text('Отправить')",
+            ".popup .btn-primary",
         )
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -699,8 +704,22 @@ class TelegramWebClient:
                     btn = loc.nth(idx)
                     try:
                         if btn.is_visible():
-                            time.sleep(0.25)
+                            # Даём Telegram Web полсекунды на рендер превью картинки перед кликом Send
+                            time.sleep(0.45)
                             btn.click()
+                            time.sleep(0.45)
+                            # Если попап всё ещё открыт — дублируем Enter / повторный клик
+                            if btn.is_visible():
+                                try:
+                                    page.keyboard.press("Enter")
+                                    time.sleep(0.35)
+                                except Exception:
+                                    pass
+                            if btn.is_visible():
+                                try:
+                                    btn.click(force=True)
+                                except Exception:
+                                    pass
                             return True
                     except Exception:
                         pass
@@ -813,6 +832,10 @@ class TelegramWebClient:
                     attach_btn.click()
                     time.sleep(0.4)
                     doc_item = page.locator(
+                        ".btn-menu-item:has-text('Photo'), .btn-menu-item:has-text('Фото'), "
+                        ".btn-menu-item:has-text('Document'), .btn-menu-item:has-text('Файл'), "
+                        ".btn-menu-item:has-text('Документ')"
+                    ).first if mime_type.startswith("image/") else page.locator(
                         ".btn-menu-item:has-text('Document'), .btn-menu-item:has-text('Файл'), "
                         ".btn-menu-item:has-text('Документ'), .btn-menu-item:has-text('Photo')"
                     ).first
@@ -826,7 +849,7 @@ class TelegramWebClient:
                 return False, f"Не появилось окно отправки файла «{path.name}» в Telegram Web."
 
             sent_ok = False
-            deadline = time.time() + 10.0
+            deadline = time.time() + 15.0
             while time.time() < deadline:
                 if self._get_latest_mid(page) > before_mid:
                     sent_ok = True
@@ -853,9 +876,11 @@ class TelegramWebClient:
         self,
         chat_name: str,
         limit: int = 0,
-        max_scrolls: int = 45,
+        max_scrolls: int = 30,
         return_to: str | None = None,
         scroll_back_to_bottom: bool = True,
+        cancel_check=None,
+        max_duration_sec: float = 22.0,
     ) -> tuple[bool, str, list[str]]:
         page = self._ensure_page()
         page.bring_to_front()
@@ -869,7 +894,11 @@ class TelegramWebClient:
         stagnant = 0
         prev_count = 0
 
+        t_start = time.monotonic()
         for step in range(max_scrolls):
+            if (cancel_check and cancel_check()) or (time.monotonic() - t_start) >= max_duration_sec:
+                print(f"[Telegram FullHistory] Прервано по отмене/таймауту на шаге {step}.")
+                break
             batch = self._read_history_dom(page, limit=max(200, target))
             for mid, _role, txt in batch:
                 if txt:

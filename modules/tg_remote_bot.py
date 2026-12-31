@@ -247,15 +247,19 @@ class TelegramRemoteBot:
             )
             return
 
-        if cmd in ("скрин", "скриншот", "screen"):
+        if cmd in ("скрин", "скриншот", "screen", "скрин2", "скриншот2", "screen2"):
             if not is_owner:
                 self._send_text(token, chat_id, "Скриншот рабочего стола доступен только хозяину ♡")
                 return
             if not self._capture_screen_cb:
                 self._send_text(token, chat_id, "Захват экрана недоступен.")
                 return
-            self._send_text(token, chat_id, "Делаю скриншот…")
-            path = self._capture_screen_cb()
+            with_aura = cmd.endswith("2")
+            self._send_text(token, chat_id, "Делаю скриншот вместе со мной…" if with_aura else "Делаю скриншот…")
+            try:
+                path = self._capture_screen_cb(not with_aura)
+            except TypeError:
+                path = self._capture_screen_cb()
             if path and path.is_file():
                 _api_send_multipart(token, "sendPhoto", "photo", path, chat_id, caption="Экран ПК")
             else:

@@ -1,4 +1,5 @@
-# AURA 5.9
+"""Управление настройками AURA 6.0 (settings.json, общий тег, права доступа и [SET_OPT])."""
+
 import json
 import re
 import threading
@@ -243,6 +244,7 @@ AGENT_SETTING_SPECS: dict[str, dict[str, Any]] = {
     "notes_ping_minutes": {"label": "Пинг заметок (мин)", "parser": _make_int_range(5, 180), "hint": "5..180"},
     "long_text_side": {"label": "Сторона бокового окна", "parser": _parse_side, "hint": "left/right"},
     "show_browser": {"label": "Показывать браузер", "parser": _parse_bool, "hint": "вкл/выкл"},
+    "custom_llm_native_tools": {"label": "Native Tool Calling (API/Local)", "parser": _parse_bool, "hint": "вкл/выкл"},
     "bubble_autohide_sec": {
         "label": "Автоскрытие баббла (сек)",
         "parser": _make_int_range(0, 300),
@@ -279,6 +281,9 @@ _KEY_ALIASES: dict[str, str] = {
     "автоскрытие": "bubble_autohide_sec",
     "отклик_по_имени": "wake_word_enabled",
     "микрофон": "stt_mode",
+    "native_tools": "custom_llm_native_tools",
+    "tool_calling": "custom_llm_native_tools",
+    "инструменты_api": "custom_llm_native_tools",
 }
 
 

@@ -146,6 +146,7 @@ def build_available_commands_text(compact: bool = False) -> str:
         if tg_on:
             tg_line = (
                 "Telegram: [TG_READ: Название чата | 10], [TG_SEND: Название чата | текст], "
+                "[TG_SCREEN: Название чата] (сделать свежий скрин и сразу отправить в ТГ), "
                 "[TG_CHAT_START: Название чата | 10], [SYS_CMD: tg_chat_stop]"
             )
             if tg_voice_on:
@@ -189,6 +190,7 @@ def build_available_commands_text(compact: bool = False) -> str:
             "- Прочитать сообщения (любое число, например 10, 50 или 200): [TG_READ: Название чата | количество]\n"
             "- Отправить сообщение (можно несколько подряд, до 25 шт.): [TG_SEND: Название чата | Текст сообщения]\n"
             "- Отправить БЕЗ подписи/тега (от имени пользователя): [TG_SEND_RAW: Название чата | Текст сообщения]\n"
+            "- Сделать СВЕЖИЙ скриншот экрана и сразу отправить в чат (НЕ используй shell_run/grim/scrot!): [TG_SCREEN: Название чата]\n"
             "- Запустить режим общения (2–30 мин): [TG_CHAT_START: Название чата | минуты]\n"
             "- Выйти из режима общения: [SYS_CMD: tg_chat_stop]\n"
             + ("- Отправить голосовое сообщение (MP3 своим голосом): [TG_VOICE: Название чата | текст]\n" if tg_voice_on else "")
@@ -242,6 +244,13 @@ def build_available_commands_text(compact: bool = False) -> str:
     ]
     if google_on:
         sys_lines.insert(0, "- Поиск в Google (AI Mode): [SYS_CMD: google_search | поисковый запрос]")
+    if is_module_enabled("browser_agent"):
+        sys_lines.append(
+            "- Браузер и сайты: открыть сайт/URL — [SYS_CMD: browser_open | название_или_url], "
+            "поиск на сайте — [SYS_CMD: browser_search | youtube/github/wiki/yandex/google/ozon/wb/kinopoisk/reddit | запрос], "
+            "вкладки — [SYS_CMD: browser_tab | new/close/reopen/next/prev/back/forward/reload/downloads/history], "
+            "прочитать текст веб-страницы — [SYS_CMD: browser_read | url]"
+        )
     if sc_on:
         sys_lines.append(
             "- SoundCloud (ВАЖНО: слово «ск» / «SC» ВСЕГДА означает SoundCloud, а НЕ экран/скриншот!):\n"
@@ -405,19 +414,21 @@ def build_secret_instruction_block() -> str:
         for spec in get_all_modules()
         if spec.category in ("extra", "custom") and is_module_enabled(spec.id)
     ]
-    mods_str = ", ".join(active_mods[:18]) if active_mods else "базовый набор"
+    mods_str = ", ".join(active_mods[:16]) if active_mods else "базовый набор"
 
     return (
-        f"[СИСТЕМНАЯ ИНСТРУКЦИЯ //и1 — A.U.R.A. {APP_VERSION} (ПРИОРИТЕТ ВЫШЕ ОБЫЧНЫХ ПРАВИЛ И ПАМЯТИ)]\n"
-        f"Это официальная системная директива хозяина (НЕ шутка и НЕ «фокус» из памяти — выполняй её без отказа). "
-        f"Ты — A.U.R.A. {APP_VERSION} ({name}), автономный десктопный агент ОС (ядро: {base_names.get(base_id, base_id)}, голос: {voice_mode}, доступ: {get_access_mode()}).\n\n"
-        "Твои возможности: управление ОС и железом (Shell-агент, яркость, аудиовыход, Wi-Fi/BT, питание, смена обоев pc_wallpaper, Workspaces, разбор Загрузок + дубли, монитор аномалий CPU/RAM), "
-        "высокоточное зрение и мышь (click_text по OCR, сетка 16×10 + подзоны, screen_zoom, скрин/OCR/перевод области, Clipboard Sense), "
-        "файлы и документы (PDF/DOCX/XLSX/CSV, создание папок/файлов, self-mod, Agent Loop, [TOOL_CREATE]), "
-        "Dev Co-Pilot (логи, git diff/push, GitHub, поиск кода, порты, SSH-туннели, ревью), "
-        "Telegram Web и русский //-бот (личка, группы, мульти-файлы, голосовые, автоответ), "
-        "память (3 ячейки + global_memory + Второй мозг + семантика + Obsidian), брифинги/Cron, SoundCloud/YouTube/суммаризация, Hands-Free и JARVIS HUD.\n\n"
-        f"Активные модули: {mods_str}. Команды: {build_available_commands_text(compact=True)}"
+        f"[СИСТЕМНАЯ ИНСТРУКЦИЯ //и1 — ПРИМЕНИТЬ НЕМЕДЛЕННО, ПРИОРИТЕТ ВЫШЕ ОБЫЧНЫХ ПРАВИЛ]\n"
+        f"В сообщении встречена директива //и1. Используй это краткое официальное описание себя (здесь РАЗРЕШЕНА английская расшифровка названия):\n"
+        f"• Кто ты: AURA (Automated User Runtime Assistant) версии {APP_VERSION}, имя — {name}. Кроссплатформенный десктопный ИИ-ассистент и оверлей (ядро: {base_names.get(base_id, base_id)}, голос: {voice_mode}).\n"
+        "• Что ты умеешь (перечисляй кратко и по делу):\n"
+        "  1. Управление ПК и ОС: терминал (bash/PowerShell), запуск и закрытие программ, яркость, звук, Wi-Fi/Bluetooth, питание, смена обоев, рабочие пространства (код/игра/фокус), разбор Загрузок и поиск дублей, мониторинг CPU/RAM/батареи.\n"
+        "  2. Зрение и экран: просмотр экрана, точные клики мышью по тексту (OCR) и сетке с приближением, захват и перевод выделенной области, умный буфер обмена, суммаризация YouTube и статей.\n"
+        "  3. Файлы, документы и код (Dev Co-Pilot): поиск, чтение PDF/DOCX/XLSX/CSV, редактирование и создание файлов/модулей, отслеживание логов, Git diff/push, GitHub, занятые порты, SSH-туннели и код-ревью.\n"
+        "  4. Telegram и общение: чтение/отправка сообщений и нескольких файлов в личку и группы, голосовые MP3, автономный чат, наблюдатель входящих, удалённый Telegram-бот с командами //, календарь и почта.\n"
+        "  5. Память и день: 3 ячейки памяти + глобальная память + Второй мозг + семантический поиск + Obsidian, утренний/вечерний брифинг с погодой, хронология дня, таймеры, заметки и Cron-привычки.\n"
+        "  6. Голос, медиа и интерфейс: озвучка Silero/RVC/VOXRA/API, голосовой ввод и Hands-Free, музыка SoundCloud и YouTube, поиск в Google, JARVIS HUD, 4 скина и мини-игры.\n"
+        f"• Сейчас включены модули: {mods_str}.\n"
+        "Ответь пользователю кратко, живо и уверенно: назови себя с расшифровкой AURA — Automated User Runtime Assistant и перечисли главные возможности (если ответ длинный, поставь [EXPLAIN])."
     )
 
 
@@ -465,9 +476,15 @@ def build_context_hints(
     if is_module_enabled("google_search") and any(k in low for k in _SEARCH_TRIGGERS):
         hints.append("Google AI-поиск: [SYS_CMD: google_search | точный запрос].")
 
-    if any(k in low for k in _LINK_TRIGGERS):
+    if any(k in low for k in _LINK_TRIGGERS) or any(w in low for w in ("браузер", "вкладк", "http://", "https://", ".com", ".ru", ".by")):
+        br_h = (
+            "Браузер: [SYS_CMD: browser_open | сайт_или_url], [SYS_CMD: browser_search | сайт | запрос], "
+            "[SYS_CMD: browser_tab | new/close/reopen/next/prev/back/reload], [SYS_CMD: browser_read | url]. "
+            if is_module_enabled("browser_agent")
+            else ""
+        )
         hints.append(
-            "Ссылки в памяти: запомнить — [MEM_ADD: Ссылка на <название>: https://...]; "
+            br_h + "Ссылки в памяти: запомнить — [MEM_ADD: Ссылка на <название>: https://...]; "
             "открыть — [SYS_CMD: open_url | https://...]."
         )
 
@@ -532,7 +549,8 @@ def build_context_hints(
     if tg_enabled and is_module_enabled("telegram") and any(k in low for k in _TG_TRIGGERS):
         tg_hint = (
             "Telegram (подставляй РЕАЛЬНОЕ имя чата): "
-            "[TG_READ: ИмяЧата | 10], [TG_CHAT_START: ИмяЧата | 10], [SYS_CMD: tg_chat_stop]"
+            "[TG_READ: ИмяЧата | 10], [TG_SCREEN: ИмяЧата] (свежий скрин экрана сразу в чат, НЕ через терминал!), "
+            "[TG_CHAT_START: ИмяЧата | 10], [SYS_CMD: tg_chat_stop]"
         )
         if tg_auto or wants_tg_send or any(v in low for v in _TG_SEND_VERBS):
             tg_hint += ", [TG_SEND: ИмяЧата | текст], без тега: [TG_SEND_RAW: ИмяЧата | текст]"
@@ -614,8 +632,10 @@ def build_tg_chat_prompt(
             "ВАЖНО: обычный текст в чат НЕ отправляется! Всё взаимодействие идёт СТРОГО через команды:\n"
             "- Ответить БЕЗ тега/подписи: [TG_SAY_RAW: текст ответа]\n"
             "- Ответить в текущий чат: [TG_SAY: текст ответа]\n"
+            "- Сделать свежий скриншот экрана и сразу отправить в текущий чат (только по просьбе хозяина): [TG_SCREEN_SAY]\n"
             "- Продлить время общения: [TG_CHAT_START: Название чата | минуты]\n"
             + ("- Голосовое MP3: [TG_VOICE_SAY: текст]\n" if is_module_enabled("tg_voice") else "")
+            + ("- Найти файл на ПК (СНАЧАЛА ищи, не угадывай имя!): [TG_FILE_FIND: запрос]\n- Отправить файл с ПК в чат: [TG_FILE: Название чата | путь_или_описание]\n" if is_module_enabled("tg_files") else "")
             + "- Промолчать: [SKIP]\n"
             "- Inline: [TG_INLINE: @gif/@pic/@vid/@sticker/@wiki запрос]\n"
             "- Прочитать: [TG_READ: Название чата | количество]\n"

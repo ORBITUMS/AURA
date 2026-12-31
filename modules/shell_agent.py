@@ -121,15 +121,16 @@ def classify_command(command: str) -> tuple[str, str]:
     if any(sep in low for sep in ("&&", "||", ";", "`", "$(")):
         return "confirm", "составная команда"
 
+    low_no_devnull = re.sub(r"\b[12]?>\s*/dev/null\b", "", low)
     for tok in _MUTATING_TOKENS:
-        if tok in low:
+        if tok in low_no_devnull:
             return "confirm", f"изменяющее/системное действие ({tok.strip()})"
 
     first = low.split()[0].strip("\"'")
     if first in _SAFE_READ_BINS:
         if first == "git":
             sub = low.split()[1] if len(low.split()) > 1 else ""
-            if sub not in ("status", "log", "diff", "branch", "remote", "show", "tag"):
+            if sub not in ("status", "log", "diff", "branch", "remote", "show", "tag", "--version", "-v", "rev-parse", "ls-files"):
                 return "confirm", f"git {sub}"
         if first == "docker":
             sub = low.split()[1] if len(low.split()) > 1 else ""
@@ -213,6 +214,7 @@ def request_shell_command(command: str) -> tuple[bool, str, bool]:
 
     with _lock:
         _pending = _PendingShell(command=clean, reason=reason, created_at=time.monotonic())
+    print(f"[ShellAgent] Требуется подтверждение ({reason}): {clean}")
     return (
         True,
         f"Подтверди выполнение команды ({reason}):\n`{clean}`\nОтветь «да» чтобы выполнить, или «нет» для отмены.",
